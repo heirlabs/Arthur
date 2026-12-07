@@ -1,0 +1,62 @@
+{
+  "name": "fullstack-todo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.24.0",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "check": "node ../../spec.ts check",
+    "gen": "node ../../spec.ts gen",
+    "accept": "node ../../spec.ts accept",
+    "tokens": "node ../../spec.ts tokens build",
+    "stories": "node ../../spec.ts stories gen --check",
+    "storybook": "pnpm -s tokens && storybook dev --no-open",
+    "build": "vibelang && pnpm -s tokens && vite build",
+    "typecheck": "vibelang --noEmit -p tsconfig.json",
+    "test": "node -e \"import('node:fs').then(async({existsSync,readdirSync,statSync})=>{const{execFileSync}=await import('node:child_process');const pnpm=process.platform==='win32'?'pnpm.cmd':'pnpm';const o={stdio:'inherit',shell:process.platform==='win32'};const max=(p)=>{if(!existsSync(p))return 0;const s=statSync(p);return s.isDirectory()?Math.max(s.mtimeMs,...readdirSync(p).map(e=>max(p+'/'+e))):s.mtimeMs;};const fresh=(out,ins)=>existsSync(out)&&Math.max(...ins.map(max))<=statSync(out).mtimeMs;if(!fresh('generated/theme.css',['tokens.json']))execFileSync(pnpm,['-s','run','tokens'],o);if(!fresh('generated/stories/stories.test.tsx',['src/web']))execFileSync(pnpm,['-s','run','stories'],o);if(!fresh('dist/test-web/index.html',['src/web','gen','generated/theme.css','tokens.json','vite.config.ts','package.json']))execFileSync(pnpm,['-s','exec','vite','build','--outDir','../../dist/test-web','--logLevel','error'],o);})\" && vitest run",
+    "lint": "pnpm -s tokens && node ../../spec.ts tokens check && eslint src/web",
+    "start": "pnpm -s build && node dist/src/main.js",
+    "dev": "pnpm -s tokens && node -e \"import('node:fs').then(async({existsSync,readdirSync,statSync})=>{const{execFileSync,spawn}=await import('node:child_process');const pnpm=process.platform==='win32'?'pnpm.cmd':'pnpm';const o={stdio:'inherit',shell:process.platform==='win32'};const max=(p)=>{if(!existsSync(p))return 0;const s=statSync(p);return s.isDirectory()?Math.max(s.mtimeMs,...readdirSync(p).map(e=>max(p+'/'+e))):s.mtimeMs;};const fresh=(out,ins)=>existsSync(out)&&Math.max(...ins.map(max))<=statSync(out).mtimeMs;if(!fresh('dist/src/main.js',['src','gen','tsconfig.json','package.json']))execFileSync(pnpm,['-s','exec','vibelang'],o);const api=spawn(process.execPath,['dist/src/main.js'],{stdio:'inherit'});const web=spawn(pnpm,['exec','vite'],o);let done=false;const stop=(code=0)=>{if(done)return;done=true;api.kill();web.kill();process.exit(code);};process.on('SIGINT',()=>stop(0));process.on('SIGTERM',()=>stop(0));api.on('exit',(c)=>stop(c??0));web.on('exit',(c)=>stop(c??0));})\""
+  },
+  "dependencies": {
+    "@effect/platform-node": "4.1.1",
+    "@radix-ui/react-checkbox": "1.4.1",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "effect": "4.1.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwind-merge": "3.7.0",
+    "vibelang-runtime": "0.0.13"
+  },
+  "devDependencies": {
+    "@antithesishq/bombadil": "0.7.10",
+    "@effect/vitest": "4.1.1",
+    "@storybook/addon-a11y": "10.6.7",
+    "@storybook/addon-vitest": "10.6.7",
+    "@storybook/react-vite": "10.6.7",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "^26.0.0",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "eslint": "10.14.0",
+    "eslint-plugin-better-tailwindcss": "4.11.0",
+    "happy-dom": "21.0.4",
+    "storybook": "10.6.7",
+    "tailwindcss": "4.3.5",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.72.2",
+    "vibelang": "0.0.13",
+    "vibelang-vite": "0.0.13",
+    "vite": "8.3.5",
+    "vitest": "5.1.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "@effect/platform-node-shared": "4.1.1"
+    }
+  }
+}

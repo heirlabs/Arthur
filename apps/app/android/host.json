@@ -1,0 +1,94 @@
+{
+  "schema": 2,
+  "sdk": { "min": 29, "target": 36, "compile": 36 },
+  "releaseMinify": true,
+  "kotlin": true,
+  "nativeLibraries": "extract-16k",
+  "manifest": { "root": "consumer", "path": "android/app/manifests/main/AndroidManifest.xml" },
+  "manifestPlaceholders": { "appOrientation": "unspecified" },
+  "flavors": [
+    {
+      "name": "launcher",
+      "manifest": { "root": "consumer", "path": "android/app/manifests/launcher/AndroidManifest.xml" },
+      "buildConfigFields": [
+        { "name": "HEIR_CORE_HEADLESS", "type": "boolean", "value": false }
+      ]
+    },
+    {
+      "name": "core",
+      "manifest": { "root": "consumer", "path": "android/app/manifests/core/AndroidManifest.xml" },
+      "buildConfigFields": [
+        { "name": "HEIR_CORE_HEADLESS", "type": "boolean", "value": true }
+      ]
+    }
+  ],
+  "sourceSets": {
+    "core": {
+      "java": [{ "root": "consumer", "path": "android/app/src/launcher/java" }],
+      "res": [{ "root": "consumer", "path": "android/app/src/launcher/res" }]
+    }
+  },
+  "buildConfigFields": [
+    { "name": "AOSP_BUILD", "type": "boolean", "value": false },
+    { "name": "HEIR_UPDATE_MANIFEST_URL", "type": "String", "value": "https://github.com/heirlabs/arthur/releases/download/phone-stable/phone-update.json" }
+  ],
+  "buildTypes": {
+    "release": {
+      "abiFilters": ["arm64-v8a"],
+      "shrinkResources": true,
+      "proguardFiles": [{ "root": "consumer", "path": "android/app/proguard-rules.pro" }]
+    }
+  },
+  "versionOverride": { "versionCode": "ELIZAOS_VERSION_CODE", "versionName": "ELIZAOS_VERSION_NAME" },
+  "signing": {
+    "storeFile": "ELIZAOS_KEYSTORE_PATH",
+    "storePassword": "ELIZAOS_KEYSTORE_PASSWORD",
+    "keyAlias": "ELIZAOS_KEY_ALIAS",
+    "keyPassword": "ELIZAOS_KEY_PASSWORD"
+  },
+  "osModules": [
+    { "module": "runtime-files" },
+    { "module": "agent-service" },
+    { "module": "secure-store" },
+    { "module": "sign-in" },
+    { "module": "system" },
+    { "module": "calendar" },
+    { "module": "contacts" },
+    { "module": "reminders" },
+    { "module": "action-journal" },
+    { "module": "notifications" },
+    { "module": "media" },
+    { "module": "messages" },
+    { "module": "phone" },
+    { "module": "passwords" },
+    { "module": "filesystem" },
+    { "module": "camera" },
+    { "module": "location" },
+    { "module": "wifi" },
+    { "module": "voice-io" },
+    { "module": "local-inference" },
+    { "module": "browser-surface" }
+  ],
+  "modules": [
+    { "name": "capacitor-android", "source": { "root": "dependencies", "path": "@capacitor/android/capacitor" } },
+    { "name": "heir-ipc", "source": { "root": "consumer", "path": "android/heir-ipc" }, "appDependency": true },
+    { "name": "heir-control", "source": { "root": "consumer", "path": "android/heir-control" }, "appDependency": true },
+    { "name": "heir-local-llm", "source": { "root": "consumer", "path": "android/heir-local-llm" }, "appDependency": true }
+  ],
+  "dependencies": [
+    { "configuration": "implementation", "module": "androidx.appcompat:appcompat", "toolchainVersion": "androidxAppCompatVersion" },
+    { "configuration": "implementation", "module": "androidx.core:core-splashscreen", "toolchainVersion": "coreSplashScreenVersion" },
+    { "configuration": "implementation", "module": "androidx.webkit:webkit", "toolchainVersion": "androidxWebkitVersion" },
+    { "configuration": "implementation", "module": "org.apache.cordova:framework", "toolchainVersion": "cordovaAndroidVersion" },
+    { "configuration": "testImplementation", "module": "junit:junit", "toolchainVersion": "junitVersion" }
+  ],
+  "appScripts": [
+    { "root": "consumer", "path": "android/app/browser.gradle" },
+    { "root": "consumer", "path": "android/app/hosted-digest.gradle" }
+  ],
+  "agent": {
+    "host": { "root": "consumer", "path": "android/agent/host.json" },
+    "character": { "root": "consumer", "path": "android/agent/character.json" },
+    "policy": { "root": "consumer", "path": "android/agent/policy.json" }
+  }
+}

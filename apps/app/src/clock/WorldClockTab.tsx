@@ -1,0 +1,316 @@
+// spec/app/clock/world.md, "Story: Track times around the world"
+import { Button, Card, EmptyState, ListGroup, ListRow, Menu, MenuContent, MenuItem, MenuTrigger, SearchField, Sheet, SheetContent, cn } from "@repo/ui";
+import { Effect, Exit, type ManagedRuntime } from "effect";
+import { ArrowDown, ArrowUp, Ellipsis, Globe, Moon, Plus, Sun, Trash2 } from "lucide-react";
+import { type RefObject, use, useDeferredValue, useMemo, useRef, useState } from "react";
+import { Machine as ClockViewMachine } from "../../gen/app__clock.effect.vibe";
+import { useMachine as useClockView } from "../../gen/app__clock.react.ts";
+import type { ClockView } from "../../gen/app__clock.ts";
+import { Machine as WorldMachine } from "../../gen/app__clock__world.effect.vibe";
+import { useMachine as useWorld } from "../../gen/app__clock__world.react.ts";
+import { thinScreenDestination } from "../assistant/thin-web-screen.ts";
+import { bindScreenControlVisit, reportScreenPress, seeScreen } from "../assistant/screen-dom.ts";
+import { StandaloneView } from "../surface.ts";
+import { type CityClockReading, type HostClockReference, WORLD_CITIES, cityById, formatCityClock, hostClockReference, localTimeZone, searchCities } from "./cities.ts";
+import type { ClockResident } from "./sync.vibe";
+import { formatLocalHero } from "./time.ts";
+import { useClockMeta, useClockMinute, useClockReading } from "./useClockStore.ts";
+
+export interface WorldClockTabProps {
+  /** Clock resident machines. */
+  runtime: ManagedRuntime.ManagedRuntime<ClockResident | ClockViewMachine, unknown>;
+}
+
+const noCities: ReadonlyArray<number> = [];
+const secondOf = (now: number) => Math.floor(now / 1000) * 1000;
+const dayTone = { day: "bg-warn/15 text-warn", night: "bg-info/15 text-info" } as const;
+
+/** The local time with its seconds: the only part of World Clock drawn every second. */
+function LocalHero({ runtime, hour24 }: WorldClockTabProps & { hour24: boolean }) {
+  const now = useClockReading(runtime, secondOf);
+  const hostZone = localTimeZone();
+  const hero = now > 0 ? formatLocalHero(now, hour24, hostZone) : undefined;
+  return (
+    <Card className="items-center gap-1 rounded-home-card border-0 bg-secondary py-7">
+      <div className="flex items-baseline gap-2">
+        <span className="text-4xl font-light tracking-tight tabular-nums text-foreground">{hero?.time ?? "--:--:--"}</span>
+        {hero?.period && <span className="text-base font-medium text-muted-foreground">{hero.period}</span>}
+      </div>
+      <span className="text-xs font-medium text-muted-foreground">
+        {hero ? `${hero.date} · ${hero.zone}` : hostZone}
+      </span>
+    </Card>
+  );
+}
+
+/** What the clock reads in each time zone of `zones` at `minuteNow`, as World Clock shows it. */
+function readingsIn(zones: Iterable<string>, minuteNow: number, hour24: boolean, hostZone: string, hostRef: HostClockReference | undefined) {
+  const readings = new Map<string, CityClockReading>();
+  if (minuteNow <= 0 || !hostRef) return readings;
+  for (const zone of zones) if (!readings.has(zone)) readings.set(zone, formatCityClock(zone, minuteNow, hour24, hostZone, hostRef));
+  return readings;
+}
+
+/** The Add city sheet: its search and the cities that match, each with its time now; a key typed redraws only this, and it unmounts on close so the search starts empty. */
+function CityPicker({ runtime, cities, minuteNow, hour24, hostZone, hostRef, returnWorld }: WorldClockTabProps & {
+  readonly cities: ReadonlyArray<number>;
+  readonly minuteNow: number;
+  readonly hour24: boolean;
+  readonly hostZone: string;
+  readonly hostRef: HostClockReference | undefined;
+  readonly returnWorld: RefObject<HTMLElement | null>;
+}) {
+  const world = useWorld(runtime);
+  const view = useClockView(runtime);
+  const standalone = use(StandaloneView) === "Clock";
+  const [query, setQuery] = useState("");
+  const asked = useDeferredValue(query);
+  const visit = useMemo(() => ({ query, cities }), [query, cities]);
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const matches = useMemo(() => searchCities(asked), [asked]);
+  const readings = useMemo(() => readingsIn(new Set(WORLD_CITIES.map((entry) => entry.timeZone)), minuteNow, hour24, hostZone, hostRef), [minuteNow, hour24, hostZone, hostRef]);
+  const close = { type: "closeSheet" } as const;
+  const closeReady = query === asked && view.state?.tab === "World" && view.state.sheet.tag === "AddCity" && view.can(close);
+  const guardedCloseRef = useRef<((current: ClockView) => boolean) | undefined>(undefined);
+  const closePicker = (button?: HTMLButtonElement) => {
+    const receipt = !standalone && closeReady && button !== undefined ? captureClose(button) : undefined;
+    const current = guardedCloseRef.current ?? receipt?.current;
+    guardedCloseRef.current = undefined;
+    if (!view.can(close)) return;
+    const moved = runtime.runPromiseExit(Effect.flatMap(ClockViewMachine, (machine) => machine.send(close, current)));
+    if (button === undefined || standalone) { void moved; return; }
+    reportScreenPress(button, moved.then((result) => receipt !== undefined && Exit.isSuccess(result) && (() => {
+      const screen = seeScreen(button.ownerDocument);
+      const tabs = screen?.layer === undefined ? screen?.root?.querySelector("[data-heir-thin-layer='clock-world']") : undefined;
+      return tabs != null && receipt.arrived(tabs);
+    })));
+  };
+  const addCity = (cityId: number) => {
+    const add = { type: "addCity", cityId } as const;
+    if (!world.can(add)) return;
+    void world.send(add);
+    closePicker();
+  };
+  function captureClose(button: HTMLButtonElement) {
+    const sheet = sheetRef.current;
+    const search = searchRef.current;
+    const pane = returnWorld.current;
+    const tabs = pane?.closest("[data-heir-thin-layer='clock-world']");
+    if (!sheet || !search || !pane || !tabs) return undefined;
+    const read = () => runtime.runSync(Effect.flatMap(ClockViewMachine, (machine) => machine.get()));
+    const orderedCities = () => {
+      const current = runtime.runSync(Effect.flatMap(WorldMachine, (machine) => machine.get())).cities;
+      return current.length === visit.cities.length && current.every((id, index) => id === visit.cities[index]);
+    };
+    const current = (clock: ClockView) => clock.tab === "World" && clock.sheet.tag === "AddCity"
+      && sheetRef.current === sheet && sheet.contains(button) && searchRef.current === search && search.value === visit.query
+      && returnWorld.current === pane && tabs.contains(pane) && orderedCities();
+    if (!current(read())) return undefined;
+    return {
+      current,
+      arrived: (anchor: Element) => {
+        const clock = read();
+        return anchor === tabs && returnWorld.current === pane && tabs.contains(pane) && pane.getClientRects().length > 0
+          && !sheet.isConnected && clock.tab === "World" && clock.sheet.tag === "NoSheet" && orderedCities();
+      },
+    };
+  }
+  const bindClose = (button: HTMLButtonElement | null) => {
+    closeRef.current = button;
+    if (button === null) return undefined;
+    const release = standalone ? thinScreenDestination(button, () => {
+      const receipt = captureClose(button);
+      guardedCloseRef.current = receipt?.current;
+      return receipt?.arrived;
+    }, visit) : bindScreenControlVisit(button, closeReady ? visit : false);
+    return () => { release(); if (closeRef.current === button) closeRef.current = null; };
+  };
+  const bindClear = (button: HTMLButtonElement | null) => {
+    if (button === null) return;
+    return thinScreenDestination(button, () => {
+      const sheet = sheetRef.current;
+      const search = searchRef.current;
+      if (!sheet || !search || search.value !== query) return undefined;
+      return (anchor) => anchor === sheet && searchRef.current === search && search.value === ""
+        && sheet.querySelector("[data-heir-clock-city-catalog]") !== null;
+    }, query);
+  };
+  return (
+    <Sheet open onOpenChange={(opened) => (opened ? undefined : closePicker(closeRef.current ?? undefined))}>
+      <SheetContent ref={sheetRef} data-heir-clock-sheet="" title="Add city" closeLabel="Close add city" data-heir-thin-layer="clock-add-city" withAskHeir
+        onOpenAutoFocus={(event) => {
+          const search = searchRef.current;
+          if (!search) return;
+          event.preventDefault();
+          search.focus();
+        }}
+        closeButtonProps={{ ref: !standalone || closeReady ? bindClose : undefined,
+          "data-heir-thin-control": standalone && closeReady ? "clock-world" : undefined,
+          "data-screen-press-receipt": standalone ? undefined : "" }}>
+        <div className="flex flex-col gap-3 py-1">
+          <SearchField ref={searchRef} aria-label="Search cities" placeholder="Search cities" data-heir-thin-control="" value={query} onValueChange={setQuery}
+            clearButtonProps={query !== "" && query === asked
+              ? { ref: bindClear, "data-heir-thin-control": "clock-add-city", "data-consequence": "none" } : undefined} />
+          {matches.length === 0 ? (
+            <p role="status" className="px-4 py-6 text-center text-sm text-muted-foreground">No matching cities</p>
+          ) : (
+            <ListGroup data-heir-clock-city-catalog={asked === "" ? "" : undefined}>
+              {matches.map((entry) => {
+                const pinned = cities.includes(entry.id);
+                const reading = readings.get(entry.timeZone);
+                const canAdd = !pinned && world.can({ type: "addCity", cityId: entry.id });
+                return (
+                  <ListRow
+                    key={entry.id}
+                    title={entry.city}
+                    detail={`${entry.region} · ${reading ? reading.offsetLabel : entry.timeZone}`}
+                    trailing={pinned ? "Added" : reading ? `${reading.time}${reading.period ? ` ${reading.period}` : ""}` : undefined}
+                    disabled={!canAdd}
+                    onClick={() => addCity(entry.id)}
+                  />
+                );
+              })}
+            </ListGroup>
+          )}
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/** World Clock tab with local hero clock, pinned city cards, reordering, and city picker sheet. */
+export function WorldClockTab({ runtime }: WorldClockTabProps) {
+  const world = useWorld(runtime);
+  const view = useClockView(runtime);
+  const meta = useClockMeta(runtime);
+  const minuteNow = useClockMinute(runtime);
+  const worldRef = useRef<HTMLElement>(null);
+
+  const hostZone = localTimeZone();
+  const cities = world.state?.cities ?? noCities;
+  const hostRef = useMemo(
+    () => (minuteNow > 0 ? hostClockReference(minuteNow, hostZone) : undefined),
+    [minuteNow, hostZone],
+  );
+
+  const pickerOpen = view.state?.sheet.tag === "AddCity";
+  const canOpenAddCity = view.can({ type: "openSheet", sheet: { tag: "AddCity" } });
+  const pinnedReadings = useMemo(
+    () => readingsIn(cities.flatMap((cityId) => cityById(cityId)?.timeZone ?? []), minuteNow, meta.hour24, hostZone, hostRef),
+    [cities, minuteNow, meta.hour24, hostZone, hostRef],
+  );
+
+  const openAddCity = () => {
+    if (canOpenAddCity) void view.send({ type: "openSheet", sheet: { tag: "AddCity" } });
+  };
+
+  return (
+    <section ref={worldRef} aria-label="World Clock" className="flex flex-col gap-3.5">
+      <LocalHero runtime={runtime} hour24={meta.hour24} />
+
+      {cities.length > 0 ? (
+        <div className="flex justify-end">
+          <Button
+            size="sm"
+            className="min-h-11 rounded-full px-4"
+            aria-label="Add city"
+            data-heir-thin-control="clock-add-city"
+            disabled={!canOpenAddCity}
+            onClick={openAddCity}
+          >
+            <Plus aria-hidden className="size-4.5" />
+            Add city
+          </Button>
+        </div>
+      ) : null}
+
+      {cities.length === 0 ? (
+        <EmptyState icon={<Globe aria-hidden />} title="No cities">
+          <Button className="rounded-full px-5" data-heir-thin-control="clock-add-city" disabled={!canOpenAddCity} onClick={openAddCity}>
+            <Plus aria-hidden className="size-4.5" />
+            Add city
+          </Button>
+        </EmptyState>
+      ) : (
+        <div className="flex flex-col gap-2.5">
+          {cities.map((cityId, index) => {
+            const entry = cityById(cityId);
+            if (!entry) return null;
+            const reading = pinnedReadings.get(entry.timeZone);
+            const prevId = index > 0 ? cities[index - 1] : undefined;
+            const nextId = index + 1 < cities.length ? cities[index + 1] : undefined;
+            const canMoveUp = prevId !== undefined && world.can({ type: "moveCity", cityId: entry.id, onto: prevId, behind: false });
+            const canMoveDown = nextId !== undefined && world.can({ type: "moveCity", cityId: entry.id, onto: nextId, behind: true });
+            const canRemove = world.can({ type: "removeCity", cityId: entry.id });
+            const daytime = reading?.isDaytime ?? true;
+            const tone = daytime ? "day" : "night";
+            return (
+              <Card key={entry.id} className="rounded-tile border-0 bg-secondary px-4 py-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <span
+                      aria-label={daytime ? "Daytime" : "Nighttime"}
+                      className={cn("flex size-9 shrink-0 items-center justify-center rounded-full", dayTone[tone])}
+                    >
+                      {daytime ? <Sun aria-hidden className="size-4.5" /> : <Moon aria-hidden className="size-4.5" />}
+                    </span>
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-base font-semibold text-foreground">{entry.city}</span>
+                      <span className="text-xs tabular-nums text-muted-foreground">
+                        {reading ? `${reading.dayDelta} · ${reading.offsetLabel} · ${reading.zoneAbbr}` : entry.region}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex items-baseline gap-1">
+                      <span className="text-2xl font-light tracking-tight tabular-nums text-foreground">{reading?.time ?? "--:--"}</span>
+                      {reading?.period && <span className="text-xs font-medium text-muted-foreground">{reading.period}</span>}
+                    </div>
+                    <Menu>
+                      <MenuTrigger asChild>
+                        <Button variant="ghost" size="icon" aria-label={`${entry.city} options`}>
+                          <Ellipsis aria-hidden className="size-4.5 text-muted-foreground" />
+                        </Button>
+                      </MenuTrigger>
+                      <MenuContent className="min-w-44">
+                        <MenuItem
+                          disabled={!canMoveUp}
+                          onSelect={() => prevId !== undefined && canMoveUp && void world.send({ type: "moveCity", cityId: entry.id, onto: prevId, behind: false })}
+                        >
+                          <ArrowUp aria-hidden className="size-4.5" />
+                          Move up
+                        </MenuItem>
+                        <MenuItem
+                          disabled={!canMoveDown}
+                          onSelect={() => nextId !== undefined && canMoveDown && void world.send({ type: "moveCity", cityId: entry.id, onto: nextId, behind: true })}
+                        >
+                          <ArrowDown aria-hidden className="size-4.5" />
+                          Move down
+                        </MenuItem>
+                        <MenuItem
+                          destructive
+                          disabled={!canRemove}
+                          onSelect={() => canRemove && void world.send({ type: "removeCity", cityId: entry.id })}
+                        >
+                          <Trash2 aria-hidden className="size-4.5" />
+                          Remove
+                        </MenuItem>
+                      </MenuContent>
+                    </Menu>
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {pickerOpen && (
+        <CityPicker runtime={runtime} cities={cities} minuteNow={minuteNow} hour24={meta.hour24} hostZone={hostZone} hostRef={hostRef}
+          returnWorld={worldRef} />
+      )}
+    </section>
+  );
+}

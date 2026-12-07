@@ -1,0 +1,102 @@
+# Heir OS branding layer
+
+This extends the existing Heir identity and native Android screens. It does not replace
+Settings, SystemUI, the keyguard, navigation controllers, permissions or account flows.
+
+## Reused implementation
+
+| Surface | Reused authority | Heir customization |
+| --- | --- | --- |
+| Boot animation | Existing Heir SVG; pinned elizaOS/os brand-independent frame packer | Heir blue field, white mark, short reveal |
+| Lock/Home wallpaper | Existing Heir launcher mark and palette; Android WallpaperManager | True-black wallpaper with no artwork ("Ink"); native clock and notifications remain |
+| Native Settings, Wi-Fi, screen security | Complete AOSP Settings activities and preference hierarchy | DeviceDefault/Material color roles and app label |
+| Shade and Quick Settings | Complete AOSP SystemUI controllers, tiles and notification layouts | Shared system palette and Heir labels |
+| Navigation | Existing Android navigation overlays and security gates | Gesture navigation enabled as the OS boot default via `ro.boot.vendor.overlay.theme`; three buttons remain a Settings option and recovery fallback |
+| Keyboard | Complete AOSP LatinIME input engine, languages, suggestions and accessibility | Heir light/dark colors; dark default when no theme preference has been saved |
+| First-run setup | Existing Provision enterprise branch, completion and disable logic; existing Heir account/permission onboarding | An additive welcome step links to the full native Wi-Fi/security screens and then Heir |
+
+The initial firmware splash and unlocked-bootloader warning belong to Google's signed
+firmware. Hardware manufacturer, provider identities, legal notices, security/error colors
+and truthful permission text are not relabeled as Heir-owned services.
+
+## Build and admission
+
+Boot-animation generation uses the hash-pinned shared OS packer recorded in `tools.lock.json`
+(pending alignment with the workspace `eliza.lock.json` pin when branding staging is ported into
+`apps/app/scripts/aosp.ts`). Legacy scripts referenced in earlier revisions (`scripts/generate-heir-os-branding.ts`,
+`scripts/stage-heir-os-branding.py`, `test/aosp-fresh-presets.test.py`) live under `legacy/` and are not
+invoked by `apps/app/scripts/aosp.ts` yet.
+
+Five explicit overlay packages use unique Heir identities and a declared priority above
+the retained factory overlays. This avoids the duplicate package names used by factory
+and automatically generated framework overlays. LatinIME alone uses the static product
+overlay path because its theme uses private app attributes.
+
+Provisioning changes under `provision/` retain Android's existing device-owner branch and completion
+methods. The main Heir app remains nonprivileged. The separate existing platform provisioner owns
+provisioning and default Home selection; its wallpaper action uses the normal platform API.
+Existing user theme preferences are preserved during first-run completion. Applying Heir
+wallpaper/colors is an explicit user action.
+
+Component compile, packaged image verification and physical screen checks are separate gates.
+Current source/assets are preparation, not evidence that every branded screen is installed
+or accepted. Verify light/dark contrast, 200% text, RTL, lock/AOD, shade/Quick Settings,
+Wi-Fi, VPN, hotspot, screen security, permissions, accessibility, gestures and the Back/Home button fallback.
+Never reset device provisioning or wipe the owner merely to preview the welcome screen.
+
+## Home/Back and keyboard policy
+
+`branding.mk` sets `ro.boot.vendor.overlay.theme=com.android.internal.systemui.navbar.gestural`
+so OverlayManagerService activates Android's standard mutable gestural navigation overlay by
+default at boot whenever no navigation-mode overlay is enabled (covering both fresh installs
+and dirty flashes). The Heir OS welcome also ensures the gestural overlay during fresh
+primary-user setup while `USER_SETUP_COMPLETE == 0` and retries at setup completion if the
+overlay service was unavailable at first. Any explicit navigation mode choice (including
+switching back to three-button navigation in Settings), managed profiles, and secondary users
+keep their settings. Android owns the gesture regions and dimensions; `HeirFrameworkOverlay`
+keeps `config_navBarInteractionMode=0` as the recovery fallback when gesture activation is
+unavailable.
+`home-back-keyboard.patch` keeps its default-off Launcher3 product resource
+(`config_heir_home_back_only`); Heir's overlay leaves it `false`, so Recents and
+quick-switch work as in AOSP. A separate product resource (`config_heir_hide_taskbar_handle`,
+default `false` in `hidden-navigation-handle.patch` and `true` in `HeirNavigationOverlay`)
+hides only the Launcher3 taskbar gesture handle. Standard Heir image staging includes that
+render-only change.
+
+LatinIME's default-theme resource applies only without a saved theme choice. Input engines,
+languages, predictions, correction, emoji, dictation affordances and permission behavior remain
+the existing implementation. Both light and dark themes retain their existing style items.
+LatinIME's overlay is compiled into its APK through the scoped
+`PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS` entry: its private style attributes cannot be
+resolved from a separately generated runtime-overlay package. Other packages retain
+their normal overlay behavior.
+
+`home-back-keyboard-inputs.json` records each edited file's base and patched SHA-256.
+Note that `apps/app/scripts/aosp.ts` does not yet apply `home-back-keyboard.patch` automatically.
+
+## Power and assistant defaults
+
+`HeirFrameworkOverlay` (`overlay/frameworks/base/core/res/res/values/config.xml`) sets the
+default assistant package and long-press Power behavior independently of the optional offline
+listener. Power + Volume Up keeps the power menu; `heir-secure-camera.xml` overlays explicitly
+enable `config_cameraDoubleTapPowerGestureEnabled=true` and set `config_cameraGesturePackage=com.android.camera2`;
+emergency gestures and short-press keep factory values. Saved assistant and power preferences remain authoritative.
+Framework source: `frameworks/base@94b4c163b7dfe5ce3607f7bb8456f9573f7de57d`,
+`core/res/res/values/config.xml` and `PhoneWindowManager.java`.
+
+## Keyboard dictation
+
+The stock LatinIME microphone dispatches `CODE_SHORTCUT` to
+`RichInputMethodManager.switchToShortcutIme()`, which returns silently when no auxiliary IME is
+installed (`packages/inputmethods/LatinIME@afe0d5c261c3a0c88b38894981a7b332da93e7dd`). The
+launcher APK supplies `HeirKeyboardDictationService` and `HeirQuickSettingsTile` under
+`apps/app/android/app/src/launcher/` (alongside `HeirAssistActivity` and
+`HeirPowerVoiceActivity` in `apps/app/android/app/src/main/`); standalone APKs do not
+register the launcher-only tile or dictation service.
+
+The framework overlay `heir-keyboard-dictation.xml` sets the system voice package. The pinned
+framework's `updateDefaultVoiceImeIfNeededLocked()` (`InputMethodManagerService.java`) enables
+the preinstalled service and writes `DEFAULT_VOICE_INPUT_METHOD` when its identity changes; the
+selected keyboard and a later owner opt-out are preserved. There is no per-phone settings script.
+Device acceptance covers Start/Stop insertion, Cancel, Back, field/account switch, lock/call
+interruption, password denial, owner opt-out and IME focus while switching.

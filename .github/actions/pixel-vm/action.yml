@@ -1,0 +1,11 @@
+name: Pixel VM
+description: >
+  TODO: inert. HEIR has no GCP project for Pixel hosts. Do not point this action
+  at HEIR's projects or workload identity pools.
+
+runs:
+  using: composite
+  steps:
+    - name: Inert until HEIR infrastructure exists
+      shell: bash
+      run: echo "inert: HEIR infrastructure is not configured"

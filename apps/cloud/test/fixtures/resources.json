@@ -1,0 +1,14 @@
+{
+  "production": {
+    "workerName": "heir-test-api",
+    "accountId": "test-dummy-value-5",
+    "zone": "placeholder.heir.es",
+    "hyperdriveId": "fedcba9876543210fedcba9876543210"
+  },
+  "staging": {
+    "workerName": "heir-test-api-staging",
+    "accountId": "test-dummy-value-5",
+    "zone": "placeholder.heir.es",
+    "hyperdriveId": "00000000000000000000000000000011"
+  }
+}

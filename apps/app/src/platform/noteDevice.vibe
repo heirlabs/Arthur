@@ -1,0 +1,265 @@
+// spec/app/notes/recording.md, "Story: Record a voice note"; spec/app/notes/microphone.md, "Story: Allow the microphone for a voice note"; spec/app/notes/voice.md, "Story: Listen to a voice note"
+import type { NotesTrashRecordingCleanup } from "@elizaos/plugin-notes-client"
+import type { Command } from "../../gen/app__notes__recording.effect.vibe"
+import type { Grant } from "../../gen/kit__permission.ts"
+import { createShelf, fresh, shelfChanges } from "../runtime/index.vibe"
+import { registered } from "./device.vibe"
+import { subscribePluginListener } from "./capacitor.ts"
+import { Agent } from "./agent.vibe"
+import { ownerAt } from "./owner.vibe"
+import { noteClientFor } from "./notes.vibe"
+import { type SavedNoteWindow, readSavedNote } from "./voice.vibe"
+import { browserNoteDevice, browserNotesSupported } from "./noteBrowser.vibe"
+import { browserNotesRecognitionAvailable, requestBrowserNoteTranscription } from "./noteTranscription.vibe"
+import { Base64 } from "effect/encoding"
+
+module native {
+  import type { PluginListenerHandle } from "@capacitor/core"
+  import type { NotesTrashRecordingCleanup } from "@elizaos/plugin-notes-client"
+  import type { Command } from "../../gen/app__notes__recording.effect.vibe"
+  import { plugin as capacitorPlugin } from "./capacitor.ts"
+
+  export type Earlier = "records" | "trash" | "folders"
+  export type NotesEvent = "recordingChanged" | "openRequested" | "playbackStarted"
+
+  export interface NotesPlugin {
+    permission(): Promise<unknown>
+    requestMicrophone(): Promise<unknown>
+    status(): Promise<unknown>
+    start(input: { readonly ownerDigest: string; readonly folderId?: string }): Promise<unknown>
+    command(input: { readonly recordingId: string; readonly command: Command }): Promise<unknown>
+    retain(input: { readonly recordingId: string; readonly noteId: string }): Promise<unknown>
+    discard(input: { readonly recordingId: string }): Promise<void>
+    describe(input: { readonly audioId: string }): Promise<unknown>
+    play(input: { readonly audioId: string; readonly noteId: string; readonly offsetMs: number; readonly requestId: string }): Promise<unknown>
+    halt(): Promise<unknown>
+    purge(input: NotesTrashRecordingCleanup): Promise<unknown>
+    consumeOpen(): Promise<unknown>
+    previousExists(): Promise<unknown>
+    share(input: { readonly channel: "Email" | "Messages"; readonly title: string; readonly text: string }): Promise<unknown>
+    settings(): Promise<unknown>
+    readPrevious(input: { readonly area: Earlier }): Promise<unknown>
+    addListener(event: NotesEvent, received: (value: unknown) => void): Promise<PluginListenerHandle>
+  }
+
+  /** Heir's registered device recorder. @throws {never} */
+  export function client(): NotesPlugin {
+    return capacitorPlugin<NotesPlugin>("HeirNotes")
+  }
+
+  /** The credential-free binding the device journal uses for this agent owner. */
+  export async function ownerDigest(id: string): Promise<string> {
+    const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id)))
+    return Array.from(bytes, (one) => one.toString(16).padStart(2, "0")).join("")
+  }
+}
+import { type Earlier, type NotesPlugin, client, ownerDigest } from native
+export { ownerDigest }
+export const transcriptWindowMs = 25000
+
+const Segment = Schema.Struct({ segmentId: Schema.NonEmptyString, durationMs: Schema.Int, text: Schema.optionalKey(Schema.String) })
+const TapeReply = Schema.Struct({
+  state: Schema.Literals(["idle", "recording", "paused", "stopped"]),
+  recordingId: Schema.optionalKey(Schema.NonEmptyString),
+  recovered: Schema.optionalKey(Schema.Boolean),
+  binding: Schema.optionalKey(Schema.Struct({ ownerDigest: Schema.NonEmptyString, folderId: Schema.NullOr(Schema.String) })),
+  stopReason: Schema.optionalKey(Schema.String),
+  canonicalSavePending: Schema.optionalKey(Schema.Boolean),
+  durationMs: Schema.optionalKey(Schema.Int),
+  segments: Schema.optionalKey(Schema.Array(Segment)),
+  peak: Schema.optionalKey(Schema.Number),
+})
+const Permission = Schema.Struct({ grant: Schema.String })
+const RecordedReply = Schema.Struct({ audioId: Schema.NonEmptyString, noteId: Schema.NonEmptyString, durationMs: Schema.Int })
+const Heard = Schema.Struct({ text: Schema.String.check(Schema.isMaxLength(8000)), local: Schema.Literal(true) })
+const Played = Schema.Struct({ ok: Schema.Boolean })
+schema PlaybackStarted { requestId: string }
+const Offered = Schema.Struct({ open: Schema.Boolean })
+const EarlierPresence = Schema.Struct({ present: Schema.Boolean })
+const EarlierText = Schema.Struct({ text: Schema.NullOr(Schema.String) })
+export type Tape = typeof TapeReply.Type
+export type Recorded = typeof RecordedReply.Type
+type Playback = { readonly request: string, readonly nativeRequest: string, readonly started: boolean }
+
+export error RecordingUnavailable
+
+/** Audio custody and microphone permission belong to the device hosting Notes. */
+export service NoteDevice {
+  readonly available: boolean
+  readonly onWeb: boolean
+  readonly canPlay: boolean
+  readonly canTranscribe: boolean
+  readonly changed: Stream.Stream<Tape>
+  readonly openAsked: Stream.Stream<void>
+  readonly playbackStarts: Stream.Stream<string>
+  permission(): Grant!!
+  request(): Grant!!
+  status(ownerDigest?: string): Tape!RecordingUnavailable
+  retire(): void!!
+  start(ownerDigest: string, folderId?: string): Tape!RecordingUnavailable
+  command(recordingId: string, command: Command): Tape!RecordingUnavailable
+  retain(recordingId: string, noteId: string): Recorded!RecordingUnavailable
+  discard(recordingId: string): void!RecordingUnavailable
+  describe(audioId: string): Recorded!RecordingUnavailable
+  transcriptionReady(audioId: string, noteId: string): boolean!!
+  transcribe(window: SavedNoteWindow): string!RecordingUnavailable
+  clearTranscriptAudio(): void!!
+  play(audioId: string, noteId: string, offsetMs: number, request: string): boolean!!
+  playbackStarted(request: string): boolean!!
+  halt(): boolean!!
+  canPurge(audioId: string): boolean
+  purge(receipt: NotesTrashRecordingCleanup): boolean!!
+  consumeOpen(): boolean!!
+  previousExists(): boolean!!
+  share(channel: "Email" | "Messages", title: string, text: string): void!!
+  settings(): void!!
+  earlier(area: Earlier): (string | null)!RecordingUnavailable
+}
+
+const absent = () => new RecordingUnavailable()
+const noTape = (): Tape => ({ state: "idle" })
+
+export const noteDevice = Layer.effect(NoteDevice, effect {
+  const agent = try Agent
+  const api = registered("HeirNotes") ? client() : undefined
+  const purges = Semaphore.makeUnsafe(1)
+  const notes = noteClientFor(agent.runtime)
+  const browser = try sync(() => api === undefined && browserNotesSupported() ? browserNoteDevice() : undefined)
+  const browserRecognition = browser !== undefined && (try sync(browserNotesRecognitionAvailable))
+  const canTranscribe = api !== undefined && registered("HeirVoiceCloud") || browserRecognition
+  effect function localReady(): boolean!! {
+    const status = timeout(tryPromise(requestBrowserNoteTranscription), "5 seconds") catch () => undefined
+    return typeof status === "object" && status !== null && "local" in status && status.local === true
+  }
+  const available = api !== undefined || browser?.available === true
+  const canPurge = (audioId: string) => audioId.startsWith("browser-audio-") ? browser !== undefined : api !== undefined
+  const web = <A>(call: () => Promise<A>) => tryPromise({ try: call, catch: absent })
+  const asked = <A>(call: (native: NotesPlugin) => Promise<A>) => api === undefined ? Effect.fail(absent()) : tryPromise({ try: () => call(api), catch: absent })
+  const decoded = <A>(schema: Schema.Decoder<A>, raw: unknown) => mapError(Schema.decodeUnknownEffect(schema)(raw), absent)
+  const read = <A>(schema: Schema.Decoder<A>, call: (native: NotesPlugin) => Promise<unknown>) => flatMap(asked(call), (raw) => decoded(schema, raw))
+  const granted = (raw: Effect.Effect<{ readonly grant: string }, RecordingUnavailable>) => Effect.map(
+    Effect.orElseSucceed(raw, () => ({ grant: "prompt" })),
+    ({ grant }): Grant => grant === "granted" ? "Granted" : grant === "denied" ? "Denied" : "Unasked",
+  )
+  const listen = <A>(event: "recordingChanged" | "openRequested", onEvent: (raw: unknown, emit: (value: A) => void) => void): Stream.Stream<A> =>
+    api === undefined ? Stream.empty : Stream.callback<A>((queue) => Effect.asVoid(acquireRelease(
+      Effect.orElseSucceed(tryPromise(() => api.addListener(event, (raw) => onEvent(raw, (value) => { Queue.offerUnsafe(queue, value) }))), () => undefined),
+      (listener) => listener === undefined ? Effect.void : ignore(tryPromise(() => listener.remove())),
+    )))
+  const nativeChanged = listen<Tape>("recordingChanged", (raw, emit) => {
+    const report = Schema.decodeUnknownOption(TapeReply)(raw)
+    if (Option.isSome(report)) emit(report.value)
+  })
+  const changed = browser === undefined ? nativeChanged : Stream.callback<Tape>((queue) => Effect.asVoid(acquireRelease(
+    sync(() => browser.observe((report) => { Queue.offerUnsafe(queue, report) })),
+    (remove) => sync(remove),
+  )))
+  const openAsked = listen<void>("openRequested", (_raw, emit) => emit(undefined))
+  const playback = createShelf<Playback | undefined>(undefined)
+  const playbackStarts = Stream.map(Stream.filter(shelfChanges(playback), (item): item is Playback => item?.started === true),
+    (item) => item.request)
+  return {
+    available, onWeb: browser !== undefined, canPurge, canPlay: api !== undefined || browser !== undefined, canTranscribe, changed, openAsked, playbackStarts,
+    permission: () => granted(browser === undefined ? read(Permission, (native) => native.permission()) : web(() => browser.permission())),
+    request: () => granted(browser === undefined ? read(Permission, (native) => native.requestMicrophone()) : web(() => browser.request())),
+    status: (ownerDigest?: string) => browser !== undefined ? web(() => browser.status(ownerDigest))
+      : api !== undefined ? read(TapeReply, (native) => native.status()) : succeed(noTape()),
+    retire: () => sync(() => browser?.retire()),
+    start: (ownerDigest: string, folderId?: string) => browser === undefined
+      ? read(TapeReply, (native) => native.start({ ownerDigest, ...(folderId === undefined ? {} : { folderId }) }))
+      : web(() => browser.start(ownerDigest, folderId)),
+    command: (recordingId: string, command: Command) => browser === undefined
+      ? read(TapeReply, (native) => native.command({ recordingId, command }))
+      : web(() => browser.command(recordingId, command)),
+    retain: (recordingId: string, noteId: string) => browser === undefined
+      ? read(RecordedReply, (native) => native.retain({ recordingId, noteId }))
+      : web(() => browser.retain(recordingId, noteId)),
+    discard: (recordingId: string) => browser === undefined
+      ? asked((native) => native.discard({ recordingId }))
+      : web(() => browser.discard(recordingId)),
+    describe: (audioId: string) => browser === undefined
+      ? read(RecordedReply, (native) => native.describe({ audioId }))
+      : tryPromise({ try: () => browser.describe(audioId), catch: absent }),
+    effect transcriptionReady(audioId: string, noteId: string) {
+      if (browser === undefined) return canTranscribe
+      if (!browserRecognition) return false
+      const audio = tryPromise(() => browser.describe(audioId)) catch () => undefined
+      return audio?.audioId === audioId && audio.noteId === noteId && (try localReady())
+    },
+    clearTranscriptAudio: () => sync(() => browser?.transcript.clear()),
+    effect transcribe(window: SavedNoteWindow) {
+      if (!canTranscribe) throw new RecordingUnavailable()
+      if (browser !== undefined && browserRecognition) {
+        if (window.offsetMs === 0 && !(try localReady())) throw new RecordingUnavailable()
+        const frames = try tryPromise({ try: (signal) => browser.transcript.read(window, transcriptWindowMs, signal), catch: absent })
+        if (frames.byteLength === 0) return ""
+        const request = tryPromise({ try: (signal) => requestBrowserNoteTranscription(signal, Base64.encode(frames)), catch: absent })
+        const returned = timeout(request, "120 seconds") catch effect () => { throw new RecordingUnavailable() }
+        const heard = try decoded(Heard, returned)
+        return heard.text
+      }
+      const requestId = `notes-${fresh()}`
+      const raw = try tryPromise({ try: (signal) => readSavedNote(window, requestId, signal), catch: absent })
+      return (try decoded(Heard, raw)).text
+    },
+    effect play(audioId: string, noteId: string, offsetMs: number, request: string) {
+      const requestId = fresh()
+      playback.set({ request, nativeRequest: requestId, started: false })
+      const active = () => playback.get()?.nativeRequest === requestId
+      const started = () => {
+        const current = playback.get()
+        if (current?.nativeRequest === requestId && !current.started) playback.set({ ...current, started: true })
+      }
+      const stopWatching = api === undefined ? undefined : subscribePluginListener((active) => api.addListener("playbackStarted", (raw) => {
+        if (!active()) return
+        const report = Schema.decodeUnknownOption(PlaybackStarted)(raw)
+        if (Option.isSome(report) && report.value.requestId === requestId) started()
+      }))
+      const playing = browser === undefined
+        ? Effect.orElseSucceed(Effect.map(read(Played, (native) => active()
+            ? native.play({ audioId, noteId, offsetMs, requestId }) : Promise.resolve({ ok: false })), ({ ok }) => ok), () => false)
+        : Effect.orElseSucceed(tryPromise(() => browser.play(audioId, noteId, offsetMs, started)), () => false)
+      return try Effect.ensuring(playing, sync(() => {
+        if (active()) playback.reset()
+        stopWatching?.()
+      }))
+    },
+    playbackStarted: (request: string) => sync(() => {
+      const current = playback.get()
+      return current?.request === request && current.started
+    }),
+    effect halt() {
+      playback.reset()
+      if (browser !== undefined) return try sync(() => browser.halt())
+      const result = read(Played, (native) => native.halt()) catch () => undefined
+      return result?.ok === true
+    },
+    purge: (receipt: NotesTrashRecordingCleanup) => Semaphore.withPermit(purges, effect {
+      if (!canPurge(receipt.audioId)) return false
+      if (browser !== undefined) {
+        const scope = Effect.provideService(ownerAt(), Agent, agent)
+        const before = scope catch () => undefined
+        if (before === undefined) return false
+        const gone = tryPromise(() => browser.purge(receipt)) catch () => false
+        if (!gone || (scope catch () => undefined) !== before) return false
+        const request = HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post("/api/heir/notes/browser-cleanup"), receipt)
+        const returned = agent.call(request) catch () => undefined
+        if ((scope catch () => undefined) !== before) return false
+        if (typeof returned === "object" && returned !== null && "status" in returned && returned.status === "confirmed") return true
+        const pending = tryPromise((signal) => notes.readTrashRecordingCleanup(signal)) catch () => undefined
+        return pending !== undefined && !pending.some((row) => row.audioId === receipt.audioId || row.operationId === receipt.operationId)
+          && (scope catch () => undefined) === before
+      }
+      const result = asked((native) => native.purge(receipt)) catch () => undefined
+      return typeof result === "object" && result !== null && "status" in result && result.status === "purged"
+        && "audioId" in result && result.audioId === receipt.audioId
+        && "noteId" in result && result.noteId === receipt.noteId
+        && "operationId" in result && result.operationId === receipt.operationId
+    }),
+    consumeOpen: () => Effect.catch(Effect.map(read(Offered, (native) => native.consumeOpen()), ({ open }) => open), () => succeed(false)),
+    share: (channel: "Email" | "Messages", title: string, text: string) => ignore(asked((native) => native.share({ channel, title, text }))),
+    settings: () => ignore(asked((native) => native.settings())),
+    previousExists: () => Effect.catch(Effect.map(read(EarlierPresence, (native) => native.previousExists()), ({ present }) => present), () => succeed(false)),
+    earlier: (area: Earlier) => api !== undefined ? Effect.map(read(EarlierText, (native) => native.readPrevious({ area })), (read) => read.text) : succeed(null),
+  }
+})

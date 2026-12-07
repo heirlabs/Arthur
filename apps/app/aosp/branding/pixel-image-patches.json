@@ -1,0 +1,5 @@
+[
+  "alarm-volume/heir-alarm-volume.patch",
+  "shared-storage/heir-shared-storage.patch",
+  "verified-boot/heir-stallion-verified-boot.patch"
+]

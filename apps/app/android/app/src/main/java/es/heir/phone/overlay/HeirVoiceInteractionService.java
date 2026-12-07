@@ -1,0 +1,126 @@
+package es.heir.phone.overlay;
+
+import es.heir.phone.HeirAgentService;
+import es.heir.phone.BuildConfig;
+import es.heir.phone.MainActivity;
+import android.content.ComponentName;
+import android.content.Context;
+import android.os.Bundle;
+import android.service.voice.VoiceInteractionService;
+import android.service.voice.VoiceInteractionSession;
+import java.lang.ref.WeakReference;
+
+/** {@code ROLE_ASSISTANT} entry service hosting the system-wide Ask Arthur overlay across Launcher3 and third-party apps. */
+public final class HeirVoiceInteractionService extends VoiceInteractionService {
+    public static final String EXTRA_ENTRY_SOURCE = "heir.overlay.entrySource";
+    public static final String EXTRA_START_VOICE = "heir.overlay.startVoice";
+    public static final String EXTRA_INITIAL_QUERY = "heir.overlay.initialQuery";
+    private static final String FLOATING_ENTRY = "heir.overlay.floatingEntry";
+
+    private static volatile WeakReference<HeirVoiceInteractionService> liveService = new WeakReference<>(null);
+
+    @Override public void onReady() {
+        super.onReady();
+        liveService = new WeakReference<>(this);
+        ensureResidentAgentStarted(this);
+        if (BuildConfig.HEIR_CORE_HEADLESS) {
+            HeirBootReceiver.bootstrapHeadlessCore(this, "voice_interaction_ready");
+        }
+    }
+
+    @Override public void onShutdown() {
+        HeirVoiceInteractionService current = liveService.get();
+        if (current == this) {
+            liveService = new WeakReference<>(null);
+        }
+        super.onShutdown();
+    }
+
+    static boolean showFloatingScreen(Context context, String entry) {
+        HeirVoiceInteractionService service = liveService.get();
+        if (service == null) return false;
+        try {
+            if (!isActiveService(context, new ComponentName(context, HeirVoiceInteractionService.class))) return false;
+            Bundle args = new Bundle();
+            args.putString(FLOATING_ENTRY, entry);
+            service.showSession(args, VoiceInteractionSession.SHOW_WITH_ASSIST);
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    static String floatingEntry(Bundle args) {
+        return args == null ? null : args.getString(FLOATING_ENTRY);
+    }
+
+    /** Shows only an already-bound {@link VoiceInteractionSession} overlay, returning {@code false} when unbound. */
+    public static boolean showActiveOverlay(Context context, String entrySource, String initialQuery, boolean startVoice) {
+        return showActiveOverlay(context, buildOverlayArgs(entrySource, initialQuery, startVoice));
+    }
+
+    /** Shows only an already-bound {@link VoiceInteractionSession} overlay, returning {@code false} when unbound. */
+    public static boolean showActiveOverlay(Context context, Bundle args) {
+        HeirVoiceInteractionService service = liveService.get();
+        if (service == null) return false;
+        if (context != null) {
+            ensureResidentAgentStarted(context);
+        }
+        Bundle payload = args == null ? new Bundle() : new Bundle(args);
+        try {
+            service.showSession(
+                payload,
+                VoiceInteractionSession.SHOW_WITH_ASSIST | VoiceInteractionSession.SHOW_WITH_SCREENSHOT
+            );
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /** Shows the Ask Arthur overlay with explicit entry source, optional initial query, and voice start flag. */
+    public static boolean showOverlay(Context context, String entrySource, String initialQuery, boolean startVoice) {
+        return showOverlay(context, buildOverlayArgs(entrySource, initialQuery, startVoice));
+    }
+
+    /** Shows the active Ask Arthur overlay, expanding {@link HeirFloatingOverlayController} in headless {@code core} mode or falling back to {@link MainActivity#openTextAsk}. */
+    public static boolean showOverlay(Context context, Bundle args) {
+        if (BuildConfig.HEIR_CORE_HEADLESS && context != null) {
+            ensureResidentAgentStarted(context);
+            Bundle payload = args == null ? new Bundle() : new Bundle(args);
+            HeirFloatingOverlayService.start(context);
+            HeirFloatingOverlayController.shared(context).expandFromAssist(
+                payload.getString(EXTRA_ENTRY_SOURCE),
+                payload.getString(EXTRA_INITIAL_QUERY),
+                payload.getBoolean(EXTRA_START_VOICE, false)
+            );
+            return true;
+        }
+        if (showActiveOverlay(context, args)) return true;
+        return MainActivity.openTextAsk(context);
+    }
+
+    private static Bundle buildOverlayArgs(String entrySource, String initialQuery, boolean startVoice) {
+        Bundle args = new Bundle();
+        if (entrySource != null && !entrySource.isBlank()) {
+            args.putString(EXTRA_ENTRY_SOURCE, entrySource);
+        }
+        if (initialQuery != null && !initialQuery.isBlank()) {
+            args.putString(EXTRA_INITIAL_QUERY, initialQuery);
+        }
+        args.putBoolean(EXTRA_START_VOICE, startVoice);
+        return args;
+    }
+
+    /** Starts the resident agent service automatically if it is currently stopped on cold boot. */
+    public static void ensureResidentAgentStarted(Context context) {
+        if (context == null) return;
+        try {
+            String state = HeirAgentService.status(context).optString("state", "");
+            if ("stopped".equals(state) || ("failed".equals(state) && HeirAgentService.shouldUseLocalRunner(context))) {
+                HeirAgentService.startAgent(context);
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+}

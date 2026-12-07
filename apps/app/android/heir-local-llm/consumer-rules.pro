@@ -1,0 +1,2 @@
+-keep class es.heir.phone.localllm.HeirLocalLlmPlugin { *; }
+-keep class ai.eliza.voice.VoiceNative { *; }

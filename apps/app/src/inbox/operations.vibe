@@ -1,0 +1,321 @@
+// spec/app/inbox/sending.md, "Story: Send a draft I reviewed"; spec/app/inbox/sending.md, "Story: Archive or trash mail, with Undo"; spec/app/inbox/sending.md, "Story: Restore mail I archived or trashed"
+import { inboxOperationKey } from "@elizaos/plugin-inbox-client"
+import * as Inbox from "../../gen/app__inbox.effect.vibe"
+import { accessOf } from "../../gen/app__inbox.effect.vibe"
+import * as Sending from "../../gen/app__inbox__sending.effect.vibe"
+import type { Effect as Out, Event, Kind } from "../../gen/app__inbox__sending.effect.vibe"
+import type { Actor } from "../../gen/app__inbox__access.ts"
+import type { MailOperation } from "@elizaos/cloud"
+import { Cloud, earlierSlot } from "../platform/index.vibe"
+import { type Attempts, Time, type Job, answer, contained, hearing, reacting, run, started, stop, together, untimed, type SentBy } from "../runtime/index.vibe"
+import * as Drafts from "../../gen/app__inbox__drafts.effect.vibe"
+import type { Event as DraftEvent } from "../../gen/app__inbox__drafts.effect.vibe"
+import { type Attached, Letters } from "./composer.vibe"
+import { Mail, type Proposal, asked, operate, operationStoreVersion, recorded, relabel } from "./gmail.vibe"
+import { ownerChanges } from "./mailbox.vibe"
+import { From } from "../runtime/index.vibe"
+
+const labels = {
+  Archive: "archive", Trash: "trash", Unarchive: "unarchive", Untrash: "untrash",
+  Star: "star", Unstar: "unstar", MarkRead: "mark-read", MarkUnread: "mark-unread",
+} as const
+
+type Files = Pick<Extract<Proposal, { mode: string }>, "attachments" | "forwardAttachments">
+
+function filesOf(files: readonly Attached[]): { readonly fields: Files; readonly matches: (review: MailOperation["review"]) => boolean } | undefined {
+  const picked = files.flatMap((file) => file.data === undefined ? [] : [{ name: file.name, mimeType: file.mimeType, dataBase64: file.data }])
+  const carried = files.flatMap((file) => file.original === undefined ? [] : [{ file, source: file.original }])
+  const source = carried[0]?.source
+  if (source !== undefined && carried.some((part) => part.source.messageId !== source.messageId || part.source.historyId !== source.historyId)) return undefined
+  return {
+    fields: {
+      ...(picked.length === 0 ? {} : { attachments: picked }),
+      ...(source === undefined ? {} : { forwardAttachments: { messageId: source.messageId, historyId: source.historyId, partIds: carried.map((part) => part.source.partId) } }),
+    },
+    matches: (review) => carried.length === 0 || (review !== undefined && "forwardedAttachments" in review
+      && carried.length === review.forwardedAttachments.length && carried.every(({ file, source }, index) => {
+        const checked = review.forwardedAttachments[index]
+        return checked?.partId === source.partId && checked.name === file.name && checked.mimeType === file.mimeType && checked.size === file.size
+      })),
+  }
+}
+
+// spec/app/inbox/sending.md, "The answer to the request in flight ends it; a reply that does not match it, or none, leaves it unknown"; spec/app/inbox/sending.md, "Stars and read state change only for the selected messages reviewed by the owner"
+/** Each message of a change, once, under its own key within the attempt: done only where every one was, known only where every one is. */
+effect function changed(attempt: number, kind: Kind, account: number, messages: ReadonlyArray<number>, revision: number): Event!!(Attempts | Cloud | Mail | Inbox.Machine) {
+  if (!(kind in labels)) return { type: "answered", attempt, done: false, matches: true, gmail: 0 }
+  const confirmed = try (try Inbox.Machine).get()
+  if (Sending.checksSelection(kind) && (confirmed.selected.account !== account || confirmed.revision !== revision)) {
+    return { type: "answered", attempt, done: false, matches: true, gmail: 0 }
+  }
+  const ledger = try Mail
+  const generation = ledger.generation(account)
+  const reviewed = messages.map((message) => ({ message, history: ledger.card(message)?.metadata.historyId ?? "" }))
+  let done = true
+  let known = true
+  for (const [at, target] of reviewed.entries()) {
+    if (ledger.generation(account) !== generation) return { type: "answered", attempt, done: false, matches: at === 0, gmail: 0 }
+    const ended = try relabel(attempt, account, target.message, labels[kind as keyof typeof labels], at, target.history)
+    done = done && ended.done
+    known = known && ended.known && (ended.done || at === 0)
+    if (!ended.done) break
+  }
+  return { type: "answered", attempt, done, matches: known, gmail: 0 }
+}
+
+// spec/app/inbox/sending.md, "A recorded operation sends its one request, for its own account under that account's grant now, exactly as reviewed: a draft while it is at the revision shown and its hand-over is written to the phone, archive and Trash once the undo window has passed"
+/** The draft `draft` sent from `account` exactly as the owner wrote it, once, under the attempt's own key. */
+effect function sent(attempt: number, account: number, draft: number, gmail: number): Event!!(Attempts | Cloud | Mail | Letters) {
+  const letters = try Letters
+  const words = letters.words(draft)
+  const copy = gmail === 0 ? undefined : letters.copy(gmail)
+  const files = filesOf(words.files)
+  if (files === undefined) return { type: "answered", attempt, done: false, matches: true, gmail: 0 }
+  const ended = try operate(attempt, account, {
+    kind: "send", mode: words.mode, to: words.to, cc: words.cc, bcc: words.bcc, subject: words.subject, bodyText: words.text,
+    ...(words.answers === undefined ? {} : { replyMessageId: words.answers }),
+    ...(copy?.account === account ? { draftId: copy.id, expectedDigest: copy.digest } : {}),
+    ...files.fields,
+  }, { matches: files.matches })
+  return { type: "answered", attempt, done: ended.done, matches: ended.known, gmail: 0 }
+}
+
+// spec/app/inbox/sending.md, "Story: Save my draft to Gmail, or delete it there, knowingly"
+/** The draft `draft` saved to Gmail's Drafts, over its copy `gmail` where it has one, or that copy deleted, once, under the attempt's own key. */
+effect function drafted(attempt: number, kind: Kind, account: number, draft: number, gmail: number): Event!!(Attempts | Cloud | Mail | Letters) {
+  const letters = try Letters
+  const words = letters.words(draft)
+  const copy = letters.copy(gmail)
+  const files = filesOf(words.files)
+  if (files === undefined) return { type: "answered", attempt, done: false, matches: true, gmail: 0 }
+  if (kind !== "SaveDraft" && copy?.account !== account) return { type: "answered", attempt, done: false, matches: true, gmail: 0 }
+  const ended = kind === "DeleteDraft"
+    ? try operate(attempt, account, { kind: "draft-delete", draftId: copy?.id ?? "", expectedDigest: copy?.digest ?? "", confirmPermanentDelete: true })
+    : try operate(attempt, account, {
+      kind: kind === "SaveDraft" ? "draft-create" : "draft-replace", mode: words.mode, to: words.to, cc: words.cc, bcc: words.bcc, subject: words.subject, bodyText: words.text,
+      ...(words.answers === undefined ? {} : { replyMessageId: words.answers }),
+      ...(copy === undefined || kind === "SaveDraft" ? {} : { draftId: copy.id, expectedDigest: copy.digest }),
+      ...files.fields,
+    }, { matches: files.matches })
+  const id = ended.result?.["draftId"]
+  const digest = ended.result?.["providerDigest"]
+  const saved = ended.done && kind !== "DeleteDraft" && typeof id === "string" && typeof digest === "string" ? letters.copied(account, id, digest) : 0
+  const done = ended.done && (kind === "DeleteDraft" || (saved !== 0 && (try letters.keepCopies())))
+  return { type: "answered", attempt, done, matches: ended.known && (!ended.done || done), gmail: done ? saved : 0 }
+}
+
+/** The request the earlier Heir sent an operation under, and its kind as Gmail names it, for each attempt taken in from it. */
+export service Earlier {
+  take(attempt: number, requestId: string, kind: Proposal["kind"]): void
+  of(attempt: number): { readonly requestId: string; readonly kind: Proposal["kind"] } | undefined
+  /** Keep the raw record read from `slot` before clearing it so draft adoption can inspect it without racing. */
+  remember(slot: string, raw: string): void
+  seen(slot: string): string | undefined
+}
+
+const earlier = Layer.sync(Earlier, () => {
+  const taken = new Map<number, { readonly requestId: string; readonly kind: Proposal["kind"] }>()
+  const remembered = new Map<string, string>()
+  return {
+    take: (attempt: number, requestId: string, kind: Proposal["kind"]) => void taken.set(attempt, { requestId, kind }),
+    of: (attempt: number) => taken.get(attempt),
+    remember: (slot: string, raw: string) => void remembered.set(slot, raw),
+    seen: (slot: string) => remembered.get(slot),
+  }
+})
+
+/** The earlier Heir's kinds this one takes in: a send and each change to a Gmail draft. */
+const earlierKinds = { send: "Send", "draft-create": "SaveDraft", "draft-replace": "ReplaceDraft", "draft-delete": "DeleteDraft" } as const satisfies Partial<Record<Proposal["kind"], Kind>>
+
+/** The earlier Heir's record of an account's one operation, as far as this one reads it. */
+const EarlierRecord = Schema.fromJsonString(Schema.Struct({
+  requestId: Schema.NonEmptyString,
+  phase: Schema.Literals(["preparing", "review", "dispatching", "observed"]),
+  proposal: Schema.Struct({ kind: Schema.String }),
+  receipt: Schema.NullOr(Schema.Struct({ state: Schema.String })),
+}))
+const decodeEarlier = Schema.decodeUnknownOption(EarlierRecord)
+
+/** The cloud environments the earlier Heir kept an owner's mail under. */
+const earlierEnvironments = ["production", "staging"] as const
+
+// spec/app/inbox/sending.md, "What the earlier Heir sent, or never heard the answer to, is taken in as the operation in flight, is never sent again, and ends as Gmail's record of it says"
+/** Gmail's record of what the earlier Heir sent as attempt `attempt`, read once: it ends the attempt as any answer does. */
+effect function settled(attempt: number, kind: Kind, account: number): Event!!(Cloud | Mail | Letters | Earlier) {
+  const taken = (try Earlier).of(attempt)
+  if (taken === undefined) return { type: "replyLost", attempt }
+  const ended = try recorded(account, taken.requestId, taken.kind)
+  const letters = try Letters
+  const id = ended.result?.["draftId"]
+  const digest = ended.result?.["providerDigest"]
+  const saved = ended.done && kind === "SaveDraft" && typeof id === "string" && typeof digest === "string" ? letters.copied(account, id, digest) : 0
+  const done = ended.done && (kind !== "SaveDraft" || (saved !== 0 && (try letters.keepCopies())))
+  return { type: "answered", attempt, done, matches: ended.known && (!ended.done || done), gmail: done ? saved : 0 }
+}
+
+/**
+ * Take in what the earlier Heir kept of `account`'s one operation, for the owner `user` of `organization`: one it
+ * had sent, or never heard the answer to, becomes the operation in flight here; one it was still preparing or
+ * reviewing, or had settled, is cleared. Its record is cleared only once this one is kept or it was dropped.
+ * This is the sole owner of clearing `inbox-operation:v1:*`.
+ */
+effect function takeIn(account: number, grant: string, user: string, organization: string): void!!(Sending.Machine | Earlier) {
+  const operations = try Sending.Machine
+  const held = try Earlier
+  for (const environment of earlierEnvironments) {
+    const slotKey = try inboxOperationKey(JSON.stringify([environment, user, organization]), grant)
+    const slot = earlierSlot(slotKey)
+    const kept = slot.read() catch () => Option.none<string>()
+    if (Option.isNone(kept)) continue
+    held.remember(slotKey, kept.value)
+    const record = decodeEarlier(kept.value)
+    if (Option.isNone(record)) continue
+    const { requestId, phase, proposal, receipt } = record.value
+    if (!(proposal.kind in earlierKinds)) continue
+    const settledThere = receipt?.state === "succeeded" || receipt?.state === "rejected"
+    if (phase === "preparing" || phase === "review" || (phase === "observed" && settledThere)) {
+      try ignore(slot.clear())
+      continue
+    }
+    const kind = earlierKinds[proposal.kind as keyof typeof earlierKinds]
+    const now = try operations.get()
+    const event = { type: "earlierFound", kind, account, draft: -(now.attempts + 1) } as const
+    if (!Sending.canEarlierFound(now, kind, account, event.draft, "World")) continue
+    held.take(now.attempts + 1, requestId, proposal.kind as Proposal["kind"])
+    const taken = try exit(operations.send(event, From.world))
+    if (Exit.isSuccess(taken)) try ignore(slot.clear())
+  }
+}
+
+/** Queue one draft lifecycle event in emission order so a later effect never cancels or overtakes an earlier one. */
+function tellDraft(queue: Queue.Queue<DraftEvent>, event: DraftEvent): Job<Event, never, SentBy<Actor>> {
+  Queue.offerUnsafe(queue, event)
+  return stop("draft")
+}
+
+function carry(fx: Out, draftEvents: Queue.Queue<DraftEvent>): Job<Event, Cloud | Mail | Letters | Inbox.Machine | Earlier, SentBy<Actor>> {
+  return match (fx) {
+    when { tag: "ReadRecord", let attempt, let kind, let account }:
+      answer(`record ${attempt}`, settled(attempt, kind, account), { type: "replyLost", attempt }, From.world);
+    when { tag: "Request", kind: "Send", let attempt, let access, let draft, let gmail }:
+      answer(`request ${attempt}`, sent(attempt, access.account, draft, gmail), { type: "replyLost", attempt }, From.world);
+    when { tag: "Request", kind: "SaveDraft", let attempt, let access, let draft, let gmail }:
+      answer(`request ${attempt}`, drafted(attempt, "SaveDraft", access.account, draft, gmail), { type: "replyLost", attempt }, From.world);
+    when { tag: "Request", kind: "ReplaceDraft", let attempt, let access, let draft, let gmail }:
+      answer(`request ${attempt}`, drafted(attempt, "ReplaceDraft", access.account, draft, gmail), { type: "replyLost", attempt }, From.world);
+    when { tag: "Request", kind: "DeleteDraft", let attempt, let access, let draft, let gmail }:
+      answer(`request ${attempt}`, drafted(attempt, "DeleteDraft", access.account, draft, gmail), { type: "replyLost", attempt }, From.world);
+    when { tag: "Request", let attempt, let kind, let access, let messages, let revision }:
+      answer(`request ${attempt}`, changed(attempt, kind, access.account, messages, revision), { type: "replyLost", attempt }, From.world);
+    // spec/app/inbox/index.md, "Messages handed to an operation are no longer chosen; once a change to the account's mail ends the first page is read again, and when its outcome is unknown the list says it may be out of date until Refresh"
+    when { tag: "Changed", let account, let known }: run("changed", effect { try ignore((try Inbox.Machine).send({ type: "changed", account, known })) }, From.world);
+    // spec/app/inbox/sending.md, "While the account's grant lacks consent to send, nothing is sent, and Turn on opens Google authorization": the tap's authorization effect consumes this output with its reserved browser.
+    when { tag: "OpenGoogleAccess" }: stop("access");
+    // spec/app/inbox/drafts.md, "The draft an operation is confirmed for is handed to it, and the hand-over is written to the phone before the operation goes out"
+    when { tag: "HandOver", let draft, let attempt, let use }: tellDraft(draftEvents, { type: "handedOver", draft, attempt, use });
+    // spec/app/inbox/drafts.md, "Once its send is confirmed, a draft unchanged since the revision sent is forgotten; one edited after it, or whose write is in flight, is kept and marked as sent"
+    when { tag: "Cleanup", let draft, let attempt, let revision }: tellDraft(draftEvents, { type: "sentAway", draft, attempt, revision });
+    // spec/app/inbox/drafts.md, "Every other end of the operation a draft was handed to: an unknown send is remembered with its revision; a save lands or leaves the draft unsure of Gmail's copy; a deletion forgets the draft; anything refused or stopped leaves it as it was"
+    when { tag: "Ended", let draft, let attempt, let outcome, let revision, let gmail }: tellDraft(draftEvents, { type: "ended", draft, attempt, result: outcome, revision, gmail });
+  }
+}
+
+// spec/app/inbox/sending.md, "A recorded operation sends its one request, for its own account under that account's grant now, exactly as reviewed: a draft while it is at the revision shown and its hand-over is written to the phone, archive and Trash once the undo window has passed"
+/** A change held for the undo window goes out once the window has passed, under the grant its account has then. */
+const released = started(effect {
+  const operations = try Sending.Machine
+  const list = try Inbox.Machine
+  const time = try Time
+  const held = Stream.zipLatest(operations.changes, list.changes) |> Stream.map(%, ([op, mailbox]) => ({
+    holding: op.undo.holding,
+    until: op.undo.until,
+    modify: accessOf(mailbox, op.account).grant.modify,
+  })) |> Stream.changesWith(%, (a, b) => a.holding === b.holding && a.until === b.until && a.modify === b.modify)
+  try Stream.runForEach(Stream.switchMap(held, (state) => (state.holding === "Held" && state.modify ? Stream.fromEffect(time.until(state.until)) : Stream.empty)), effect () => {
+    const access = accessOf(try list.get(), (try operations.get()).account)
+    try contained(operations.send({ type: "dispatchNow", access, revision: 0, kept: false, now: untimed }, From.world), "releasing a held change")
+  })
+}, "releasing a held change")
+
+/** A recorded operation with no undo window goes out as soon as it is ready: a restore at once, a draft once its hand-over is written to the phone. */
+const dispatched = started(effect {
+  const operations = try Sending.Machine
+  const list = try Inbox.Machine
+  const drafts = try Drafts.Machine
+  const ready = Stream.zipLatest(Stream.zipLatest(operations.changes, drafts.changes), list.changes) |> Stream.map(%, ([[op, draft], mailbox]) => ({
+    attempt: op.attempt.id,
+    recorded: op.attempt.outcome === "Recorded" && !Sending.holdable(op.kind),
+    draft: Sending.ofDraft(op.kind),
+    kept: Drafts.keptWith(draft, op.draft, op.attempt.id),
+    revision: Drafts.letterNamed(draft, op.draft).revision,
+    account: op.account,
+    access: accessOf(mailbox, op.account),
+  }))
+  try Stream.runForEach(Stream.changesWith(ready, (a, b) => JSON.stringify(a) === JSON.stringify(b)), effect (fact) => {
+    if (!fact.recorded) return
+    if (fact.draft && !fact.kept) return
+    try ignore(operations.send({ type: "dispatchNow", access: fact.access, revision: fact.draft ? fact.revision : 0, kept: fact.draft, now: untimed }, From.world))
+  })
+}, "dispatching a recorded operation")
+
+// spec/app/inbox/sending.md, "Losing the grant stops a review open and an operation recorded and not yet sent; a request already sent is never disowned"; spec/app/inbox/sending.md, "A change to what is under review, or to a draft whose operation is recorded and not yet sent, stops it and says it must be looked at again"
+const told = started(effect {
+  const operations = try Sending.Machine
+  const list = try Inbox.Machine
+  const drafts = try Drafts.Machine
+  const facts = Stream.zipLatest(Stream.zipLatest(list.changes, operations.changes), drafts.changes) |> Stream.map(%, ([[mailbox, held], draft]) => {
+    const forDraft = Sending.ofDraft(held.kind)
+    const watching = held.review.showing || (held.attempt.outcome === "Recorded" && !held.withdrawn && forDraft)
+    const draftRevision = draft.open && draft.letter.id === held.draft
+      ? draft.letter.revision
+      : draft.shelf.shelved.includes(held.draft) ? Drafts.letterNamed(draft, held.draft).revision : 0
+    return {
+      access: accessOf(mailbox, held.account),
+      revision: forDraft ? draftRevision : mailbox.revision,
+      review: watching && (!forDraft || held.draft !== 0),
+    }
+  })
+  try Stream.runForEach(Stream.changesWith(facts, (a, b) => JSON.stringify(a) === JSON.stringify(b)), effect (fact) => {
+    try contained(operations.send({ type: "accessChanged", access: fact.access }, From.world), "the grant of the change")
+    if (fact.review) try ignore(operations.send({ type: "outdated", revision: fact.revision }, From.world))
+  })
+}, "following the list")
+
+const sessions = hearing(ownerChanges, Sending.Machine, (): Event => ({ type: "sessionChanged" }), From.world)
+
+// spec/app/inbox/sending.md, "What the earlier Heir sent, or never heard the answer to, is taken in as the operation in flight, is never sent again, and ends as Gmail's record of it says"
+/** Each answer naming the accounts looks for what the earlier Heir kept of each one's operation. */
+const earlierTaken = started(effect {
+  const list = try Inbox.Machine
+  const ledger = try Mail
+  const { client } = try Cloud
+  const answered = Stream.changesWith(Stream.filter(list.changes, (state) => state.signedIn && state.accounts.status === "Loaded"), (a, b) => a.accounts.ticket === b.accounts.ticket)
+  try Stream.runForEach(answered, effect (state) => {
+    const owner = effect { return try asked((signal) => client.account({ signal })) } catch () => undefined
+    if (owner === undefined) return
+    for (const linked of state.connected) {
+      const grant = ledger.grant(linked.account)
+      if (grant !== undefined) try contained(takeIn(linked.account, grant, owner.id, owner.organization_id), "taking in the earlier Heir's operation")
+    }
+  })
+}, "taking in the earlier Heir's operations")
+
+const draftRelay = Layer.unwrap(effect {
+  const draftEvents = try Effect.acquireRelease(Queue.unbounded<DraftEvent>(), Queue.shutdown)
+  const deliverDrafts = started(effect {
+    const drafts = try Drafts.Machine
+    try Stream.runForEach(Stream.fromQueue(draftEvents), effect (event) => {
+      if ((try drafts.get()).load.status === "Loading") {
+        try Stream.runHead(Stream.filter(drafts.changes, (state) => state.load.status !== "Loading"))
+      }
+      try contained(drafts.send(event, From.world), "telling the composer")
+    })
+  }, "telling the composer")
+  return together(
+    reacting(Sending, { keep: operationStoreVersion, open: [{ type: "restart" }, From.world], carry: (fx) => carry(fx, draftEvents) }),
+    deliverDrafts,
+  )
+})
+
+/** Archive, Trash and their restores: kept across restarts, held for the undo window, and sent through the owner's cloud. */
+export const operations = together(Layer.provideMerge(draftRelay, earlier), released, dispatched, told, sessions, earlierTaken)

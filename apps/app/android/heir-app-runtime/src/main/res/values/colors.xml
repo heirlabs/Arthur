@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="heir_background">#FFFFFF</color>
+    <color name="heir_foreground">#000000</color>
+    <color name="heir_primary">#0000FF</color>
+    <color name="heir_primary_foreground">#FFFFFF</color>
+    <color name="heir_surface">#FAFAFA</color>
+    <color name="heir_border">#E6E6E6</color>
+</resources>

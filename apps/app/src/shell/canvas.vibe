@@ -1,0 +1,259 @@
+// spec/app/shell/keyboard.md, "Story: Type without the page turning sideways"
+import * as Canvas from "../../gen/app__shell__keyboard.effect.vibe"
+import type { Event, Field } from "../../gen/app__shell__keyboard.effect.vibe"
+import { Device, native } from "../platform/index.vibe"
+import { Launcher } from "../platform/index.vibe"
+import { applying, contained, reacting, started, together } from "../runtime/index.vibe"
+
+module page {
+  import type { Field } from "../../gen/app__shell__keyboard.ts"
+  export type Heard = "resize" | "focus" | "front" | number | { readonly keyboard: boolean }
+
+  export interface DesktopPreview {
+    readonly left: number
+    readonly top: number
+    readonly width: number
+    readonly height: number
+    readonly scale: number
+  }
+
+  import { createShelf } from "../runtime/index.vibe"
+
+  const reference = { width: 412, height: 915, top: 24 }
+  const previewShelf = createShelf<DesktopPreview | undefined>(undefined)
+
+  /** The desktop preview's logical canvas and its position in the measured browser window. @throws {never} */
+  export const desktopPreview = { snapshot: previewShelf.snapshot, subscribe: previewShelf.subscribe, reset: previewShelf.reset }
+
+  function publishPreview(next: DesktopPreview | undefined): void {
+    const current = previewShelf.get()
+    if (current?.left === next?.left && current?.scale === next?.scale) return
+    previewShelf.set(next)
+  }
+
+  /** The window as measured: its width, its height, and the height left to the page above the keyboard. @throws {never} */
+  export function measured(phone: boolean): { width: number; height: number; visible: number } {
+    const width = Math.round(window.innerWidth)
+    const height = Math.round(window.innerHeight)
+    const visible = Math.max(1, Math.round(Math.min(height, window.visualViewport?.height ?? height)))
+    if (phone || width <= 600 || window.matchMedia("(pointer: coarse)").matches) {
+      publishPreview(undefined)
+      return { width, height, visible }
+    }
+    const scale = Math.min(1, Math.max(1, visible - 2 * reference.top) / reference.height)
+    publishPreview({ ...reference, left: (width - reference.width * scale) / 2, scale })
+    return { width: reference.width, height: reference.height, visible: reference.height }
+  }
+  function primaryPointer(): MediaQueryList | undefined {
+    return typeof window === "undefined" ? undefined : window.matchMedia?.("(pointer: coarse)")
+  }
+
+  /** @throws {never} */
+  export function coarsePointer(): boolean { return primaryPointer()?.matches ?? false }
+
+  /** @throws {never} */
+  export function watchPrimaryPointer(changed: () => void): () => void {
+    const media = primaryPointer()
+    media?.addEventListener("change", changed)
+    return () => media?.removeEventListener("change", changed)
+  }
+
+  const textInputs = new Set(["email", "number", "password", "search", "tel", "text", "url"])
+
+  function editable(element: Element | null): element is HTMLElement {
+    if (!(element instanceof HTMLElement)) return false
+    if (element instanceof HTMLInputElement) return textInputs.has(element.type) && !element.readOnly && !element.matches(":disabled")
+    if (element instanceof HTMLTextAreaElement) return !element.readOnly && !element.matches(":disabled")
+    return element.isContentEditable
+  }
+
+  /** What has focus: Ask Arthur's composer, another field, or nothing that takes text. @throws {never} */
+  export function focused(): Field {
+    const active = document.activeElement
+    if (!editable(active)) return "NoField"
+    return active.closest("[data-heir-composer]") ? "Composer" : "OtherField"
+  }
+
+  /** Android's most recent IME report, if this page has received one. @throws {never} */
+  export function nativeKeyboard(): boolean | undefined {
+    if (typeof document === "undefined") return undefined
+    const kept = document.documentElement.dataset.heirNativeKeyboard
+    return kept === "true" ? true : kept === "false" ? false : undefined
+  }
+
+  /** Each change of the window, of the space above the keyboard and of focus. @throws {never} */
+  export function watched(heard: (what: Heard) => void): () => void {
+    const resize = () => heard("resize")
+    const pointer = window.matchMedia("(pointer: coarse)")
+    const focus = () => heard("focus")
+    const front = () => heard("front")
+    const insets = (event: Event) => {
+      const detail: unknown = event instanceof CustomEvent ? event.detail : undefined
+      if (typeof detail === "object" && detail !== null && "keyboard" in detail && typeof detail.keyboard === "boolean") heard({ keyboard: detail.keyboard })
+    }
+    const probe = document.createElement("span")
+    probe.setAttribute("aria-hidden", "true")
+    probe.style.cssText = "position:absolute;inset:0 auto auto 0;width:0;overflow:hidden;visibility:hidden;pointer-events:none;font-size:6.25rem;line-height:1;white-space:nowrap;contain:layout"
+    probe.textContent = "M"
+    document.body.append(probe)
+    const text = () => {
+      const size = Number.parseFloat(getComputedStyle(document.documentElement).fontSize)
+      const scale = probe.offsetHeight || (Number.isFinite(size) && size > 0 ? Math.round(size / 16 * 100) : 100)
+      heard(scale)
+    }
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(text)
+    observer?.observe(probe)
+    let ownSize = document.documentElement.style.fontSize
+    const changed = new MutationObserver(() => {
+      const next = document.documentElement.style.fontSize
+      if (next === ownSize) return
+      ownSize = next
+      text()
+    })
+    changed.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] })
+    text()
+    window.addEventListener("resize", resize)
+    pointer.addEventListener("change", resize)
+    window.addEventListener("focus", front)
+    window.addEventListener("heir-insets", insets)
+    window.visualViewport?.addEventListener("resize", resize)
+    document.addEventListener("focusin", focus)
+    document.addEventListener("focusout", focus)
+    const keyboard = nativeKeyboard()
+    if (keyboard !== undefined) heard({ keyboard })
+    return () => {
+      window.removeEventListener("resize", resize)
+      pointer.removeEventListener("change", resize)
+      window.removeEventListener("focus", front)
+      window.removeEventListener("heir-insets", insets)
+      window.visualViewport?.removeEventListener("resize", resize)
+      document.removeEventListener("focusin", focus)
+      document.removeEventListener("focusout", focus)
+      observer?.disconnect()
+      changed.disconnect()
+      probe.remove()
+    }
+  }
+  /** @throws {never} */
+  export const paged = (): boolean => typeof window !== "undefined" && typeof document !== "undefined"
+
+  /** Publish measured text scale for CSS alongside the canvas state. @throws {never} */
+  export function sized(scale: number): void {
+    if (typeof document === "undefined") return
+    const next = String(scale / 100)
+    if (document.documentElement.style.getPropertyValue("--heir-text-scale") !== next) {
+      document.documentElement.style.setProperty("--heir-text-scale", next)
+    }
+  }
+
+  /** Publish the available viewport height for CSS modals and sheets (Contract C1). @throws {never} */
+  export function viewportHeight(value: string): void {
+    if (typeof document === "undefined") return
+    if (document.documentElement.style.getPropertyValue("--heir-viewport-height") !== value) {
+      document.documentElement.style.setProperty("--heir-viewport-height", value)
+    }
+  }
+
+  /** Put away the composer if it still owns the field. @throws {never} */
+  export function releaseComposer(): void {
+    const active = typeof document === "undefined" ? null : document.activeElement
+    if (editable(active) && active.closest("[data-heir-composer]")) active.blur()
+  }
+}
+import { type DesktopPreview, type Heard, coarsePointer, desktopPreview, focused, measured, nativeKeyboard, paged, releaseComposer, sized, viewportHeight, watched, watchPrimaryPointer } from page
+export { type DesktopPreview, coarsePointer, desktopPreview, watchPrimaryPointer }
+
+export function landscapeHomeInput(frame: Canvas.Canvas | undefined): boolean {
+  return native() && frame?.mounted === true && frame.landscape && !frame.voice
+}
+
+export function homeEditFrame(frame: Canvas.Canvas | undefined): boolean {
+  return frame?.mounted === true && !frame.voice && !frame.covered && frame.keyboard !== "Shown" && frame.field === "NoField"
+}
+
+/** The modal Add to Home shelf keeps its own composer while its frame still belongs to Home. */
+export function homeAddFrame(frame: Canvas.Canvas | undefined): boolean {
+  return frame?.mounted === true && !frame.voice && frame.field !== "OtherField"
+}
+
+/** The Home edit bar also takes its two visible buttons in portrait with Ask Arthur's own composer. */
+export function homeEditButtonsFrame(frame: Canvas.Canvas | undefined): boolean {
+  return homeEditFrame(frame) || (frame?.landscape === false && homeAddFrame(frame))
+}
+
+// spec/app/shell/keyboard.md, "Where Android reports the keyboard, the keyboard hiding puts the composer away, unless it hid to hand the composer to voice"
+/** Preserve the focused composer during a voice handoff on a phone reporting its keyboard. */
+export effect function keyboardVoice(voice: boolean): void!!Canvas.Machine {
+  const shown = nativeKeyboard()
+  const canvas = try Canvas.Machine
+  const state = try canvas.get()
+  if (shown === undefined) {
+    if (Canvas.canVoiceBeforeKeyboard(state, voice)) try contained(canvas.send({ type: "voiceBeforeKeyboard", voice }), "voice owning the composer")
+  } else if (state.voice !== voice && Canvas.canKeyboardReported(state, shown, voice)) {
+    try contained(canvas.send({ type: "keyboardReported", shown, voice }), "the keyboard")
+  }
+}
+
+// spec/app/shell/keyboard.md, "At the same width, a shorter window while a field has focus is the keyboard; a new width while a field has focus, within a fifth of the height kept, is a rotation, and the width kept stands in for the new height; any other change takes the height measured"
+const followed = started(effect {
+  if (!paged()) return
+  const canvas = try Canvas.Machine
+  const launcher = try Launcher
+  const device = try Device
+  const presented = try launcher.presentation()
+  const tell = (event: Event) => contained(canvas.send(event), "the canvas")
+  const window0 = measured(presented.phone)
+  try tell({ type: "mount", width: window0.width, height: window0.height, launcher: presented.launcher })
+  const dom = Stream.callback<Heard>((queue) => acquireRelease(sync(() => watched((what) => { Queue.offerUnsafe(queue, what) })), (off) => sync(off)))
+  const changes = Stream.merge(dom, Stream.as(Stream.filter(device.visible, (shown) => shown), "front" as const))
+  try Stream.runForEach(changes, effect (what) => {
+    if (what === "front") {
+      const now = try launcher.presentation()
+      if (Canvas.canLauncherChanged(try canvas.get(), now.launcher)) try tell({ type: "launcherChanged", launcher: now.launcher })
+      return
+    }
+    const state = try canvas.get()
+    if (typeof what === "object") {
+      const shown = what.keyboard
+      if (state.keyboard !== (shown || state.voice ? "Shown" : "Hidden")) try tell({ type: "keyboardReported", shown, voice: state.voice })
+      return
+    }
+    if (typeof what === "number") {
+      if (Canvas.canMeasureText(state, what)) try tell({ type: "measureText", scale: what })
+      return
+    }
+    if (what === "focus") {
+      const field: Field = focused()
+      if (state.field !== field) try tell({ type: "focusField", focus: field })
+      return
+    }
+    const now = measured(presented.phone)
+    if (Canvas.canResize(state, now.width, now.height, now.visible)) try tell({ type: "resize", width: now.width, height: now.height, visible: now.visible })
+  })
+}, "the canvas")
+
+// spec/app/shell/keyboard.md, "Heir going to the background puts the composer away"
+const backgrounded = started(effect {
+  const canvas = try Canvas.Machine
+  try Stream.runForEach(Stream.filter((try Device).visible, (shown) => !shown), () => contained(canvas.send({ type: "background" }), "the canvas"))
+}, "the canvas going to the background")
+
+// spec/app/shell/keyboard.md, "The canvas is landscape when the window is wider than its height without the keyboard; the launcher lays a portrait phone out at 412 points, and a canvas of 760 or more is wide"; spec/app/shell/keyboard.md, "Above 150% text, larger tha Heir's own largest size, an app's header gives its title a row of its own under the way back and the screen's actions"
+const marked = applying(Canvas.Machine, (c) => ({ landscape: c.landscape, wide: c.wide, covered: c.covered, "field-keyboard": c.field === "OtherField" && (c.covered || c.keyboard === "Shown"), split: c.split, agenda: c.agenda, "title-row": Canvas.titleRow(c) }), effect (marks) => {
+  const device = try Device
+  for (const [name, on] of Object.entries(marks)) try device.mark(name, on ? "" : undefined)
+})
+
+// spec/app/shell/keyboard.md, "From 150% text a list and its item take one pane each and Calendar shows its day as an agenda; below it, a list splits from a 1000-point canvas, and Calendar shows as many 240-point day columns as fit beside its 76-point times, widened with the text, at most seven"
+const text = applying(Canvas.Machine, (c) => c.textScale, (scale) => sync(() => sized(scale)))
+
+// spec/app/shell/keyboard.md, "Story: Type without the page turning sideways"
+const height = applying(Canvas.Machine, (c) => (c.covered && c.visible > 0 ? `${c.visible}px` : "100dvh"), (value) => sync(() => viewportHeight(value)))
+
+const previewCleanup = Layer.effectDiscard(Effect.addFinalizer(() => sync(() => { desktopPreview.reset() })))
+
+// spec/app/shell/keyboard.md, "Only the composer is put away, and only when it had focus"
+const release = applying(Canvas.Machine, (c) => c.released, (count) => sync(() => { if (count > 0) releaseComposer() }))
+
+/** The canvas, in memory: measured when the shell mounts and at every change of the window, and marked on the page. */
+export const canvas = together(reacting(Canvas, {}), followed, backgrounded, marked, text, height, previewCleanup, release)

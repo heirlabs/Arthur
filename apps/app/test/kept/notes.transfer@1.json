@@ -1,0 +1,55 @@
+{
+  "key": "heir/app/notes/transfer@1",
+  "spec": "spec/app/notes/transfer.md",
+  "shape": "633e2a77c8bbbc26",
+  "sealed": {
+    "shape": "633e2a77c8bbbc26",
+    "state": "531e006fcbfdc95a"
+  },
+  "state": {
+    "owner": 0,
+    "job": "NoJob",
+    "last": "NoJob",
+    "pick": {
+      "status": "Idle",
+      "ticket": 0
+    },
+    "note": 0,
+    "revision": 0,
+    "writing": {
+      "id": 0,
+      "outcome": "Planned"
+    },
+    "visit": 0,
+    "from": 0,
+    "hidden": false,
+    "notice": "Quiet",
+    "waiting": "Quiet"
+  },
+  "earlier": [
+    {
+      "from": "629c6c38df",
+      "until": "c2bc8c0dde",
+      "state": {
+        "owner": 0,
+        "job": "NoJob",
+        "last": "NoJob",
+        "pick": {
+          "status": "Idle",
+          "ticket": 0
+        },
+        "note": 0,
+        "revision": 0,
+        "writing": {
+          "id": 0,
+          "outcome": "Planned"
+        },
+        "visit": 0,
+        "from": 0,
+        "hidden": false,
+        "notice": "Quiet",
+        "waiting": "Quiet"
+      }
+    }
+  ]
+}

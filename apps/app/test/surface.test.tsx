@@ -1,0 +1,729 @@
+// @vitest-environment happy-dom
+// spec/app/shell/index.md, "Story: Move between Home and the apps"; spec/app/settings/preferences.md, "Story: Keep my preferences through a restart"; spec/app/platform/index.md, "Story: Reach the phone's native capabilities"; spec/app/control/overlay.md, "Story: Approve and stop Heir in another app"
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import { build } from "vite";
+import { Effect, Layer, ManagedRuntime, Stream } from "effect";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as KeyValueStore from "effect/persistence/KeyValueStore";
+import { TestClock } from "effect/testing";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Machine as Shell } from "../gen/app__shell.effect.vibe";
+import { mounts } from "../src/areas.ts";
+import { Machine, type Overlay } from "../gen/app__control__overlay.effect.vibe";
+import { ControlBanner } from "../src/control/ControlBanner.tsx";
+import { externalControl } from "../src/control/control.vibe";
+import { agentAt } from "../src/platform/agent.vibe";
+import {
+  type HeirIntentDetail,
+  MAX_CONTEXT_SNAPSHOT_BYTES,
+  publishForegroundContext,
+  watchAppSurface,
+  watchOverlaySurface,
+} from "../src/platform/contextBridge.vibe";
+import {
+  SHARED_PREFERENCE_KEYS,
+  type SharedPreferenceChange,
+  isSharedPreferenceReadKey,
+  isSharedPreferenceWriteKey,
+  sharedStore,
+  subscribeSharedPreferences,
+} from "../src/platform/sharedStore.vibe";
+import { Device, phoneDevice } from "../src/platform/device.vibe";
+import { Install, install, timeOver, whole } from "../src/runtime/index.vibe";
+import {
+  SURFACE_VIEWS,
+  canWriteSharedAccountPreferences,
+  isStandaloneAppSurface,
+  lockNameFor,
+  mountsFor,
+  needsLocalOcr,
+  parseSurface,
+  parseView,
+} from "../src/surface.ts";
+import { button, closeAll, drawn, openOver, underAct } from "./heir.tsx";
+import { cloudRoute, harbour } from "./fakes/maps.ts";
+import { plugIn } from "./fakes/phone.ts";
+import { scene } from "./fakes/scene.ts";
+import { fakeWorld } from "./fakes/world.vibe";
+
+underAct();
+afterEach(closeAll);
+
+describe("Multi-surface parser, mount filtering, OCR gating, and lock scoping", () => {
+  it('opens the assigned view from a compiled standalone web bundle (spec/app/shell/index.md, "Story: Move between Home and the apps")', async () => {
+    const artifact = await build({
+      configFile: false,
+      logLevel: "silent",
+      define: {
+        "import.meta.env.VITE_HEIR_SURFACE": JSON.stringify("app"),
+        "import.meta.env.VITE_HEIR_VIEW": JSON.stringify("Clock"),
+      },
+      build: {
+        write: false,
+        lib: { entry: resolve("src/surface.ts"), formats: ["es"], fileName: "surface" },
+      },
+    });
+    const result = Array.isArray(artifact) ? artifact[0] : artifact;
+    if (!result || !("output" in result)) throw new Error("The surface build produced no output");
+    const script = result.output.find((chunk) => chunk.type === "chunk" && chunk.isEntry);
+    if (script?.type !== "chunk") throw new Error("The surface build produced no entry module");
+    const module = "data:text/javascript;base64," + Buffer.from(script.code).toString("base64");
+    const value = execFileSync(process.execPath, ["--input-type=module", "-e",
+      "const {currentSurface} = await import(process.argv[1]); process.stdout.write(JSON.stringify(currentSurface()))", module], { encoding: "utf8" });
+    expect(JSON.parse(value)).toEqual({ mode: "app", view: "Clock" });
+  });
+  // spec/app/shell/index.md, "Story: Move between Home and the apps"
+  it('resolves monolith, overlay, and app surfaces with scoped locks and lean mount filtering (spec/app/shell/index.md, "Story: Move between Home and the apps")', () => {
+    const monolith = parseSurface({});
+    expect(monolith).toEqual({ mode: "monolith" });
+    expect(lockNameFor(monolith)).toBe("heir.page");
+    expect(needsLocalOcr(monolith)).toBe(true);
+    expect(mountsFor(monolith, mounts)).toBe(mounts);
+
+    const overlay = parseSurface({ envSurface: "overlay" });
+    expect(overlay).toEqual({ mode: "overlay" });
+    expect(lockNameFor(overlay)).toBe("heir.page:overlay");
+    expect(needsLocalOcr(overlay)).toBe(false);
+    const overlayPlaces = mountsFor(overlay, mounts).map((entry) => entry.at);
+    expect(overlayPlaces.every((place) => place === "assistant" || place.startsWith("assistant/") || place === "overlay" || place === "notice")).toBe(true);
+    expect(overlayPlaces).toContain("assistant");
+    expect(overlayPlaces).toContain("notice");
+    expect(overlayPlaces).not.toContain("home");
+
+    const notes = parseSurface({ envSurface: "app", envView: "notes" });
+    expect(notes).toEqual({ mode: "app", view: "Notes" });
+    expect(lockNameFor(notes)).toBe("heir.page:app:Notes");
+    expect(needsLocalOcr(notes)).toBe(false);
+    const notesPlaces = mountsFor(notes, mounts).map((entry) => entry.at);
+    expect(notesPlaces.every((place) => place === "view:Notes" || place === "overlay" || place === "notice")).toBe(true);
+    expect(notesPlaces).toContain("view:Notes");
+    expect(notesPlaces).toContain("overlay");
+    expect(notesPlaces).toContain("notice");
+    expect(notesPlaces).not.toContain("home");
+
+    const phone = parseSurface({ search: "?surface=app&view=Phone" });
+    expect(phone).toEqual({ mode: "app", view: "Phone" });
+    expect(mountsFor(phone, mounts).map((entry) => entry.at)).toContain("phone/stage");
+    expect(mountsFor(phone, mounts).map((entry) => entry.at)).toContain("view:Phone");
+    expect(mountsFor(phone, mounts).map((entry) => entry.at)).not.toContain("view:Messages");
+
+    const settings = parseSurface({ search: "?surface=app&view=Settings" });
+    const settingsPlaces = mountsFor(settings, mounts).map((entry) => entry.at);
+    expect(settingsPlaces).toContain("view:Settings");
+    expect(settingsPlaces.some((place) => place.startsWith("settings/"))).toBe(true);
+
+    const launcher = parseSurface({ envSurface: "launcher" });
+    expect([launcher, lockNameFor(launcher), needsLocalOcr(launcher)]).toEqual([{ mode: "launcher" }, "heir.page", true]);
+    expect(mountsFor(launcher, mounts)).toBe(mounts);
+    expect(parseSurface({ envSurface: "launcher", search: "?surface=task&view=Notes" })).toEqual({ mode: "launcher" });
+
+    expect(parseSurface({ search: "?surface=overlay" })).toEqual({ mode: "overlay" });
+    expect(parseSurface({ envSurface: "overlay", search: "?surface=app&view=Notes" })).toEqual({ mode: "overlay" });
+    expect(parseSurface({ search: "?surface=app&view=NotARealView" })).toEqual({ mode: "monolith" });
+    expect(parseView("  calendar ")).toBe("Calendar");
+    expect(parseView("unknown")).toBeUndefined();
+
+    for (const view of SURFACE_VIEWS) {
+      const expectedOcr = view === "Camera" || view === "Files";
+      expect(needsLocalOcr({ mode: "app", view })).toBe(expectedOcr);
+    }
+  });
+});
+
+describe("Shared preference store split routing", () => {
+  // spec/app/settings/preferences.md, "Story: Keep my preferences through a restart"
+  it('routes allowlisted shared keys to HeirPreferences while isolating app-private keys locally (spec/app/settings/preferences.md, "Story: Keep my preferences through a restart")', async () => {
+    expect(SHARED_PREFERENCE_KEYS.every((key) => isSharedPreferenceReadKey(key) && isSharedPreferenceWriteKey(key))).toBe(true);
+    expect(SHARED_PREFERENCE_KEYS).toContain("heir.aiMode");
+    expect(SHARED_PREFERENCE_KEYS).toContain("heir.localModel");
+    expect(isSharedPreferenceReadKey("heir.appearance.v1")).toBe(true);
+    expect(isSharedPreferenceWriteKey("heir.appearance.v1")).toBe(false);
+    expect(isSharedPreferenceReadKey("notes.draft.1")).toBe(false);
+
+    const localOnly = await Effect.runPromise(
+      Effect.gen(function* () {
+        const store = yield* KeyValueStore.KeyValueStore;
+        yield* store.set("heir.appearance", "dark");
+        yield* store.set("notes.draft", "hello");
+        return {
+          appearance: yield* store.get("heir.appearance"),
+          draft: yield* store.get("notes.draft"),
+        };
+      }).pipe(Effect.provide(sharedStore(KeyValueStore.layerMemory))),
+    );
+    expect(localOnly).toEqual({ appearance: "dark", draft: "hello" });
+
+    const remoteData = new Map<string, string>([["heir.appearance.v1", "light"]]);
+    const remoteCalls: string[] = [];
+    let reachable = true;
+    let emitPrefChange: ((event: string, data: unknown) => void) | undefined;
+    const unplug = plugIn({
+      HeirPreferences: (emit) => {
+        emitPrefChange = emit;
+        return {
+          get: (options: { readonly key: string }) => {
+            remoteCalls.push(`get:${options.key}`);
+            if (!reachable) return Promise.reject(new Error("HeirPreferences unavailable"));
+            const value = remoteData.get(options.key);
+            return Promise.resolve({ found: value !== undefined, value: value ?? null });
+          },
+          set: (options: { readonly key: string; readonly value: string }) => {
+            remoteCalls.push(`set:${options.key}`);
+            if (reachable) remoteData.set(options.key, options.value);
+            return Promise.resolve({ ok: reachable });
+          },
+          remove: (options: { readonly key: string }) => {
+            remoteCalls.push(`remove:${options.key}`);
+            if (reachable) remoteData.delete(options.key);
+            return Promise.resolve({ ok: reachable });
+          },
+          snapshot: () => {
+            remoteCalls.push("snapshot");
+            return Promise.resolve({ values: Object.fromEntries(remoteData.entries()) });
+          },
+        };
+      },
+    });
+
+    try {
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const store = yield* KeyValueStore.KeyValueStore;
+          yield* store.set("heir.appearance", "dark");
+          yield* store.set("heir.textScale", "115");
+          yield* store.set("heir.aiMode", "local");
+          yield* store.set("heir.localModel", "gemma-4-e2b-it-q4");
+          yield* store.set("app.private.draft", "secret-note");
+          const migration = yield* store.get("heir.appearance.v1");
+          const scaleBytes = yield* store.getUint8Array("heir.textScale");
+          const aiMode = yield* store.get("heir.aiMode");
+          const localModel = yield* store.get("heir.localModel");
+          const keysBeforeClear = yield* store.keys;
+          yield* store.clear;
+          const afterClearPrivate = yield* store.get("app.private.draft");
+          const afterClearShared = yield* store.get("heir.appearance");
+          yield* store.remove("heir.textScale");
+          const afterRemoveScale = yield* store.get("heir.textScale");
+          return {
+            migration,
+            scaleText: scaleBytes === undefined ? undefined : new TextDecoder().decode(scaleBytes),
+            aiMode,
+            localModel,
+            keysBeforeClear: [...keysBeforeClear].sort(),
+            afterClearPrivate,
+            afterClearShared,
+            afterRemoveScale,
+          };
+        }).pipe(Effect.provide(sharedStore(KeyValueStore.layerMemory))),
+      );
+
+      expect(result.migration).toBe("light");
+      expect(result.scaleText).toBe("115");
+      expect(result.aiMode).toBe("local");
+      expect(result.localModel).toBe("gemma-4-e2b-it-q4");
+      expect(result.keysBeforeClear).toEqual([
+        "heir.aiMode",
+        "heir.appearance",
+        "heir.appearance.v1",
+        "heir.localModel",
+        "heir.textScale",
+        "app.private.draft",
+      ]);
+      expect(result.afterClearPrivate).toBeUndefined();
+      expect(result.afterClearShared).toBe("dark");
+      expect(result.afterRemoveScale).toBeUndefined();
+      expect(remoteData.has("app.private.draft")).toBe(false);
+      expect(remoteData.get("heir.aiMode")).toBe("local");
+      expect(remoteData.get("heir.localModel")).toBe("gemma-4-e2b-it-q4");
+      expect(remoteCalls).toContain("set:heir.appearance");
+      expect(remoteCalls).toContain("set:heir.aiMode");
+      expect(remoteCalls).toContain("set:heir.localModel");
+      expect(remoteCalls).toContain("remove:heir.textScale");
+      expect(remoteCalls.some((call) => call.includes("app.private.draft"))).toBe(false);
+
+      const heard: SharedPreferenceChange[] = [];
+      const stopSub = subscribeSharedPreferences((change) => { heard.push(change); });
+      await Promise.resolve();
+      emitPrefChange?.("changed", { key: "heir.appearance", value: "light" });
+      expect(heard).toEqual([{ key: "heir.appearance", value: "light" }]);
+      stopSub();
+
+      // spec/app/settings/preferences.md, "The size shown is the one the phone says it applied; when it cannot say, Heir says so and reads the size again"; spec/kit/attempt.md, "A retry keeps the number of the attempt it retries": an unreachable phone keeps no size and its install name is never written over.
+      remoteData.set("heir.install", "kept-install");
+      reachable = false;
+      remoteCalls.length = 0;
+      const unreachable = await Effect.runPromise(
+        Effect.gen(function* () {
+          const store = yield* KeyValueStore.KeyValueStore;
+          const device = yield* Device;
+          return {
+            kept: yield* device.setTextScale(120),
+            read: yield* Effect.exit(store.get("heir.appearance")),
+            install: yield* Install,
+          };
+        }).pipe(Effect.provide(Layer.mergeAll(phoneDevice, install).pipe(Layer.provideMerge(sharedStore(KeyValueStore.layerMemory))))),
+      );
+      expect([unreachable.kept, unreachable.read._tag, unreachable.install.id === "kept-install"]).toEqual([false, "Failure", false]);
+      expect(remoteData.get("heir.install")).toBe("kept-install");
+      expect(remoteCalls).not.toContain("set:heir.install");
+    } finally {
+      unplug();
+    }
+  });
+
+  it('skips Core-owned shared preference boot writes and hides dead root back controls in standalone app surfaces (spec/app/settings/preferences.md, "Story: Keep my preferences through a restart"; spec/app/shell/index.md, "Story: Move between Home and the apps")', async () => {
+    expect(isStandaloneAppSurface({ mode: "monolith" })).toBe(false);
+    expect(isStandaloneAppSurface({ mode: "launcher" })).toBe(false);
+    expect(isStandaloneAppSurface({ mode: "overlay" })).toBe(false);
+    expect(isStandaloneAppSurface({ mode: "app", view: "Calendar" })).toBe(true);
+    expect(canWriteSharedAccountPreferences({ mode: "monolith" })).toBe(true);
+    expect(canWriteSharedAccountPreferences({ mode: "launcher" })).toBe(true);
+    expect(canWriteSharedAccountPreferences({ mode: "overlay" })).toBe(true);
+    expect(canWriteSharedAccountPreferences({ mode: "app", view: "Settings" })).toBe(true);
+    expect(canWriteSharedAccountPreferences({ mode: "app", view: "Calendar" })).toBe(false);
+
+    vi.stubEnv("VITE_HEIR_SURFACE", "app");
+    vi.stubEnv("VITE_HEIR_VIEW", "Calendar");
+    const prefWrites: string[] = [];
+    const prefReads: string[] = [];
+    const stored = new Map<string, string>();
+    const nativePlugins = {
+      HeirPreferences: () => ({
+        get: (options: { readonly key: string }) => {
+          prefReads.push(options.key);
+          const value = stored.get(options.key);
+          return Promise.resolve({ found: value !== undefined, value: value ?? null });
+        },
+        set: (options: { readonly key: string }) => {
+          prefWrites.push(options.key);
+          return Promise.reject(new Error(`Package es.heir.phone.calendar may not write shared key ${options.key}`));
+        },
+        remove: (options: { readonly key: string }) => {
+          prefWrites.push(`remove:${options.key}`);
+          return Promise.reject(new Error(`Package es.heir.phone.calendar may not remove shared key ${options.key}`));
+        },
+        snapshot: () => Promise.resolve({ values: Object.fromEntries(stored.entries()) }),
+      }),
+    };
+    try {
+      expect(isStandaloneAppSurface()).toBe(true);
+      const calendarSurface = { mode: "app", view: "Calendar" } as const;
+      const world = { ...scene(), phone: true };
+      const opened = await openOver(fakeWorld(world, { nativePlugins }), mountsFor(calendarSurface, mounts), { surface: calendarSurface, world });
+      try {
+        await expect.poll(async () => {
+          await drawn(() => undefined);
+          return document.querySelector('[data-heir-surface="app"][data-heir-view="Calendar"]');
+        }, { timeout: 20_000 }).not.toBeNull();
+        expect(prefReads).toContain("heir.install");
+        expect(prefWrites).toEqual([]);
+        expect(button(/^Back/)).toBeUndefined();
+
+        stored.set("heir.install", "core-owned-install-id");
+        const keptId = await Effect.runPromise(
+          Effect.map(Install, (info) => info.id).pipe(
+            Effect.provide(install.pipe(Layer.provide(sharedStore(KeyValueStore.layerMemory)))),
+          ),
+        );
+        expect(keptId).toBe("core-owned-install-id");
+        expect(prefWrites).toEqual([]);
+      } finally {
+        await opened.close();
+      }
+
+      vi.stubEnv("VITE_HEIR_SURFACE", "app");
+      vi.stubEnv("VITE_HEIR_VIEW", "Settings");
+      const settingsWrites: string[] = [];
+      const settingsStored = new Map<string, string>();
+      const settingsPlugins = {
+        HeirPreferences: () => ({
+          get: (options: { readonly key: string }) => {
+            const value = settingsStored.get(options.key);
+            return Promise.resolve({ found: value !== undefined, value: value ?? null });
+          },
+          set: (options: { readonly key: string; readonly value: string }) => {
+            settingsWrites.push(options.key);
+            if (options.key === "heir.install") {
+              return Promise.reject(new Error("Package es.heir.phone.settings may not write shared key heir.install"));
+            }
+            settingsStored.set(options.key, options.value);
+            return Promise.resolve({ ok: true });
+          },
+          remove: (options: { readonly key: string }) => {
+            settingsStored.delete(options.key);
+            return Promise.resolve({ ok: true });
+          },
+          snapshot: () => Promise.resolve({ values: Object.fromEntries(settingsStored.entries()) }),
+        }),
+      };
+      const settingsSurface = { mode: "app", view: "Settings" } as const;
+      const settingsWorld = { ...scene(), phone: true };
+      const settingsOpened = await openOver(
+        fakeWorld(settingsWorld, { nativePlugins: settingsPlugins }),
+        mountsFor(settingsSurface, mounts),
+        { surface: settingsSurface, world: settingsWorld },
+      );
+      try {
+        await expect.poll(async () => {
+          await drawn(() => undefined);
+          return document.querySelector('[data-heir-surface="app"][data-heir-view="Settings"]');
+        }, { timeout: 20_000 }).not.toBeNull();
+        expect(settingsWrites).not.toContain("heir.install");
+        expect(settingsWrites).toContain("heir.llmModeChosen");
+        expect(settingsWrites).toContain("heir.voiceModeChosen");
+      } finally {
+        await settingsOpened.close();
+      }
+
+      vi.stubEnv("VITE_HEIR_SURFACE", "app");
+      vi.stubEnv("VITE_HEIR_VIEW", "Calendar");
+
+      const standaloneViews = ["Browser", "Inbox", "Camera", "Maps", "Reminders", "Workflows", "Files", "Contacts", "Photos"] as const;
+      for (const view of standaloneViews) {
+        const viewSurface = { mode: "app", view } as const;
+        const viewWorld = { ...scene(), phone: true };
+        const mounted = await openOver(fakeWorld(viewWorld), mountsFor(viewSurface, mounts), { surface: viewSurface, world: viewWorld });
+        try {
+          await expect.poll(async () => {
+            await drawn(() => undefined);
+            return document.querySelector(`[data-heir-surface="app"][data-heir-view="${view}"]`);
+          }, { timeout: 20_000 }).not.toBeNull();
+          expect(button(/^Back/), `${view} should hide dead root back chevron in standalone surface=app mode`).toBeUndefined();
+        } finally {
+          await mounted.close();
+        }
+      }
+
+      vi.stubEnv("VITE_HEIR_SURFACE", "monolith");
+      vi.stubEnv("VITE_HEIR_VIEW", "");
+      const monolithWorld = { ...scene(), phone: true };
+      const monolith = await openOver(fakeWorld(monolithWorld), mounts, { surface: { mode: "monolith" }, world: monolithWorld });
+      try {
+        await drawn(() => monolith.heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Calendar" }))));
+        await expect.poll(async () => {
+          await drawn(() => undefined);
+          return button(/^Back/);
+        }, { timeout: 20_000 }).toBeDefined();
+      } finally {
+        await monolith.close();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("Context bridge and system overlay touch passthrough", () => {
+  it.each(["granted", "denied"] as const)('opens the exact pending directions in standalone Maps with location %s (spec/app/maps/index.md, "Story: Let the agent help with Maps"; spec/app/platform/index.md, "Story: Reach the phone\'s native capabilities")', async (permission) => {
+    const replies: Record<string, unknown>[] = [];
+    const nativePlugins = { HeirContext: () => ({
+      publish: () => Promise.resolve({ published: true }),
+      clear: () => Promise.resolve({ cleared: true }),
+      replyAction: (reply: Record<string, unknown>) => {
+        replies.push(reply);
+        return Promise.resolve({ delivered: true });
+      },
+    }) };
+    const world = { ...scene(), phone: true };
+    const origin = { latitude: 43.73, longitude: 7.42 };
+    world.maps.allowed = permission;
+    world.maps.routes = [cloudRoute("cold-maps", origin, harbour.coordinate, 1_900, 4)];
+    const surface = { mode: "app", view: "Maps" } as const;
+    const intent = { uri: "heir://maps/", claimId: "maps-cold", nonce: "map-1", ticket: 1, payload: JSON.stringify({
+      view: "Maps",
+      mapsDirections: { kind: "start", request: { travelMode: "drive", destination: {
+        provider: "eliza-cloud", providerPlaceId: harbour.id, name: harbour.name, coordinates: harbour.coordinate,
+      } } },
+    }) };
+    Reflect.set(window, "__heirPendingAppIntent", intent);
+    try {
+      await openOver(fakeWorld(world, { nativePlugins }), mountsFor(surface, mounts), { surface, world });
+      await expect.poll(() => replies.filter(({ claimId }) => claimId === intent.claimId), { timeout: 30_000 }).toMatchObject([
+        { switched: true, result: JSON.stringify({ mapsDirections: permission === "granted" ? "awaiting-confirmation" : "awaiting-location" }) },
+      ]);
+      await expect.poll(async () => {
+        await drawn(() => undefined);
+        return permission === "granted" ? button("Start")?.disabled === false
+          : Boolean(button("Directions") && document.body.textContent?.includes(harbour.name));
+      }, { timeout: 30_000 }).toBe(true);
+      const requests = () => world.maps.asked.filter(({ path }) => path === "/api/v1/maps/routes").map(({ body }) => body);
+      expect([requests(), world.maps.guidance.session, world.maps.allowed]).toEqual([
+        permission === "granted" ? [{ from: origin, to: harbour.coordinate, mode: "drive" }] : [], undefined, permission,
+      ]);
+      await drawn(() => window.dispatchEvent(new CustomEvent("heir-intent", { detail: {
+        ...intent, claimId: "maps-malformed", nonce: "map-2", payload: '{"view":"Maps","mapsDirections":{"kind":"stop"}}',
+      } })));
+      await expect.poll(() => replies.find(({ claimId }) => claimId === "maps-malformed"), { timeout: 10_000 }).toMatchObject({ switched: false, errorCode: "IntentFailed" });
+      expect(requests()).toHaveLength(permission === "granted" ? 1 : 0);
+    } finally {
+      await closeAll();
+      Reflect.deleteProperty(window, "__heirPendingAppIntent");
+    }
+  });
+
+  // spec/app/platform/index.md, "Story: Reach the phone's native capabilities"
+  it('publishes bounded app context, handles heir-intent deep links, and reports overlay touch regions (spec/app/platform/index.md, "Story: Reach the phone\'s native capabilities")', async () => {
+    const published: Array<Record<string, unknown>> = [];
+    const cleared: Array<Record<string, unknown>> = [];
+    const replies: Array<Record<string, unknown>> = [];
+    const unplug = plugIn({
+      HeirContext: () => ({
+        publish: (opts: Record<string, unknown>) => {
+          published.push(opts);
+          return Promise.resolve({ published: true });
+        },
+        clear: (opts: Record<string, unknown>) => {
+          cleared.push(opts);
+          return Promise.resolve({ cleared: true });
+        },
+        getActive: () => Promise.resolve({ active: null }),
+        replyAction: (opts: Record<string, unknown>) => {
+          replies.push(opts);
+          return Promise.resolve({ delivered: true });
+        },
+      }),
+    });
+
+    try {
+      const small = JSON.stringify({ view: "Notes", count: 2 });
+      const smallOk = await Effect.runPromise(publishForegroundContext({
+        view: "Notes",
+        route: "/notes",
+        snapshotJson: small,
+        sensitive: false,
+        leaseMs: 10_000,
+      }));
+      expect(smallOk).toBe(true);
+      expect(published[0]?.snapshot).toBe(small);
+
+      const oversized = JSON.stringify({ payload: "x".repeat(MAX_CONTEXT_SNAPSHOT_BYTES + 2_048) });
+      const largeOk = await Effect.runPromise(publishForegroundContext({
+        view: "Notes",
+        route: "/notes",
+        snapshotJson: oversized,
+        sensitive: false,
+        leaseMs: 10_000,
+      }));
+      expect(largeOk).toBe(true);
+      const bounded = typeof published[1]?.snapshot === "string" ? published[1].snapshot : "";
+      expect(new TextEncoder().encode(bounded).length).toBeLessThanOrEqual(MAX_CONTEXT_SNAPSHOT_BYTES);
+      expect(JSON.parse(bounded)).toMatchObject({ truncated: true });
+
+      const flushMicrotasks = async () => {
+        for (let step = 0; step < 6; step += 1) await Promise.resolve();
+      };
+      const cold = { uri: "heir://files/", claimId: "claim-cold", ticket: 0, nonce: "n-0", payload: '{"filesPlace":"Downloads"}' };
+      Reflect.set(window, "__heirPendingAppIntent", cold);
+      window.dispatchEvent(new CustomEvent("heir-intent", { detail: cold }));
+      const stopCold = watchAppSurface("Files", (detail) => ({
+        switched: detail.payloadJson === cold.payload,
+        result: { filesPlace: "Downloads" },
+      }));
+      await flushMicrotasks();
+      stopCold();
+
+      const received: HeirIntentDetail[] = [];
+      const stopApp = watchAppSurface("Notes", (detail) => { received.push(detail); });
+      await flushMicrotasks();
+      expect(published.length).toBeGreaterThanOrEqual(3);
+      expect(published.at(-1)).toMatchObject({ view: "Notes", sensitive: false });
+
+      window.dispatchEvent(new CustomEvent("heir-intent", {
+        detail: { uri: "heir://notes/open?id=7", claimId: "claim-42", ticket: 9, nonce: "n-1", payloadJson: '{"id":"7"}' },
+      }));
+      window.dispatchEvent(new CustomEvent("heir-intent", { detail: { uri: "" } }));
+      await flushMicrotasks();
+
+      expect(received).toEqual([
+        { uri: "heir://notes/open?id=7", claimId: "claim-42", ticket: 9, nonce: "n-1", payloadJson: '{"id":"7"}' },
+      ]);
+      expect(replies).toEqual([
+        { claimId: "claim-cold", switched: true, result: '{"filesPlace":"Downloads"}', errorCode: "" },
+        { claimId: "claim-42", switched: true, result: JSON.stringify({ view: "Notes", uri: "heir://notes/open?id=7" }), errorCode: "" },
+      ]);
+
+      stopApp();
+      await flushMicrotasks();
+      expect(cleared).toContainEqual({ view: "Notes" });
+
+      const world = scene();
+      const surface = { mode: "app", view: "Settings" } as const;
+      const { close } = await openOver(fakeWorld(world), mountsFor(surface, mounts), { surface, world });
+      try {
+        await expect.poll(async () => {
+          await drawn(() => undefined);
+          return document.querySelector('[data-heir-surface="app"][data-heir-view="Settings"] [data-settings-row="account"]');
+        }, { timeout: 20_000 }).not.toBeNull();
+        // spec/app/settings/index.md, "A notice or Ask Heir may open a section directly, at its top, and Back from it goes to its parent"
+        const sections = [["billing", /^Billing$/], ["ai", /^AI$/], ["google", /^Google$/], ["account", /^(?:Account|Overview)$/]] as const;
+        for (const [index, [accountView, selectedTab]] of sections.entries()) {
+          const uri = "heir://settings/";
+          const claimId = `${accountView}-claim`;
+          const ticket = 10 + index;
+          await drawn(() => window.dispatchEvent(new CustomEvent("heir-intent", {
+            detail: { uri, claimId, ticket, nonce: `n-${ticket}`, payloadJson: JSON.stringify({ accountView }) },
+          })));
+          await expect.poll(async () => {
+            await drawn(() => undefined);
+            return replies.find((reply) => reply.claimId === claimId);
+          }, { timeout: 20_000 }).toMatchObject({
+            switched: true,
+            result: JSON.stringify({ view: "Settings", uri, opened: true, accountView }),
+          });
+          await expect.poll(async () => {
+            await drawn(() => undefined);
+            return document.querySelector('[data-settings-page="Account"] [role="tab"][aria-selected="true"]')?.textContent;
+          }, { timeout: 20_000 }).toMatch(selectedTab);
+        }
+      } finally {
+        await close();
+      }
+    } finally {
+      Reflect.deleteProperty(window, "__heirPendingAppIntent");
+      unplug();
+    }
+
+    const regionUpdates: Array<{ readonly rectsJson: string; readonly density: number }> = [];
+    const focusUpdates: boolean[] = [];
+    const host = globalThis as {
+      HeirOverlayNative?: {
+        setTouchableRegions(rectsJson: string, density: number): void;
+        setFocusable(focusable: boolean): void;
+        dismiss(): void;
+        openAppIntent(uri: string, claimId: string, payloadJson: string): boolean;
+      };
+    };
+    const previousBridge = host.HeirOverlayNative;
+    host.HeirOverlayNative = {
+      setTouchableRegions: (rectsJson, density) => { regionUpdates.push({ rectsJson, density }); },
+      setFocusable: (focusable) => { focusUpdates.push(focusable); },
+      dismiss: () => undefined,
+      openAppIntent: () => true,
+    };
+
+    const root = document.body.appendChild(document.createElement("main"));
+    const bar = root.appendChild(document.createElement("div"));
+    bar.dataset.heirDetent = "bar";
+    bar.getBoundingClientRect = () => new DOMRect(0, 700, 412, 88);
+
+    try {
+      const stopOverlay = watchOverlaySurface(root);
+      expect(regionUpdates.length).toBe(1);
+      expect(JSON.parse(regionUpdates[0]?.rectsJson ?? "[]")).toEqual([{ left: 0, top: 700, right: 412, bottom: 788 }]);
+      expect(focusUpdates).toEqual([false]);
+
+      bar.dataset.heirTyping = "";
+      window.dispatchEvent(new Event("resize"));
+      expect(focusUpdates).toEqual([false, true]);
+
+      delete bar.dataset.heirTyping;
+      window.dispatchEvent(new Event("resize"));
+      expect(focusUpdates).toEqual([false, true, false]);
+
+      bar.dataset.heirDetent = "typing";
+      window.dispatchEvent(new Event("resize"));
+      expect(focusUpdates).toEqual([false, true, false, true]);
+      stopOverlay();
+    } finally {
+      root.remove();
+      if (previousBridge === undefined) delete host.HeirOverlayNative;
+      else host.HeirOverlayNative = previousBridge;
+    }
+  });
+});
+
+describe('Overlay external control banner (spec/app/control/overlay.md, "Story: Approve and stop Heir in another app")', () => {
+  // spec/app/control/overlay.md, "Stop is offered while a lease is active or an operation is under way, and asks the agent to stop, once at a time"
+  it("stays hidden when idle, offers the agent's asking, shows Heir acting, and stops on the owner's tap", async () => {
+    const stopReasons: string[] = [];
+    let lease = { leaseId: 0, packageName: "", maxOps: 0, usedOps: 0, expiresAtMs: 0, status: "LeaseInactive" };
+    let pending: { readonly opId: number } | null = null;
+    let leaseRequest: { readonly packageName: string; readonly requestedOp: string; readonly requestedAt: number } | null = null;
+    const statePayload = () => ({ tier: "TierAccessibility", lease, pending, leaseRequest, lastResult: "done", killed: false });
+    const http = Layer.succeed(HttpClient.HttpClient, HttpClient.make((request) => Effect.sync(() => {
+      const pathname = new URL(request.url, "http://agent.test").pathname;
+      const body = request.body._tag === "Uint8Array"
+        ? JSON.parse(new TextDecoder().decode(request.body.body)) as Record<string, unknown>
+        : {};
+      const reply = (payload: unknown, status = 200) => HttpClientResponse.fromWeb(
+        request,
+        new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } }),
+      );
+      if (pathname === "/api/health") return reply({ ready: true });
+      if (pathname === "/api/heir/control/state") return reply(statePayload());
+      if (pathname === "/api/heir/control/lease") {
+        if (leaseRequest === null || body.packageName !== leaseRequest.packageName || body.requestedAt !== leaseRequest.requestedAt) {
+          return reply({ error: "LEASE_REQUEST_CHANGED" }, 409);
+        }
+        lease = { leaseId: 1, packageName: String(body.packageName), maxOps: Number(body.maxOps), usedOps: 0, expiresAtMs: 61_000, status: "LeaseActive" };
+        leaseRequest = null;
+        return reply({ lease });
+      }
+      if (pathname === "/api/heir/control/stop") {
+        stopReasons.push(String(body.reason));
+        lease = { ...lease, status: "LeaseRevoked" };
+        pending = null;
+        return reply(statePayload());
+      }
+      return reply({ error: "not_found" }, 404);
+    })));
+
+    const clock = Layer.provideMerge(Layer.effectDiscard(TestClock.setTime(1_000)), TestClock.layer());
+    const base = Layer.mergeAll(
+      KeyValueStore.layerMemory,
+      Layer.provide(install, KeyValueStore.layerMemory),
+      Layer.provide(timeOver(Stream.empty), Layer.merge(KeyValueStore.layerMemory, clock)),
+      Layer.provide(agentAt("http://agent.test"), http),
+      clock,
+    );
+    const runtime = ManagedRuntime.make(Layer.provideMerge(whole(externalControl), base));
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const settled = (done: (state: Overlay) => boolean) => drawn(() => runtime.runPromise(
+      Effect.flatMap(Machine, (machine) => Stream.runHead(Stream.filter(machine.changes, (state) => state.control.status !== "Loading" && done(state)))),
+    ));
+    const polled = async (done: (state: Overlay) => boolean) => {
+      await settled(() => true);
+      await drawn(() => runtime.runPromise(TestClock.adjust(1_600)));
+      await settled(done);
+    };
+    const button = (label: string) => Array.from(host.querySelectorAll("button")).find((each) => each.textContent === label);
+
+    try {
+      await drawn(() => root.render(<ControlBanner runtime={runtime} />));
+      await polled((state) => state.control.status === "Loaded");
+      expect(host.querySelector("[data-heir-control-banner], [data-heir-control-lease-request]")).toBeNull();
+
+      leaseRequest = { packageName: "com.android.chrome", requestedOp: "ui_click", requestedAt: 1_000 };
+      await polled((state) => state.shown.asked === "com.android.chrome");
+      leaseRequest = { packageName: "org.mozilla.firefox", requestedOp: "ui_click", requestedAt: 2_000 };
+      await drawn(() => button("Approve")?.click());
+      await settled((state) => state.grant.outcome === "Refused" && state.shown.asked === "org.mozilla.firefox");
+      expect(host.querySelector("[data-heir-control-lease-request]")?.textContent).toContain("Heir could not start in com.android.chrome");
+      expect(host.querySelector("[data-heir-control-lease-request]")?.textContent).toContain("Allow Heir in org.mozilla.firefox");
+
+      await drawn(() => button("Approve")?.click());
+      await settled((state) => state.grant.outcome === "Confirmed");
+      expect(host.querySelector("[data-heir-control-banner]")?.textContent).toContain("Heir control active in org.mozilla.firefox");
+      expect(host.querySelector("[data-heir-control-banner]")?.textContent).toContain("0/6");
+
+      lease = { ...lease, usedOps: 1 };
+      pending = { opId: 1 };
+      await polled((state) => state.shown.acting);
+      expect(host.querySelector("[data-heir-control-banner]")?.textContent).toContain("Heir acting in org.mozilla.firefox");
+      expect(host.querySelector("[data-heir-control-banner]")?.textContent).toContain("1/6");
+
+      await drawn(() => button("Stop")?.click());
+      await settled((state) => state.stopping.outcome === "Confirmed");
+      expect(host.querySelector("[data-heir-control-banner]")).toBeNull();
+      expect(stopReasons).toEqual(["kill_switch"]);
+    } finally {
+      await drawn(() => root.unmount());
+      host.remove();
+      await runtime.dispose();
+    }
+  });
+});

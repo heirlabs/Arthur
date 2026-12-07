@@ -1,0 +1,565 @@
+// @vitest-environment happy-dom
+// spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant's own chat or a review card"; spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner's own tap and typing reach, and a consequential one only after its review"
+import { NOT_DISPATCHED, chooseScreenControl, readTurnContext, screenControlRun } from "@elizaos/agent";
+import type { ReminderListRecord } from "@repo/launcher-records";
+import { BrowserReview, ChoiceSelect, ConfirmDialog, InboxChangeReview, InboxDiscardDialog, InboxDraftReview, Tabs, TabsContent } from "@repo/ui";
+import { Effect, Layer, ManagedRuntime } from "effect";
+import { type ReactNode, act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as Conversation from "../gen/app__assistant.effect.vibe";
+import { Machine as Composer } from "../gen/app__assistant__composer.effect.vibe";
+import * as Pages from "../gen/app__settings.effect.vibe";
+import * as Prefs from "../gen/app__settings__preferences.effect.vibe";
+import * as Shell from "../gen/app__shell.effect.vibe";
+import type { Event as ShellEvent } from "../gen/app__shell.ts";
+import type { Mount } from "../src/areas.ts";
+import assistant from "../src/assistant/index.tsx";
+import { describeScreen, isScreenTargetProtected, seeScreen } from "../src/assistant/screen-dom.ts";
+import { screenAction, screenRunNow, screenShown, screenSpotNow, screenVisit } from "../src/assistant/screen-control.vibe";
+import { PhoneTabs } from "../src/phone/PhoneTabs.tsx";
+import { DeleteListDialog } from "../src/reminders/ListEditorDialog.tsx";
+import type { Heir } from "../src/runtime/area.tsx";
+import { closeAll, drawn, later, open, underAct, until } from "./heir.tsx";
+import { scene } from "./fakes/scene.ts";
+import { textReview } from "./fakes/text-review.ts";
+import { submitTyped } from "./review-support.tsx";
+
+underAct();
+
+afterEach(async () => {
+  await closeAll();
+  document.body.innerHTML = "";
+});
+
+interface TurnSent {
+  readonly observation?: { readonly view: string; readonly sensitive?: boolean };
+  readonly screen?: { readonly controls: ReadonlyArray<{ readonly label: string; readonly disabled?: true }> };
+}
+
+const askMounts = (view: "Settings" | "Wallet"): Mount[] => [
+  { at: "assistant", load: () => import("../src/assistant/index.tsx") },
+  view === "Settings"
+    ? { at: "view:Settings", load: () => import("../src/settings/index.tsx") }
+    : { at: "view:Wallet", load: () => import("../src/wallet/index.tsx") },
+];
+
+const toShell = (heir: Heir, event: ShellEvent) => drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell.Machine, (shell) => Effect.asVoid(shell.send(event)))));
+
+/** Heir on an enrolled phone with Ask Arthur ready, `view` in front and Ask Arthur at `detent` over it. */
+async function askOver(world: ReturnType<typeof scene>, view: "Settings" | "Wallet", detent: "Sheet" | "Full") {
+  const { heir } = await open(world, askMounts(view));
+  const runtime = assistant.runtime(heir);
+  await until(heir, runtime, Composer, (s) => s.slot === "Open");
+  await until(heir, runtime, Conversation.Machine, (s) => s.ready);
+  await until(heir, heir.runtime, Prefs.Machine, (s) => s.document.read.status === "Loaded");
+  if (world.image) await until(heir, heir.runtime, Shell.Machine, (s) => s.image);
+  await toShell(heir, { type: "openView", view });
+  await toShell(heir, { type: "raise", detent });
+  await until(heir, heir.runtime, Shell.Machine, (s) => Shell.showing(s, view) && s.assistant === detent);
+  return { heir, runtime };
+}
+
+function mountPage(html: string): HTMLDivElement {
+  const page = document.createElement("div");
+  page.setAttribute("data-heir-shell-page", "");
+  page.innerHTML = html;
+  document.body.appendChild(page);
+  return page;
+}
+
+describe("screen-dom and screen-control security hardening", () => {
+  it('strips hidden CSS text and secret fields inside same-origin iframes while preserving visible formatted text (spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant\'s own chat or a review card")', () => {
+    const page = mountPage('<main><h1>Invoice email</h1><iframe title="Formatted email"></iframe></main>');
+    const frame = page.querySelector("iframe");
+    if (!frame) throw new Error("expected iframe");
+    const doc = frame.contentDocument ?? document.implementation.createHTMLDocument("");
+    if (frame.contentDocument === null) Object.defineProperty(frame, "contentDocument", { value: doc, configurable: true });
+    doc.body.innerHTML = [
+      "<p>Invoice total is $42.10 due December 15.</p>",
+      '<div style="display: none">Invoice template footer</div>',
+      '<span style="visibility: hidden">Draft payment terms</span>',
+      '<input type="password" value="super-secret-pass" />',
+      '<div data-secret="">OTP 987654</div>',
+    ].join("");
+
+    const seen = seeScreen(document);
+    expect(seen).toBeDefined();
+    expect(seen?.text).toContain("Invoice total is $42.10 due December 15.");
+    expect(seen?.text).not.toContain("Invoice template footer");
+    expect(seen?.text).not.toContain("Draft payment terms");
+    expect(seen?.text).not.toContain("super-secret-pass");
+    expect(seen?.text).not.toContain("987654");
+  });
+
+  it('withholds an entire view and any portaled overlay when data-screen-withheld-view is mounted, and omits data-secret and data-screen-withheld subtrees (spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant\'s own chat or a review card")', () => {
+    mountPage('<div data-screen-withheld-view=""><input aria-label="Address" value="https://private.example/secret" /><button type="button">Menu</button></div>');
+    const portal = document.createElement("div");
+    portal.setAttribute("role", "dialog");
+    portal.setAttribute("aria-label", "Leave private browsing?");
+    portal.innerHTML = '<button type="button">Choose browser</button>';
+    document.body.appendChild(portal);
+
+    expect(seeScreen(document)).toBeUndefined();
+    const portalBtn = portal.querySelector("button");
+    if (!portalBtn) throw new Error("expected portal button");
+    expect(isScreenTargetProtected(portalBtn)).toBe(true);
+
+    document.body.innerHTML = "";
+    mountPage([
+      "<main>",
+      '  <button type="button">Local voice: On-Device (Paradee)</button>',
+      '  <div data-screen-withheld=""><label for="otp">Verification code</label><input id="otp" autocomplete="one-time-code" data-secret="" value="123456" /><button type="button">Verify code</button></div>',
+      '  <div data-secret=""><span>Recovery secret ABC-999</span><input aria-label="Redeem code" value="GIFT-SECRET" /></div>',
+      "</main>",
+    ].join(""));
+
+    const seen = seeScreen(document);
+    expect(seen).toBeDefined();
+    expect(seen?.controls.map((one) => one.control.label)).toEqual(["Local voice: On-Device (Paradee)"]);
+    expect(seen?.text).not.toContain("123456");
+    expect(seen?.text).not.toContain("ABC-999");
+    expect(seen?.text).not.toContain("GIFT-SECRET");
+    const dialog = document.createElement("section");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-labelledby", "background-title decorative-title");
+    dialog.innerHTML = [
+      '<div data-screen-withheld><h2 id="decorative-title">Decorative title</h2><span id="decoration">Decorative caption</span></div>',
+      '<h2>Style choices</h2><p>Choose a swatch.</p>',
+      '<label for="pattern">Pattern caption</label><input id="pattern" autocomplete="section-example billing cc-name" value="sample">',
+      '<span id="legend">Fixture legend</span><input aria-labelledby="legend" autocomplete="current-password">',
+      '<label>Wrapped caption<input autocomplete="one-time-code"></label>',
+      '<button aria-labelledby="decoration" aria-label="Next"></button><button role="tab" aria-selected="true">Next</button><button>Next (2)</button>',
+      '<button aria-labelledby="swatch"></button><span id="swatch">Warm color</span>',
+      '<select aria-label="Size"><option selected>Medium</option></select>',
+    ].join("");
+    const background = document.createElement("p");
+    background.id = "background-title";
+    background.textContent = "Background title";
+    document.body.append(background, dialog);
+    const described = seeScreen(document);
+    if (!described) throw new Error("expected foreground dialog");
+    expect(described.layer).toBe("Style choices");
+    expect(described.tab).toBe("Next (3)");
+    expect(described.text).toBe("Style choices\nChoose a swatch.\nWarm color");
+    const names = described.controls.map(({ control }) => control.label);
+    expect(names).toEqual(["Next", "Next (3)", "Next (2)", "Warm color", "Size"]);
+    expect(described.controls.at(-1)?.control.value).toBe("Medium");
+    const choices = described.controls.map(({ control, element }) => ({ ...control, element }));
+    for (const [index, label] of names.slice(0, 4).entries()) {
+      const choice = chooseScreenControl(choices, label, false);
+      expect(choice.kind === "one" && choice.control.element).toBe(dialog.querySelectorAll("button")[index]);
+    }
+
+    document.body.innerHTML = "";
+    const phone = createRoot(mountPage(""));
+    act(() => {
+      phone.render(
+        <Tabs value="Recents">
+          <PhoneTabs title="Phone" contacts voicemail unheard={false} />
+          <TabsContent value="Recents"><p>No recent calls</p></TabsContent>
+          <TabsContent value="Keypad" data-screen-withheld=""><button type="button">7</button></TabsContent>
+          <TabsContent value="Voicemail" data-screen-withheld=""><button type="button">Voicemail from Ana Torres</button></TabsContent>
+        </Tabs>,
+      );
+    });
+    const phoneSeen = seeScreen(document);
+    expect(phoneSeen?.controls.map(({ control }) => `${control.role}:${control.label}`)).toEqual(["tab:Recents", "tab:Keypad", "tab:Voicemail", "tab:Contacts"]);
+    expect(phoneSeen?.text).not.toContain("Ana Torres");
+    const keypadTab = phoneSeen?.controls.find(({ control }) => control.label === "Keypad")?.element;
+    if (!(keypadTab instanceof HTMLElement)) throw new Error("expected the Keypad tab");
+    expect(isScreenTargetProtected(keypadTab)).toBe(false);
+    act(() => { phone.unmount(); });
+  });
+
+  it('classifies destructive and outward controls including BrowserReview confirm actions so unreviewed runs are blocked (spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner\'s own tap and typing reach, and a consequential one only after its review")', () => {
+    mountPage([
+      "<main>",
+      '  <button type="button">Clear data</button>',
+      '  <button type="button">Choose browser</button>',
+      '  <button type="button">Open in browser</button>',
+      '  <button type="button">Confirm delete</button>',
+      '  <button type="button">Cancel plan</button>',
+      '  <button type="button">Continue to Stripe</button>',
+      '  <button type="button">Redeem</button>',
+      '  <button type="button">Add city</button>',
+      "</main>",
+    ].join(""));
+
+    const seen = seeScreen(document);
+    if (!seen) throw new Error("expected visible screen");
+    const byLabel = new Map(seen.controls.map((one) => [one.control.label, one.control]));
+    expect(byLabel.get("Clear data")?.consequence).toBe("destructive");
+    expect(byLabel.get("Confirm delete")?.consequence).toBe("destructive");
+    expect(byLabel.get("Cancel plan")?.consequence).toBe("destructive");
+    expect(byLabel.get("Choose browser")?.consequence).toBe("outward");
+    expect(byLabel.get("Open in browser")?.consequence).toBe("outward");
+    expect(byLabel.get("Continue to Stripe")?.consequence).toBe("outward");
+    expect(byLabel.get("Redeem")?.consequence).toBe("outward");
+    expect(byLabel.get("Add city")?.consequence).toBeUndefined();
+
+    for (const label of ["Clear data", "Choose browser", "Open in browser", "Confirm delete", "Cancel plan", "Continue to Stripe", "Redeem"]) {
+      const control = byLabel.get(label);
+      if (!control) throw new Error(`expected control ${label}`);
+      expect(screenControlRun(control, false)).toBe("ControlNeedsReview");
+      expect(screenControlRun(control, true)).toBe("ControlRunsNow");
+    }
+
+    document.body.innerHTML = "";
+    const host = mountPage("");
+    const root = createRoot(host);
+    act(() => {
+      root.render(
+        <BrowserReview open title="Clear browsing data?" confirmLabel="Clear data" destructive onConfirm={() => undefined} onCancel={() => undefined}>
+          History, cookies, and tabs
+        </BrowserReview>,
+      );
+    });
+    const confirmBtn = [...document.querySelectorAll("button")].find((btn) => btn.textContent === "Clear data");
+    expect(confirmBtn?.getAttribute("data-consequence")).toBe("destructive");
+    act(() => { root.unmount(); });
+  });
+
+  it('describes a question the owner is asked as the layer in front, its going-ahead buttons consequential and its way out not, while an email\'s subject, body and Send and a review of what the agent may read stay withheld (spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant\'s own chat or a review card")', () => {
+    mountPage("<main><h1>Inbox</h1></main>");
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const nothing = () => undefined;
+    const withheldWords = /Friday tacos|Lena Ruiz|Ana Torres|Rent for March|Bring limes|owner@example\.com|lena@example\.com|Draft subject|itinerary\.pdf/;
+    const seen = (question: ReactNode) => {
+      act(() => { root.render(question); });
+      const screen = seeScreen(document);
+      return { layer: screen?.layer, controls: screen?.controls.map(({ control }) => control), leaks: withheldWords.test(screen?.text ?? "") };
+    };
+    const button = (label: string, consequence?: "outward" | "destructive", answers?: true) => ({
+      role: "button", label,
+      ...(consequence === undefined ? {} : { consequence }),
+      ...(answers === true ? { answers: true as const } : {}),
+    });
+    const list: ReminderListRecord = { id: "list-pantry", name: "QA Pantry", color: "accent", icon: "list", isDefault: false, order: 1, createdAtMs: 0, updatedAtMs: 0 };
+    const draft = { from: "owner@example.com", to: [{ address: "lena@example.com", valid: true }], subject: "Draft subject", text: "Bring limes at 7.", attachments: ["itinerary.pdf"], onCancel: nothing, onConfirm: nothing };
+
+    expect(seen(<InboxDiscardDialog open onDiscard={nothing} onKeep={nothing} />)).toEqual({
+      layer: "Discard this draft?", controls: [button("Keep"), button("Discard", "destructive", true)], leaks: false,
+    });
+    expect(seen(<InboxDiscardDialog open drafts={[{ id: 1, subject: "Rent for March" }]} onDiscard={nothing} onKeep={nothing} />)).toEqual({
+      layer: "Delete 1 local draft?", controls: [button("Cancel"), button("Delete", "destructive", true)], leaks: false,
+    });
+    expect(seen(<InboxChangeReview open operation="archive" messages={[{ id: "m1", sender: "Lena Ruiz", subject: "Friday tacos" }]} onConfirm={nothing} onCancel={nothing} />)).toEqual({
+      layer: "Archive 1 email?", controls: [button("No"), button("Yes", "outward", true)], leaks: false,
+    });
+    expect(seen(<InboxChangeReview open operation="trash" messages={[{ id: "m1", sender: "Lena Ruiz", subject: "Friday tacos" }, { id: "m2", sender: "Ana Torres", subject: "" }]} onConfirm={nothing} onCancel={nothing} />)).toEqual({
+      layer: "Move to Trash 2 emails?", controls: [button("No"), button("Yes", "destructive", true)], leaks: false,
+    });
+    expect(seen(<InboxDraftReview open operation="send" {...draft} />)).toEqual({
+      layer: "Send this email?", controls: [button("Cancel")], leaks: false,
+    });
+    expect(seen(<InboxDraftReview open operation="save" {...draft} />)).toEqual({
+      layer: "Save to Gmail Drafts?", controls: [button("Cancel"), button("Save", "outward", true)], leaks: false,
+    });
+    expect(seen(<DeleteListDialog list={list} itemCount={2} onClose={nothing} onDelete={nothing} />)).toEqual({
+      layer: "Delete \u201cQA Pantry\u201d?", controls: [button("Move reminders to Reminders", "destructive", true), button("Delete list and reminders", "destructive", true), button("Cancel"), button("Cancel delete list")], leaks: false,
+    });
+    expect(seen(<ConfirmDialog open title="Open private page?" confirmLabel="Open in browser" onConfirm={nothing} onCancel={nothing} />)).toEqual({
+      layer: "Open private page?", controls: [button("Cancel"), button("Open in browser", "outward")], leaks: false,
+    });
+    expect(seen(<ConfirmDialog open screen="withheld" title="Share this email with Heir?" confirmLabel="Add to chat" onConfirm={nothing} onCancel={nothing} />)).toEqual({ layer: undefined, controls: [], leaks: false });
+    act(() => { root.unmount(); });
+  });
+
+  it('distinguishes ConfirmDialog screen="asks" from screen="reviewed" with identical visible text in describeScreen, turn context, and screenAction (spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant\'s own chat or a review card"; spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner\'s own tap and typing reach, and a consequential one only after its review")', async () => {
+    mountPage("<main><h1>Inbox</h1></main>");
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const runtime = ManagedRuntime.make(Layer.merge(Conversation.machine({
+      ...Conversation.initial,
+      context: { ...Conversation.initial.context, showing: { tag: "App", view: "Inbox" }, revision: 5, sensitive: false },
+    }), Shell.machine()));
+    const owner = () => Promise.resolve(true);
+    const pressDiscard = { type: "screen_press", label: "Discard" } as const;
+    const nothing = () => undefined;
+    try {
+      let asksClicks = 0;
+      act(() => {
+        root.render(
+          <ConfirmDialog open screen="asks" title="Discard this draft?" cancelLabel="Keep" confirmLabel="Discard" destructive onConfirm={() => { asksClicks += 1; }} onCancel={nothing}>
+            This removes the local draft.
+          </ConfirmDialog>,
+        );
+      });
+      const asksSeen = seeScreen(document);
+      if (asksSeen === undefined) throw new Error("expected asks ConfirmDialog");
+      const asksWire = describeScreen(asksSeen, "inbox", 5);
+      expect(asksWire).toEqual({
+        view: "inbox",
+        revision: 5,
+        layer: "Discard this draft?",
+        controls: [
+          { role: "button", label: "Keep" },
+          { role: "button", label: "Discard", consequence: "destructive", answers: true },
+        ],
+        text: "Discard this draft?\nThis removes the local draft.",
+        truncated: false,
+      });
+      expect(readTurnContext({ content: { metadata: { observation: { view: "inbox", revision: 5, sensitive: false }, screen: asksWire } } }).screen).toEqual(asksWire);
+      const asksVisit = screenVisit(screenShown("inbox", 5, false, true), "Yes, discard it");
+      const asksSpot = screenSpotNow(pressDiscard, asksVisit);
+      expect(asksSpot).toContain("Discard this draft?");
+      expect(screenRunNow(pressDiscard, false, asksVisit)).toBe("ControlAnswers");
+      expect(await runtime.runPromise(screenAction(pressDiscard, owner, asksSpot, asksVisit))).toEqual({ kind: "refused", code: NOT_DISPATCHED });
+      expect(asksClicks).toBe(0);
+      expect(await runtime.runPromise(screenAction(pressDiscard, owner, false, asksVisit))).toEqual({ kind: "applied" });
+      expect(asksClicks).toBe(1);
+
+      let reviewedClicks = 0;
+      act(() => {
+        root.render(
+          <ConfirmDialog open screen="reviewed" title="Discard this draft?" cancelLabel="Keep" confirmLabel="Discard" destructive onConfirm={() => { reviewedClicks += 1; }} onCancel={nothing}>
+            This removes the local draft.
+          </ConfirmDialog>,
+        );
+      });
+      const reviewedSeen = seeScreen(document);
+      if (reviewedSeen === undefined) throw new Error("expected reviewed ConfirmDialog");
+      const reviewedWire = describeScreen(reviewedSeen, "inbox", 5);
+      expect(reviewedWire).toEqual({
+        view: "inbox",
+        revision: 5,
+        layer: "Discard this draft?",
+        controls: [
+          { role: "button", label: "Keep" },
+          { role: "button", label: "Discard", consequence: "destructive" },
+        ],
+        text: "Discard this draft?\nThis removes the local draft.",
+        truncated: false,
+      });
+      expect(readTurnContext({ content: { metadata: { observation: { view: "inbox", revision: 5, sensitive: false }, screen: reviewedWire } } }).screen).toEqual(reviewedWire);
+      const reviewedVisit = screenVisit(screenShown("inbox", 5, false, true), "Press Discard");
+      const reviewedSpot = screenSpotNow(pressDiscard, reviewedVisit);
+      expect(reviewedSpot).toBe(asksSpot);
+      expect(screenRunNow(pressDiscard, false, reviewedVisit)).toBe("ControlNeedsReview");
+      expect(await runtime.runPromise(screenAction(pressDiscard, owner, false, reviewedVisit))).toEqual({ kind: "refused", code: NOT_DISPATCHED });
+      expect(reviewedClicks).toBe(0);
+      const dialogNode = document.querySelector("[role='alertdialog']");
+      if (dialogNode === null) throw new Error("expected alertdialog element");
+      dialogNode.setAttribute("data-screen-asks", "");
+      expect(await runtime.runPromise(screenAction(pressDiscard, owner, false, reviewedVisit))).toEqual({ kind: "refused", code: NOT_DISPATCHED });
+      expect(reviewedClicks).toBe(0);
+      dialogNode.removeAttribute("data-screen-asks");
+      expect(await runtime.runPromise(screenAction(pressDiscard, owner, reviewedSpot, reviewedVisit))).toEqual({ kind: "applied" });
+      expect(reviewedClicks).toBe(1);
+
+      act(() => {
+        root.render(<ConfirmDialog open screen="asks" title="Delete photos forever" cancelLabel="OK" destructive onCancel={nothing} />);
+      });
+      const okOnlySeen = seeScreen(document);
+      if (okOnlySeen === undefined) throw new Error("expected OK-only asks ConfirmDialog");
+      expect(describeScreen(okOnlySeen, "photos", 5).controls).toEqual([{ role: "button", label: "OK" }]);
+    } finally {
+      act(() => { root.unmount(); });
+      await runtime.dispose();
+    }
+  });
+
+  it('presses the visible control under Ask Arthur and refuses a withheld view (spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner\'s own tap and typing reach, and a consequential one only after its review")', async () => {
+    let clicks = 0;
+    const page = mountPage('<main><button type="button">Next</button></main>');
+    page.querySelector("button")?.addEventListener("click", () => { clicks += 1; });
+
+    const runtime = ManagedRuntime.make(Layer.merge(Conversation.machine({
+      ...Conversation.initial,
+      context: { ...Conversation.initial.context, showing: { tag: "App", view: "Clock" }, revision: 1, sensitive: false },
+    }), Shell.machine()));
+
+    try {
+      const owner = () => Promise.resolve(true);
+      const press = { type: "screen_press", label: "Next" } as const;
+      const clock = screenVisit(screenShown("clock", 1, false, true), "Press Next");
+      const pressed = await runtime.runPromise(screenAction(press, owner, false, clock));
+      expect(pressed).toEqual({ kind: "applied" });
+      expect(clicks).toBe(1);
+
+      const timer = document.createElement("input");
+      timer.setAttribute("aria-label", "Timer label");
+      timer.maxLength = 4;
+      timer.value = "Tea";
+      page.querySelector("main")?.appendChild(timer);
+      const timerVisit = screenVisit(screenShown("clock", 1, false, true), "Fill Timer label");
+      const timerFill = { type: "screen_fill", label: "Timer label", value: "🚀🚀" } as const;
+      expect(await runtime.runPromise(screenAction({ ...timerFill, value: "🚀🚀x" }, owner, false, timerVisit))).toEqual({ kind: "refused", code: NOT_DISPATCHED });
+      expect(timer.value).toBe("Tea");
+      expect(await runtime.runPromise(screenAction(timerFill, owner, false, timerVisit))).toEqual({ kind: "applied" });
+      expect(timer.value).toBe("🚀🚀");
+      timer.remove();
+
+      const cities = document.createElement("select");
+      cities.setAttribute("aria-label", "City");
+      cities.innerHTML = '<option value="home">Home</option><option value="il">Springfield</option><option value="ma">Springfield</option><optgroup disabled><option value="ny">New York</option><option value="la">Hidden</option></optgroup><option value="la">Los Angeles</option>';
+      page.querySelector("main")?.appendChild(cities);
+      const cityVisit = screenVisit(screenShown("clock", 1, false, true), "Fill City");
+      const cityFill = { type: "screen_fill", label: "City" } as const;
+      for (const value of ["New York", "Springfield", "Los Angeles"]) {
+        expect(await runtime.runPromise(screenAction({ ...cityFill, value }, owner, false, cityVisit))).toEqual({ kind: "refused", code: NOT_DISPATCHED });
+      }
+      expect(cities.value).toBe("home");
+      expect(await runtime.runPromise(screenAction({ ...cityFill, value: "il" }, owner, false, cityVisit))).toEqual({ kind: "applied" });
+      expect(cities.value).toBe("il");
+      cities.remove();
+
+      const choices = document.createElement("div");
+      page.querySelector("main")?.appendChild(choices);
+      const selection = createRoot(choices);
+      try {
+        act(() => selection.render(<ChoiceSelect
+          label="Alarm sound"
+          value="radar"
+          choices={[
+            { value: "radar", label: "Radar" },
+            { value: "pulse", label: "Pulse" },
+            { value: "chime", label: "Chime", disabled: true },
+            { value: "light", label: "Calm" },
+            { value: "soft", label: "Calm" },
+          ]}
+          onValueChange={() => undefined}
+        />));
+        const soundVisit = screenVisit(screenShown("clock", 1, false, true), "Fill Alarm sound");
+        const sound = { type: "screen_fill", label: "Alarm sound" } as const;
+        for (const value of ["Chime", "Calm", "pulse-id"]) {
+          expect(await runtime.runPromise(screenAction({ ...sound, value }, owner, false, soundVisit))).toEqual({ kind: "refused", code: NOT_DISPATCHED });
+        }
+        expect(await runtime.runPromise(screenAction({ ...sound, value: "Pulse" }, owner, false, soundVisit))).toBeUndefined();
+        expect(choices.querySelector('[role="combobox"]')?.textContent).toBe("Radar");
+      } finally {
+        act(() => selection.unmount());
+        choices.remove();
+      }
+
+      page.setAttribute("inert", "");
+      const whileCovered = await runtime.runPromise(screenAction(press, owner, false, clock));
+      expect(whileCovered).toEqual({ kind: "refused", code: NOT_DISPATCHED });
+      expect(clicks).toBe(1);
+      page.setAttribute("data-screen-shown", "");
+      const underTalk = await runtime.runPromise(screenAction(press, owner, false, clock));
+      expect([underTalk, clicks]).toEqual([{ kind: "refused", code: NOT_DISPATCHED }, 1]);
+      page.removeAttribute("data-screen-shown");
+      page.removeAttribute("inert");
+
+      const hiddenBtn = document.createElement("button");
+      hiddenBtn.type = "button";
+      hiddenBtn.textContent = "Inert child";
+      hiddenBtn.setAttribute("inert", "");
+      page.appendChild(hiddenBtn);
+      expect(isScreenTargetProtected(hiddenBtn)).toBe(true);
+
+      page.querySelector("main")?.setAttribute("data-screen-withheld-view", "");
+      const afterWithheld = await runtime.runPromise(screenAction(press, owner, false, clock));
+      expect(afterWithheld).toEqual({ kind: "refused", code: NOT_DISPATCHED });
+      expect(clicks).toBe(1);
+
+      const home = page.querySelector("main");
+      if (home === null) throw new Error("expected foreground page");
+      home.removeAttribute("data-screen-withheld-view");
+      const layer = document.createElement("section");
+      layer.setAttribute("role", "dialog");
+      layer.setAttribute("data-state", "open");
+      layer.innerHTML = '<button type="button">Next</button>';
+      let layerClicks = 0;
+      layer.querySelector("button")?.addEventListener("click", () => { layerClicks += 1; });
+      document.body.appendChild(layer);
+      try {
+        const original = screenVisit(screenShown("clock", 1, false, true), "Press Next");
+        const overlap = layer.cloneNode(true);
+        document.body.appendChild(overlap);
+        expect(screenRunNow(press, false, original)).toBe("ControlNotRun");
+        document.body.removeChild(overlap);
+        layer.setAttribute("data-state", "closed");
+        layer.setAttribute("data-state", "open");
+        expect(await runtime.runPromise(screenAction(press, owner, false, original))).toEqual({ kind: "refused", code: NOT_DISPATCHED });
+        const reopened = screenVisit(screenShown("clock", 1, false, true), "Press Next");
+        expect(await runtime.runPromise(screenAction(press, owner, false, reopened))).toEqual({ kind: "applied" });
+        expect(layerClicks).toBe(1);
+      } finally {
+        layer.remove();
+      }
+      home.setAttribute("data-heir-home-layer", "");
+      const field = document.createElement("input");
+      field.setAttribute("aria-label", "Search");
+      home.appendChild(field);
+      const fill = { type: "screen_fill", label: "Search", value: "draft" } as const;
+      const seen = screenShown("home", 2, false, true);
+      expect(seen?.description.controls.map((control) => control.label)).toEqual(["Next", "Search"]);
+      const refusal = { kind: "refused", code: NOT_DISPATCHED };
+      const named = screenVisit(seen, "Please tap Next.");
+      expect(screenRunNow(press, false, named)).toBe("ControlRunsNow");
+      expect(await runtime.runPromise(screenAction(press, owner, true, named))).toEqual(refusal);
+      const conversation = runtime.runSync(Conversation.Machine);
+      await runtime.runPromise(conversation.send({ type: "look", showing: { tag: "Home" }, zone: "", day: 0, selected: false, sensitive: false, section: "Top" }));
+      for (const words of ["Open Next", "Press Nex", "Do not press Next", "Press Search", "Fill Search"]) {
+        const visit = screenVisit(seen, words);
+        expect(screenRunNow(press, true, visit)).toBe("ControlNotRun");
+        expect(await runtime.runPromise(screenAction(press, owner, true, visit))).toEqual(refusal);
+      }
+      expect(await runtime.runPromise(screenAction(press, owner, true, clock))).toEqual(refusal);
+      expect(await runtime.runPromise(screenAction(press, () => Promise.resolve(false), true, named))).toEqual(refusal);
+      expect(await runtime.runPromise(screenAction(fill, owner, true, named))).toEqual(refusal);
+      const dialog = document.createElement("section");
+      dialog.setAttribute("role", "dialog");
+      dialog.innerHTML = '<button type="button">Next</button>';
+      let dialogClicks = 0;
+      dialog.querySelector("button")?.addEventListener("click", () => { dialogClicks += 1; });
+      document.body.appendChild(dialog);
+      const overlay = screenVisit(screenShown("home", 2, false, true), "Press Next");
+      expect(screenRunNow(press, true, overlay)).toBe("ControlNotRun");
+      expect(await runtime.runPromise(screenAction(press, owner, true, named))).toEqual(refusal);
+      expect(dialogClicks).toBe(0);
+      dialog.remove();
+      expect(field.value).toBe("");
+      expect(clicks).toBe(1);
+      expect(await runtime.runPromise(screenAction(press, owner, false, named))).toEqual({ kind: "applied" });
+      home.querySelector("button")?.click();
+      expect(clicks).toBe(3);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("what Ask Arthur sees and presses under its own chat", () => {
+  it('Let my agent see the screen in front and work its controls: with Ask Arthur at full height over Settings, the turn describes General as Settings\' own control and "Press General" lowers Ask Arthur to its sheet and opens General (spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls")', async () => {
+    const world = { ...scene(), phone: true, image: true };
+    const review = textReview(world.notes.owner, "press-general", { type: "screen_press", label: "General" });
+    world.telephony.textReview = review;
+    const { heir, runtime } = await askOver(world, "Settings", "Full");
+    world.ask.metadata = [];
+    world.ask.nextReplyChunks = ["Opening General."];
+    world.ask.nextActions = () => {
+      review.proposal.payload.requestMessageId = `m${world.ask.said.length}u`;
+      return [{ action: "PROPOSE_DEVICE_ACTION", data: { proposalId: review.proposal.id, state: "pending", executed: false, approvalRequired: false, awaitingDeviceExecution: true, directRequest: true } }];
+    };
+    await submitTyped(heir, runtime, "Press General");
+    // spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant's own chat or a review card": Settings under the full chat is described as it draws, General not disabled.
+    await vi.waitFor(() => expect((world.ask.metadata?.[0] as TurnSent | undefined)?.screen?.controls.find(({ label }) => label === "General")).toMatchObject({ label: "General" }));
+    expect((world.ask.metadata?.[0] as TurnSent).screen?.controls.find(({ label }) => label === "General")?.disabled).toBeUndefined();
+    // spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner's own tap and typing reach, and a consequential one only after its review": the chat lowers to its sheet and the press reaches Settings' own General row.
+    await vi.waitFor(async () => {
+      if (review.receipts.length === 0) await later(heir, 150);
+      expect(review.receipts).toEqual([expect.objectContaining({ outcome: "applied", operationId: "press-general" })]);
+    }, { timeout: 10_000 });
+    await until(heir, heir.runtime, Shell.Machine, (s) => Shell.showing(s, "Settings") && s.assistant === "Sheet");
+    await until(heir, heir.runtime, Pages.Machine, (s) => s.page === "General");
+  });
+
+  it('Wallet is private to the agent: a turn from Wallet states its screen sensitive and carries no description of it (spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant\'s own chat or a review card")', async () => {
+    const world = { ...scene(), phone: true };
+    const { heir, runtime } = await askOver(world, "Wallet", "Sheet");
+    world.ask.metadata = [];
+    world.ask.nextReplyChunks = ["Wallet is private, so I can't see it."];
+    await submitTyped(heir, runtime, "What do you see on screen?");
+    await vi.waitFor(() => expect(world.ask.metadata).toHaveLength(1));
+    const sent = world.ask.metadata?.[0] as TurnSent;
+    expect(sent.observation).toMatchObject({ view: "wallet", sensitive: true });
+    expect(sent.screen).toBeUndefined();
+  });
+});

@@ -1,0 +1,616 @@
+// spec/app/assistant/chats.md, "Story: Find my conversations"; spec/app/assistant/composer.md, "Story: Keep what I am writing"
+import type { BrowserPage, ClientMessageId, ConversationRecord, ShownStep } from "@elizaos/agent"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import type { Binding } from "../../gen/app__assistant__composer.effect.vibe"
+import { sameArchiveAuthority, type ArchiveAuthority } from "../../gen/app__assistant__attachments.effect.vibe"
+import { pageReviewChoice } from "../../gen/app__assistant__cards.effect.vibe"
+import * as Chats from "../../gen/app__assistant__chats.effect.vibe"
+import type { MediaCard, MediaNote } from "./media-review.vibe"
+import type { CutOff, Failure, Fix } from "../../gen/app__assistant__reply.ts"
+import type { MailQuestion } from "../inbox/mail-context.vibe"
+import { decodeEmailDraftOffers, type EmailDraftOffer } from "../inbox/handoff.vibe"
+import type { Sighting } from "../platform/index.vibe"
+import { contained } from "../runtime/index.vibe"
+import type { CommsPrompt } from "../comms/index.vibe"
+import type { NoteTranscript } from "../notes/selection.vibe"
+import type { RecordingSummary } from "./recording-summary.vibe"
+import { sameBrowserPage } from "./words.ts"
+
+export type PhotoDraft =
+  | { readonly kind: "ViewedPhoto"; readonly close: void!! }
+  | { readonly kind: "CapturedPhoto" }
+
+/** One file selected by the owner, with the bytes admitted by the Ask Arthur attachment policy. */
+export interface Attached {
+  readonly id: string
+  readonly name: string
+  readonly mimeType: string
+  readonly data: string
+  readonly origin?: PhotoDraft
+}
+
+/** The exact Contact card and owner that opened the attachment review. */
+export interface ContactFileTarget {
+  readonly person: string
+  readonly card: number
+  readonly about: string
+  readonly revision: number
+  readonly authority: ArchiveAuthority
+}
+
+export interface ContactAttachmentDraft {
+  readonly target: ContactFileTarget
+  readonly files: readonly Attached[]
+}
+
+/** Pressing Send freezes a card's reviewed files and the current shell route. */
+export interface ContactFileSend {
+  readonly route: number
+  readonly draft: ContactAttachmentDraft
+}
+
+export interface CommsRequest extends CommsPrompt {
+  readonly contact?: ContactFileSend
+}
+
+/** The batch staged for one concrete send and its exact draft. */
+export interface StagedFiles {
+  readonly ticket: number
+  readonly hold: number
+  readonly binding: Binding
+  readonly key?: string
+  readonly files: readonly Attached[]
+  readonly authority?: ArchiveAuthority
+  readonly mail?: MailQuestion
+  readonly transcript?: TranscriptAttachment
+  readonly contactDraft?: ContactAttachmentDraft
+}
+
+/** The exact note accepted into this composer's conversation. */
+export interface TranscriptAttachment {
+  readonly offered: NoteTranscript
+  readonly binding: Binding
+}
+
+/** A Browser page explicitly offered from Browser's "Ask" action to attach to Ask Arthur. */
+export interface BrowserPageOffer {
+  readonly url: string
+  readonly title?: string
+  readonly host: string
+  readonly label: string
+  readonly content?: Pick<Extract<BrowserPage, { readonly text: string }>, "text" | "truncated" | "pageWorld">
+  readonly tabId?: string
+  readonly revision?: string
+}
+
+/** The Browser page currently attached to this Ask Arthur composer draft. */
+export interface BrowserPageAttachment {
+  readonly offered: BrowserPageOffer
+  readonly binding: Binding
+}
+
+/** A system notice the agent stored in a conversation's history, recognised from its fixed text. */
+export type StoredNotice = "model-unavailable" | "runtime-error" | "model-and-runtime-error"
+
+/** One message shown in the conversation. */
+export interface Line {
+  readonly id: string
+  readonly mine: boolean
+  readonly text: string
+  readonly phoneCommand?: true
+  /** The words of the message this one quotes. */
+  readonly quote?: string
+  /** Why a reply the agent keeps did not finish, as its history says, in Heir's words. */
+  readonly failure?: Failure
+  /** The actions of the reply's failed steps the agent marked untold, in order, each drawn as Heir's step notice. */
+  readonly untold?: readonly string[]
+  /** A system notice stored by the agent instead of a reply, shown in Heir's words. */
+  readonly notice?: StoredNotice
+  readonly attachments?: readonly Attached[]
+}
+
+/** The exact visible server rows which have older or newer history past them. */
+export interface HistoryBounds {
+  readonly earlier?: string
+  readonly later?: string
+}
+
+export interface HistoryReference {
+  readonly conversation: number
+  readonly message: number
+}
+
+interface ReadLine {
+  readonly conversation: number
+  readonly line: Pick<Line, "id" | "mine" | "text">
+}
+
+interface MessagePage {
+  readonly conversation: number
+  readonly lines: ReadonlyArray<Line>
+  readonly bounds?: HistoryBounds
+}
+
+/** A search hit: the conversation it is in, by its number, the message, by its number, and what it says. */
+export interface Hit {
+  readonly conversation: number
+  readonly message: number
+  readonly text: string
+}
+
+/** A conversation the agent listed, under the number Heir gives it. */
+export interface Known {
+  readonly record: ConversationRecord
+  readonly title: string
+}
+
+/** What Heir could not settle about the draft by itself: a save, a slot to open, a message that may already have been sent. */
+export type Mending = "Unkept" | "Unread" | "Unchecked"
+
+/** What the screen shows beside the machines' states: words, which the specs count but never hold. */
+export interface Seen {
+  /** The page showing, and any page still receiving the exact words of an in-flight typed turn. */
+  readonly pages: ReadonlyMap<number, MessagePage>
+  /** The reply as it is written, until it ends. */
+  readonly reply: string
+  /** The actions of the steps the reply being written marks untold, once its stored reply is announced. */
+  readonly replyUntold: readonly string[]
+  /** What the agent says it is doing until its reply is written: its acknowledgment, its status or the app its tool uses. */
+  readonly label: string
+  /** The steps of the turn under way or last ended, in the order they started, as the agent last told them. */
+  readonly steps: readonly ShownStep[]
+  /** Why the last reply did not finish, the fix the agent named, how long the provider asked to wait (-1 if none), and whether an action took effect before it was cut off. */
+  readonly failure: { readonly kind: Failure; readonly fix: Fix; readonly waitMs: number; readonly cutOff: CutOff; readonly messageId?: string } | undefined
+  readonly waitingToSend?: { readonly binding: Binding; readonly text: string }
+  /** The text in the composer's box, which its slot keeps. */
+  readonly typed: string
+  readonly files: readonly Attached[]
+  readonly filesBinding: Binding | undefined
+  readonly filesAuthority: ArchiveAuthority | undefined
+  readonly contactDraft: ContactAttachmentDraft | undefined
+  readonly transcript: TranscriptAttachment | undefined
+  readonly page: BrowserPageAttachment | undefined
+  readonly attachmentNotice: string
+  readonly preview: { readonly ticket: number; readonly file: Attached } | undefined
+  readonly recordingSummary: RecordingSummary | undefined
+  readonly media: ReadonlyArray<MediaCard>
+  /** How each decided phone step ended: those that stand under the reply that offered them, then the latest of the others. */
+  readonly mediaNotes: ReadonlyArray<MediaNote>
+  /** Email drafts handed from `INBOX_COMPOSE_EMAIL`, drawn inline under the reply that prepared each one. */
+  readonly emailDrafts: ReadonlyArray<EmailDraftOffer>
+  /** The text of a message the slot marks as sending, under review; or the saved copy of a conflict. */
+  readonly saved: string
+  /** The hits of each search, by the ticket that asked from the first hit. */
+  readonly hits: ReadonlyArray<Hit>
+  /** The title of each conversation, by its number. */
+  readonly titles: ReadonlyMap<number, string>
+  /** What Heir gave up settling about the draft by itself, for the conversation to tell the owner. */
+  readonly mending: Mending | undefined
+}
+
+/**
+ * The words around the assistant's machines, and the agent's names for what they number: the store a screen reads
+ * with `useSyncExternalStore`, and the shell writes. It holds no rule; each machine decides what counts.
+ */
+export interface DraftSeat { readonly number: number; readonly authority: ArchiveAuthority }
+
+export interface PostedMessage {
+  readonly turn: number
+  readonly seat: DraftSeat
+  readonly record: ConversationRecord
+  receipt?: { readonly clientMessageId: ClientMessageId; readonly replyId?: string }
+}
+
+export interface Board {
+  draftSeat: DraftSeat | undefined
+  /** Inbox's opener for an email draft the agent just handed over, set while Inbox can be asked. */
+  emailDraftHanded?: (offer: EmailDraftOffer) => void!!
+  phoneDrafts: { kind: "encrypted" } | { kind: "temporary"; values: Map<string, string> } | undefined
+  snapshot(this: void): Seen
+  subscribe(this: void, listener: () => void): () => void
+  /** The owner typed `text` in the composer's box. */
+  type(text: string): void
+  /** Hold `text` as the outgoing message for the send in hand. */
+  hold(text: string): void
+  /** Mark a send waiting for the new conversation to be made under `ticket`. */
+  queueSend(ticket: number): void
+  /** The text a send in hand carries, the last text sent, and the make ticket of a send waiting for its conversation. */
+  outgoing: string
+  lastSent: string
+  lastPost: PostedMessage | undefined
+  /** The id the last message was posted under, as the agent keeps it, or "" where its post never said. */
+  lastSentId: string
+  /** Whether any text had settled when the owner stopped the reply, by the id the agent keeps its message under, since Heir started. */
+  readonly ownerStops: Map<string, boolean>
+  /** A change to it, to `waitingRequest` or to `postingRequest` is told to subscribers, so a heard turn waiting on the send in hand sees it settle. */
+  sendWhenMade: number
+  staged: StagedFiles | undefined
+  lastTranscriptOffer: number
+  previewFile(file: Attached): number
+  bindArchiveAuthority(authority: ArchiveAuthority | undefined): boolean
+  /** Keep `sighting` under the `ticket` the locator accepted. */
+  rememberPosition(ticket: number, sighting: Sighting): void
+  /** Forget any remembered position once the locator has none. */
+  forgetPosition(): void
+  /** The remembered position for `ticket`, if the locator still holds that ticket. */
+  positionFor(ticket: number): Sighting | undefined
+  /** Keep a network `sighting` under the `ticket` the locator accepted. */
+  rememberNetwork(ticket: number, sighting: Sighting): void
+  /** Forget any remembered network position once the locator has none. */
+  forgetNetwork(): void
+  /** The remembered network position for `ticket`, if the locator still holds that ticket. */
+  networkFor(ticket: number): Sighting | undefined
+  waitingRequest: (CommsRequest & { readonly ticket: number }) | undefined
+  postingRequest: { readonly ticket: number; readonly request: CommsRequest } | undefined
+  change(patch: Partial<Seen>): void
+  /** The number of the conversation the agent names `record`, given the first time it is seen; its title where one is given. */
+  numberOf(record: ConversationRecord, title?: string): number
+  known(conversation: number): Known | undefined
+  /** The number given to the conversation the agent names `id`, or 0 for one never seen. */
+  conversationNamed(id: string): number
+  /** The number of the message the agent names `id`, given the first time it is seen. */
+  messageNumber(id: string): number
+  /** The number given to the message the agent names `id`, or 0 for one never seen. */
+  numbered(id: string): number
+  messageId(message: number): string | undefined
+  /** The page under `ticket`, and mutations of a turn's own page. */
+  page(ticket: number): ReadonlyArray<Line>
+  line(conversation: number, message: number): Line | undefined
+  putPage(ticket: number, conversation: number, lines: ReadonlyArray<Line>): void
+  /** Keep the writer's page until its stream ends, and afterward while the conversation still shows it. */
+  holdTurnPage(ticket: number): (stillShown: boolean) => void
+  /** Replace the loaded page, carrying only the words readers still hold, and close a newly redacted preview. */
+  takeHistory(ticket: number, conversation: number, lines: readonly Line[], redacted: ReadonlySet<string>, bounds: HistoryBounds, readers: readonly HistoryReference[], shape?: (page: ReadonlyArray<Line>) => ReadonlyArray<Line>): number | undefined
+  append(ticket: number, conversation: number, line: Line): void
+  rename(ticket: number, line: Line, id: string): void
+  drop(ticket: number, line: Line): void
+}
+
+export service Talk {
+  readonly board: Board
+  readonly initialDraftOwner: Deferred.Deferred<void>
+  readonly attachmentLock: Semaphore.Semaphore
+  readonly writer: Semaphore.Semaphore
+  /** Seal the previous seat, or open the verified conversation catalogue and say if it was selected before. */
+  seat(next: DraftSeat | undefined): boolean!!
+  /** Record which verified catalogue the settled numeric Chat state belongs to. */
+  markSeat(open: boolean): boolean!!
+}
+
+/** Advance `chats.messages` so every numbered message on the shown page stays within `1..chats.messages`. */
+export effect function keepUpTo(board: Board, fallback: number, guard?: (now: Chats.Chats) => boolean): void!!Chats.Machine {
+  const chats = try Chats.Machine
+  for (let tries = 0; tries < 4; tries++) {
+    const live = try chats.get()
+    if (live.chosen <= 0 || (guard !== undefined && !guard(live))) return
+    const highest = Math.max(0, ...board.page(live.page.ticket).map((one) => board.numbered(one.id)))
+    const needed = highest - live.messages
+    const delta = needed > 0 ? needed : tries === 0 && highest === 0 ? fallback : 0
+    if (delta <= 0) return
+    const accepted = try contained(
+      chats.send({ type: "kept", messages: delta }, (now) =>
+        now.chosen === live.chosen && now.page.ticket === live.page.ticket && now.messages === live.messages && (guard === undefined || guard(now))),
+      "counting kept messages",
+    )
+    if (accepted) return
+  }
+}
+
+/** The selected catalogue is paired with the numerical Chat state. Old anonymous catalogues stay sealed. */
+const selectedCatalogue = "heir/assistant/selected-catalogue@2"
+
+function catalogueKey(authority: ArchiveAuthority): string {
+  return `heir/assistant/conversations-v2/${encodeURIComponent(JSON.stringify([authority.owner, authority.agent]))}`
+}
+
+function emailDraftsKey(authority: ArchiveAuthority): string {
+  return `heir/assistant/email-drafts-v1/${encodeURIComponent(JSON.stringify([authority.owner, authority.agent]))}`
+}
+
+module pure {
+  /** What was kept under `key`, or nothing. @throws {never} */
+  export function unkept(text: string | undefined): ReadonlyArray<{ readonly id: string; readonly roomId: string; readonly title: string }> {
+    if (text === undefined) return []
+    try {
+      const found = JSON.parse(text) as { conversations?: unknown }
+      return Array.isArray(found.conversations) ? found.conversations.filter((one): one is { id: string; roomId: string; title: string } =>
+        typeof one === "object" && one !== null && typeof one.id === "string" && one.id !== "" && typeof one.roomId === "string" && one.roomId !== "" && typeof one.title === "string") : []
+    } catch {
+      return []
+    }
+  }
+}
+import { unkept } from pure
+
+// spec/app/assistant/cards.md, "At most one pending open-page review waits in a conversation, and asking for the same page again keeps its card"
+function singlePendingPagePerChat(media: ReadonlyArray<MediaCard>): ReadonlyArray<MediaCard> {
+  const kept: MediaCard[] = []
+  for (const card of media) {
+    if (card.decision === "Deciding" || card.operation.type !== "browser_navigate") {
+      kept.push(card)
+      continue
+    }
+    const priorIndex = kept.findIndex((one) =>
+      one.conversation === card.conversation && one.decision !== "Deciding" && one.operation.type === "browser_navigate")
+    const prior = priorIndex >= 0 ? kept[priorIndex] : undefined
+    if (prior === undefined || prior.operation.type !== "browser_navigate") {
+      kept.push(card)
+      continue
+    }
+    const same = prior.revision === card.revision && sameBrowserPage(prior.operation.url, card.operation.url)
+    const choice = pageReviewChoice(true, false, same)
+    if (choice === "ReusePageCard") kept[priorIndex] = prior.reasked ? prior : { ...prior, reasked: true }
+    else if (choice === "ReplacePageCard") {
+      kept.splice(priorIndex, 1)
+      kept.push(card)
+    }
+  }
+  return kept
+}
+
+function emptySeen(titles: ReadonlyMap<number, string> = new Map(), emailDrafts: ReadonlyArray<EmailDraftOffer> = []): Seen {
+  return {
+    pages: new Map(), reply: "", replyUntold: [], label: "", steps: [], failure: undefined, waitingToSend: undefined, typed: "", files: [],
+    filesBinding: undefined, filesAuthority: undefined, contactDraft: undefined, transcript: undefined, page: undefined,
+    attachmentNotice: "", preview: undefined, recordingSummary: undefined, media: [], mediaNotes: [],
+    emailDrafts, saved: "", hits: [], titles, mending: undefined,
+  }
+}
+
+function restoreEmailDrafts(remembered: ReadonlyArray<EmailDraftOffer>, records: ReadonlyArray<Known>): ReadonlyArray<EmailDraftOffer> {
+  return remembered.map((item) => {
+    const at = records.findIndex((one) => one.record.id === item.conversationId)
+    return { ...item, conversation: at >= 0 ? at + 1 : 0 }
+  })
+}
+
+/** The board, with the conversations numbered before kept from the store, and each new one kept there. */
+export const talk = Layer.effect(Talk, effect {
+  const store = try KeyValueStore.KeyValueStore
+  let archiveAuthority: ArchiveAuthority | undefined
+  let catalogue: string | undefined
+  let draftsStoreKey: string | undefined
+  let records: Known[] = []
+  const messages: string[] = []
+  const numbers = new Map<string, number>()
+  const listeners = new Set<() => void>()
+  let position: { readonly ticket: number; readonly sighting: Sighting } | undefined
+  let network: { readonly ticket: number; readonly sighting: Sighting } | undefined
+  let loadedPage: number | undefined
+  let turnPage: { readonly ticket: number } | undefined
+  let readLines: readonly ReadLine[] = []
+  let previewOrigin: { readonly preview: NonNullable<Seen["preview"]>; readonly conversation: number; readonly id: string } | undefined
+  let restoredSentId = ""
+  let sendWhenMade = 0
+  let waitingRequest: Board["waitingRequest"] = undefined
+  let postingRequest: Board["postingRequest"] = undefined
+  let seen: Seen = emptySeen()
+  const keep = () => {
+    const key = catalogue
+    if (key !== undefined) runFork(ignore(store.set(key, JSON.stringify({ conversations: records.map((one) => ({ id: one.record.id, roomId: one.record.roomId, title: one.title })) }))))
+  }
+  const board: Board = {
+    draftSeat: undefined,
+    phoneDrafts: undefined,
+    snapshot: () => seen,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    type: (text) => board.change({ typed: text }),
+    hold: (text) => { board.outgoing = text },
+    queueSend: (ticket) => { board.sendWhenMade = ticket },
+    outgoing: "",
+    lastSent: "",
+    lastPost: undefined,
+    get lastSentId() { return board.lastPost?.receipt?.clientMessageId ?? restoredSentId },
+    set lastSentId(id: string) { restoredSentId = id },
+    ownerStops: new Map(),
+    get sendWhenMade() { return sendWhenMade },
+    set sendWhenMade(ticket: number) {
+      if (ticket === sendWhenMade) return
+      sendWhenMade = ticket
+      for (const listener of listeners) listener()
+    },
+    staged: undefined,
+    lastTranscriptOffer: 0,
+    previewFile: (file) => {
+      const ticket = (seen.preview?.ticket ?? 0) + 1
+      board.change({ preview: { ticket, file } })
+      return ticket
+    },
+    rememberPosition: (ticket, sighting) => { position = { ticket, sighting } },
+    forgetPosition: () => { position = undefined },
+    positionFor: (ticket) => (position?.ticket === ticket ? position.sighting : undefined),
+    rememberNetwork: (ticket, sighting) => { network = { ticket, sighting } },
+    forgetNetwork: () => { network = undefined },
+    networkFor: (ticket) => (network?.ticket === ticket ? network.sighting : undefined),
+    get waitingRequest() { return waitingRequest },
+    set waitingRequest(request: Board["waitingRequest"]) {
+      if (request === waitingRequest) return
+      waitingRequest = request
+      for (const listener of listeners) listener()
+    },
+    get postingRequest() { return postingRequest },
+    set postingRequest(request: Board["postingRequest"]) {
+      if (request === postingRequest) return
+      postingRequest = request
+      for (const listener of listeners) listener()
+    },
+    change: (patch) => {
+      const previous = seen.recordingSummary
+      const previousDrafts = seen.emailDrafts
+      seen = { ...seen, ...patch, ...(patch.media === undefined ? {} : { media: singlePendingPagePerChat(patch.media) }) }
+      if (previewOrigin?.preview !== seen.preview) previewOrigin = undefined
+      if (previous !== undefined && previous !== seen.recordingSummary) runFork(previous.runtime.disposeEffect)
+      if (patch.emailDrafts !== undefined && patch.emailDrafts !== previousDrafts && draftsStoreKey !== undefined) {
+        const key = draftsStoreKey
+        runFork(ignore(store.set(key, JSON.stringify(seen.emailDrafts))))
+      }
+      for (const listener of listeners) listener()
+    },
+    numberOf: (record, title) => {
+      const at = records.findIndex((one) => one.record.id === record.id)
+      if (at >= 0) {
+        if (title !== undefined && records[at]?.title !== title) {
+          records[at] = { record, title }
+          board.change({ titles: new Map([...seen.titles, [at + 1, title]]) })
+          keep()
+        }
+        return at + 1
+      }
+      records.push({ record, title: title ?? "Ask Arthur" })
+      board.change({ titles: new Map([...seen.titles, [records.length, title ?? "Ask Arthur"]]) })
+      keep()
+      return records.length
+    },
+    known: (conversation) => records[conversation - 1],
+    conversationNamed: (id) => records.findIndex((one) => one.record.id === id) + 1,
+    messageNumber: (id) => {
+      const number = numbers.get(id)
+      if (number !== undefined) return number
+      messages.push(id)
+      numbers.set(id, messages.length)
+      return messages.length
+    },
+    numbered: (id) => numbers.get(id) ?? 0,
+    messageId: (message) => messages[message - 1],
+    bindArchiveAuthority: (authority) => {
+      const previous = archiveAuthority
+      if (previous !== undefined && authority !== undefined && sameArchiveAuthority(previous, authority)) return false
+      archiveAuthority = authority
+      if (previous === undefined) return false
+      const pages = new Map(seen.pages)
+      let changed = false
+      for (const [ticket, page] of pages) {
+        if (!page.lines.some((line) => line.attachments !== undefined)) continue
+        pages.set(ticket, { ...page, lines: page.lines.map((line) => line.attachments === undefined ? line : { ...line, attachments: undefined }) })
+        changed = true
+      }
+      if (changed || seen.preview !== undefined) board.change({ pages, preview: undefined })
+      return true
+    },
+    page: (ticket) => seen.pages.get(ticket)?.lines ?? [],
+    line: (conversation, message) => {
+      const id = board.messageId(message)
+      if (id === undefined) return undefined
+      const latest = loadedPage === undefined ? undefined : seen.pages.get(loadedPage)
+      const loaded = latest?.conversation === conversation ? latest.lines.find((line) => line.id === id) : undefined
+      if (loaded !== undefined) return loaded
+      for (const page of seen.pages.values()) {
+        if (page === latest || page.conversation !== conversation) continue
+        const line = page.lines.find((one) => one.id === id)
+        if (line !== undefined) return line
+      }
+      return readLines.find((item) => item.conversation === conversation && item.line.id === id)?.line
+    },
+    holdTurnPage: (ticket) => {
+      const held = { ticket }
+      turnPage = held
+      return (stillShown) => {
+        if (turnPage !== held) return
+        turnPage = undefined
+        if (stillShown || loadedPage === ticket || !seen.pages.has(ticket)) return
+        const pages = new Map(seen.pages)
+        pages.delete(ticket)
+        board.change({ pages })
+      }
+    },
+    putPage: (ticket, conversation, lines) => {
+      const previous = seen.pages.get(ticket)
+      const taken = previous?.conversation === conversation ? { ...previous, lines } : { conversation, lines }
+      const pages = new Map([...seen.pages].filter(([key]) => key === loadedPage || key === turnPage?.ticket))
+      pages.set(ticket, taken)
+      board.change({ pages })
+    },
+    takeHistory: (ticket, conversation, lines, redacted, bounds, readers, shape) => {
+      const incoming = new Map(lines.map((line) => [line.id, line]))
+      const raw = [...lines, ...board.page(ticket).filter((line) => !incoming.has(line.id))]
+      const merged = shape === undefined ? raw : shape(raw)
+      const preview = seen.preview
+      if (preview !== undefined && previewOrigin === undefined) {
+        for (const previous of seen.pages.values()) {
+          const found = previous.lines.find((line) => line.attachments?.includes(preview.file))
+          if (found !== undefined) {
+            previewOrigin = { preview, conversation: previous.conversation, id: found.id }
+            break
+          }
+        }
+      }
+      const priorPreview = previewOrigin
+      const closed = priorPreview?.conversation === conversation && redacted.has(priorPreview.id) ? priorPreview.preview.ticket : undefined
+      readLines = readers.flatMap((reader) => {
+        const id = board.messageId(reader.message)
+        const line = (reader.conversation === conversation && id !== undefined ? incoming.get(id) : undefined)
+          ?? board.line(reader.conversation, reader.message)
+        return line === undefined ? [] : [{ conversation: reader.conversation, line: { id: line.id, mine: line.mine, text: line.text } }]
+      })
+      const pages = new Map<number, MessagePage>()
+      if (turnPage !== undefined && turnPage.ticket !== ticket) {
+        const previous = seen.pages.get(turnPage.ticket)
+        if (previous !== undefined) {
+          const kept = previous.conversation !== conversation || redacted.size === 0 ? previous.lines
+            : previous.lines.map((line) => redacted.has(line.id) ? incoming.get(line.id) ?? line : line)
+          pages.set(turnPage.ticket, { ...previous, lines: kept })
+        }
+      }
+      loadedPage = ticket
+      pages.set(ticket, { conversation, lines: merged, bounds })
+      board.change(closed === undefined ? { pages } : { pages, preview: undefined })
+      return closed
+    },
+    append: (ticket, conversation, line) => {
+      const current = board.page(ticket)
+      if (!current.some((one) => one.id === line.id)) board.putPage(ticket, conversation, [...current, line])
+    },
+    rename: (ticket, line, id) => {
+      const page = seen.pages.get(ticket)
+      if (page === undefined) return
+      const existing = page.lines.some((one) => one.id === id)
+      if (previewOrigin?.conversation === page.conversation && previewOrigin.id === line.id) previewOrigin = { ...previewOrigin, id }
+      board.putPage(ticket, page.conversation, existing ? page.lines.filter((one) => one !== line) : page.lines.map((one) => (one === line ? { ...one, id } : one)))
+    },
+    drop: (ticket, line) => {
+      const page = seen.pages.get(ticket)
+      if (page !== undefined) board.putPage(ticket, page.conversation, page.lines.filter((one) => one !== line))
+    },
+  }
+  const seat = effect (next: DraftSeat | undefined): boolean!! => {
+    const key = next === undefined ? undefined : catalogueKey(next.authority)
+    const draftsKey = next === undefined ? undefined : emailDraftsKey(next.authority)
+    const preceding = key === undefined ? undefined : (store.get(selectedCatalogue) catch () => undefined)
+    const remembered = key === undefined ? [] : unkept(store.get(key) catch () => undefined)
+    const rememberedDrafts = draftsKey === undefined ? [] : decodeEmailDraftOffers(store.get(draftsKey) catch () => undefined)
+    catalogue = key
+    draftsStoreKey = undefined
+    records = remembered.map((one) => ({ record: { id: one.id, roomId: one.roomId } as ConversationRecord, title: one.title }))
+    const restoredDrafts = restoreEmailDrafts(rememberedDrafts, records)
+    messages.length = 0
+    numbers.clear()
+    loadedPage = undefined
+    turnPage = undefined
+    readLines = []
+    previewOrigin = undefined
+    board.draftSeat = next
+    board.phoneDrafts = undefined
+    board.outgoing = ""
+    board.lastSent = ""
+    board.lastPost = undefined
+    board.sendWhenMade = 0
+    board.waitingRequest = undefined
+    board.postingRequest = undefined
+    board.change(emptySeen(new Map(records.map((one, at) => [at + 1, one.title])), restoredDrafts))
+    draftsStoreKey = draftsKey
+    return key !== undefined && preceding === key && remembered.length > 0
+  }
+  const markSeat = effect (open: boolean): boolean!! => {
+    const key = catalogue
+    if (open && key === undefined) return false
+    return effect {
+      if (open && key !== undefined) try store.set(selectedCatalogue, key)
+      else try store.remove(selectedCatalogue)
+      return true
+    } catch () => false
+  }
+  return { board, initialDraftOwner: try Deferred.make<void>(), attachmentLock: try Semaphore.make(1), writer: try Semaphore.make(1), seat, markSeat }
+})

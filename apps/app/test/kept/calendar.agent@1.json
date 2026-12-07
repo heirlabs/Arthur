@@ -1,0 +1,41 @@
+{
+  "key": "heir/app/calendar/agent@1",
+  "spec": "spec/app/calendar/agent.md",
+  "shape": "8c8313395f7e5f09",
+  "sealed": {
+    "shape": "8c8313395f7e5f09",
+    "state": "b07e0cef8f8870e4"
+  },
+  "state": {
+    "feed": {
+      "status": "Idle",
+      "ticket": 0
+    },
+    "query": "Events",
+    "stage": "Idle",
+    "change": "Create",
+    "reply": "NoReply",
+    "complete": false,
+    "filing": 0,
+    "id": 0,
+    "series": false,
+    "managed": false,
+    "bound": 0,
+    "revision": 0,
+    "updated": false,
+    "card": {
+      "showing": false,
+      "revision": 0,
+      "shown": 0
+    },
+    "write": {
+      "id": 0,
+      "outcome": "Planned"
+    },
+    "check": {
+      "status": "Idle",
+      "ticket": 0
+    },
+    "result": "NoResult"
+  }
+}

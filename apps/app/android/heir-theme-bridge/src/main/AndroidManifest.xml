@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.CHANGE_OVERLAY_PACKAGES" />
+    <queries>
+        <package android:name="es.heir.phone.heir.theme.inkdark.framework" />
+        <package android:name="es.heir.phone.heir.theme.inkdark.systemui" />
+        <package android:name="es.heir.phone.heir.theme.inkdark.launcher3" />
+        <package android:name="es.heir.phone.heir.theme.inkdark.settings" />
+        <package android:name="es.heir.phone.heir.theme.crisplight.framework" />
+        <package android:name="es.heir.phone.heir.theme.crisplight.systemui" />
+        <package android:name="es.heir.phone.heir.theme.crisplight.launcher3" />
+        <package android:name="es.heir.phone.heir.theme.crisplight.settings" />
+        <package android:name="es.heir.phone.heir.theme.tokyonight.framework" />
+        <package android:name="es.heir.phone.heir.theme.tokyonight.systemui" />
+        <package android:name="es.heir.phone.heir.theme.tokyonight.launcher3" />
+        <package android:name="es.heir.phone.heir.theme.tokyonight.settings" />
+        <package android:name="es.heir.phone.heir.theme.gruvbox.framework" />
+        <package android:name="es.heir.phone.heir.theme.gruvbox.systemui" />
+        <package android:name="es.heir.phone.heir.theme.gruvbox.launcher3" />
+        <package android:name="es.heir.phone.heir.theme.gruvbox.settings" />
+        <package android:name="es.heir.phone.heir.theme.catppuccin.framework" />
+        <package android:name="es.heir.phone.heir.theme.catppuccin.systemui" />
+        <package android:name="es.heir.phone.heir.theme.catppuccin.launcher3" />
+        <package android:name="es.heir.phone.heir.theme.catppuccin.settings" />
+        <package android:name="es.heir.phone.heir.theme.everforest.framework" />
+        <package android:name="es.heir.phone.heir.theme.everforest.systemui" />
+        <package android:name="es.heir.phone.heir.theme.everforest.launcher3" />
+        <package android:name="es.heir.phone.heir.theme.everforest.settings" />
+        <package android:name="es.heir.phone.heir.navmode.stockrecents" />
+        <package android:name="es.heir.phone.heir.navmode.focusedhomeback" />
+    </queries>
+</manifest>

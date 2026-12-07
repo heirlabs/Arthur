@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="custom_url_scheme" translatable="false">heiros</string>
+    <string name="heir_messages_label">Messages</string>
+    <string name="heir_os_label">Phone</string>
+    <string name="heir_reset_recovery_label">Reset HEIR data</string>
+    <string name="heir_channel_group_assistant">Assistant</string>
+    <string name="heir_channel_group_mail_briefs">Mail and briefs</string>
+    <string name="heir_channel_group_workflows">Workflows</string>
+    <string name="heir_channel_group_ongoing">Ongoing activity</string>
+    <string name="heir_gmail_channel_name">New Gmail messages</string>
+    <string name="heir_gmail_channel_description">Tells you when new unread mail arrives. Never shows the sender or subject. Android may delay checks.</string>
+    <string name="heir_gmail_title">New mail in Gmail</string>
+    <string name="heir_gmail_text">Tap to open Inbox.</string>
+    <string name="heir_gmail_public_title">HEIR</string>
+    <string name="heir_gmail_public_text">Tap to open.</string>
+    <string name="heir_gmail_ask">Ask Arthur</string>
+    <string name="heir_add_to_chat_label">Add to HEIR chat</string>
+</resources>

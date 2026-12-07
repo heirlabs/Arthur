@@ -1,0 +1,2132 @@
+// spec/app/browser/index.md, "Story: Let the agent open a page"; spec/app/browser/index.md, "A page the owner's whole message asked for opens at once, typed or spoken, and any other page waits for the owner's Open"; spec/app/photos/agent.md, "Story: Let Heir read my library"; spec/app/messages/composer.md, "The agent's draft goes into the open conversation's draft only while it is empty, and never sends"; spec/app/assistant/index.md, "Heir asks the agent to warm up at launch, on return to the foreground, after a sign-in and when Ask Heir is raised from its bar, only while the agent can answer, and shows nothing of it"
+// spec/app/camera/agent.md, "A capture is taken only when the phone saved a photo it names; any other answer, or the camera released first, is uncertain"
+// spec/app/contacts/agent.md, "Only the owner approves, only what is shown as it is now, and only when the phone has ruled out an emergency call"
+import { DeviceExecution, NOT_DISPATCHED, RuntimeRequestError, type ConversationRecord, type DeviceAgent, type ExecutorCall, type JournalIdentity, type RuntimeRequestHeaders } from "@elizaos/agent"
+import { capabilityNamesOf, mayRunDirectly, readOperation, readResult, type DeviceOperation } from "@elizaos/agent"
+import { contactWriteAdvertised } from "@elizaos/os-bridges"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import { filterLabel } from "@elizaos/plugin-files-client"
+import { PHONE_WORKFLOW_CALENDAR_ANCHOR_PROTOCOL, type PhoneDeviceTarget, type WorkflowDeviceBinding, parseWorkflowBinding } from "@elizaos/plugin-workflow-client"
+import { Machine as Conversation } from "../../gen/app__assistant.effect.vibe"
+import { pageReviewChoice } from "../../gen/app__assistant__cards.effect.vibe"
+import { Machine as Chats } from "../../gen/app__assistant__chats.effect.vibe"
+import { Machine as Messages } from "../../gen/app__messages.effect.vibe"
+import { Machine as Shell, type Detent, type View, agentOpenView, canAgentOpenFilesFrom, showing } from "../../gen/app__shell.effect.vibe"
+import * as Layers from "../../gen/app__shell__layers.effect.vibe"
+import { changeCard } from "../../gen/app__files.effect.vibe"
+import * as Prefs from "../../gen/app__settings__preferences.effect.vibe"
+import { directOpenCapability } from "../../gen/app__browser.effect.vibe"
+import type { FileActionReport, FileReview, FilesReadContext } from "../files/agent.vibe"
+import { latestSenderResult, sameVoicemail, selectedVoicemail, type VoicemailReadContext, type VoicemailTarget } from "../contacts/reads.vibe"
+import { composeDraftOnly, composeOpensOnly, composeRecipient, reviewedCompose, type MessageDraftTarget } from "../messages/agent.vibe"
+import { composeLine, readAgentSms, type ComposeLine } from "../messages/agent-send.vibe"
+import { Inbox } from "../messages/messages.vibe"
+import { activeSmsSelection, currentSmsSelection, type MessageSmsRequest, type SmsSelection, type SmsSelectionContext } from "../messages/agent-sim.vibe"
+import { calendarCapabilities, calendarOperation, calendarOperationWords } from "../calendar/device-actions.vibe"
+import { notesOperation, notesOperationWords } from "../notes/device-actions.vibe"
+import { systemWords } from "../settings/agent-words.ts"
+import { systemOperation } from "../settings/agent.vibe"
+import type { ReviewedVoicemailDeletion } from "../comms/index.vibe"
+import { phoneContactChoices, phoneQuery, pickPhoneContact, type NamedPhoneReview, type ReviewedPhoneContact } from "../comms/index.vibe"
+import { displayNumber } from "../comms/index.vibe"
+import { Agent, type Runtime } from "../platform/index.vibe"
+import type { SmsApproval } from "../platform/index.vibe"
+import { Device, registered } from "../platform/index.vibe"
+import { nativeReadingAvailable } from "../platform/index.vibe"
+import { ownerAt } from "../platform/index.vibe"
+import { Telephony, telephony as callTelephony } from "../platform/index.vibe"
+import { MediaExecutors } from "./executors.vibe"
+import { Talk, keepUpTo } from "./talk.vibe"
+import { sameBrowserPage } from "./words.ts"
+import { navigateFilesForReply, opensAtOnce } from "./views.vibe"
+import { isScreenOperation, sameInboxScreenDraft, screenRunNow, screenSpotNow, screenWords, type InboxScreenDraft, type ScreenOperation, type ScreenVisit } from "./screen-control.vibe"
+
+interface ReviewDetails {
+  readonly screenVisit?: ScreenVisit
+  readonly target?: MessageDraftTarget
+  readonly voicemail?: VoicemailTarget
+  readonly voicemailDeletion?: ReviewedVoicemailDeletion
+  readonly sms?: SmsSelection
+  readonly approvedText?: Omit<SmsApproval, "attemptId">
+  readonly composeLine?: ComposeLine
+  readonly files?: FileReview
+  readonly reportFiles?: (outcome: FileActionReport) => void
+  readonly phone?: ReviewedPhoneContact
+  readonly workflow?: Pick<WorkflowDeviceOffer, "binding" | "digest" | "expiresAt">
+  /** Whether an inline new-contact review saves directly or opens Heir's New contact sheet for editing. */
+  readonly contactCreateMode?: "save" | "edit"
+  /** Where the screen control stood when the owner approved its card: it may be pressed or filled, a consequential one too, only while it stands there still. */
+  readonly reviewed?: string
+}
+
+export interface ReviewAuthority extends ReviewDetails {
+  readonly current: () => Promise<boolean>
+  readonly continueDraft?: () => Promise<boolean>
+}
+
+interface ApprovalScope extends ReviewDetails {
+  readonly active: boolean!!
+  readonly beforeDispatch?: Effect.Effect<boolean>
+  readonly foregroundFiles?: Effect.Effect<ForegroundFiles | undefined>
+  readonly continueDraft?: boolean!!
+}
+
+module native {
+  import { Capacitor, registerPlugin } from "@capacitor/core"
+  import type { DeviceJournal, JournalEntry } from "@elizaos/agent"
+
+  interface EnrollmentPlugin {
+    enrollmentKey(input: { slot: string }): Promise<{ key: string }>
+    authority(): Promise<{ active: boolean }>
+  }
+  interface JournalPlugin {
+    get(input: { proposalId: string }): Promise<{ entry: unknown }>
+    edit(input: { proposalId: string; expectedRevision: number; next: JournalEntry }): Promise<{ kept: boolean }>
+    list(): Promise<{ entries: readonly unknown[] }>
+  }
+  let enrolled: EnrollmentPlugin | undefined
+  let journalPlugin: JournalPlugin | undefined
+
+  /** @throws {never} */
+  export function enrollment() { return (enrolled ??= registerPlugin<EnrollmentPlugin>("HeirMediaEnrollment")) }
+
+  /** Reuse an already-registered `ElizaActionJournal` plugin instance when available to avoid duplicate Capacitor registrations. @throws {never} */
+  export function journal(): DeviceJournal {
+    const existing = (Capacitor as { Plugins?: Record<string, unknown> }).Plugins?.ElizaActionJournal as JournalPlugin | undefined
+    const held = existing ?? (journalPlugin ??= registerPlugin<JournalPlugin>("ElizaActionJournal"))
+    return {
+      get: async (proposalId) => {
+        const answer = await held.get({ proposalId })
+        if (!Object.hasOwn(answer, "entry")) throw new Error("Journal entry missing")
+        return answer.entry ?? undefined
+      },
+      edit: async (proposalId, expectedRevision, next) => (await held.edit({ proposalId, expectedRevision, next })).kept === true,
+      list: async () => (await held.list()).entries,
+    }
+  }
+
+  export async function slotFor(identity: readonly string[]): Promise<string> {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(identity)))
+    const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
+    return `device:${hex}`
+  }
+}
+import { enrollment, journal, slotFor } from native
+
+const prefix = "/api/client-devices"
+const protocol = Schema.Struct({ agentId: Schema.NonEmptyString, identityId: Schema.NonEmptyString, deviceActions: Schema.Struct({ protocol: Schema.Literal(1), capabilities: Schema.Array(Schema.String) }) })
+const registration = Schema.Struct({ installationId: Schema.NonEmptyString, enrollmentId: Schema.NonEmptyString })
+const revoked = Schema.Struct({ revoked: Schema.Literal(true) })
+const context = Schema.Struct({ agentId: Schema.NonEmptyString, installationId: Schema.NonEmptyString, enrollmentId: Schema.NonEmptyString, subjectUserId: Schema.NonEmptyString })
+const readOrigin = Schema.Struct({ version: Schema.Literal(1), requestId: Schema.NonEmptyString, conversationId: Schema.NonEmptyString, inReplyTo: Schema.NonEmptyString })
+const readReply = Schema.Struct({ reply: Schema.Struct({ ...readOrigin.fields, messageId: Schema.NonEmptyString, text: Schema.NonEmptyString }) })
+const listed = Schema.Struct({ proposals: Schema.Array(Schema.Struct({ id: Schema.NonEmptyString, digest: Schema.NonEmptyString, state: Schema.String, expiresAt: Schema.String, execution: Schema.optionalKey(Schema.Struct({ attemptId: Schema.NonEmptyString })), readReplyOrigin: Schema.optionalKey(Schema.Unknown), payload: Schema.Struct({ operation: Schema.Unknown, requestMessageId: Schema.optionalKey(Schema.String), installationId: Schema.optionalKey(Schema.String), enrollmentId: Schema.optionalKey(Schema.String), workflow: Schema.optionalKey(Schema.Unknown) }) })) })
+const claim = Schema.Struct({ digest: Schema.NonEmptyString, proposal: Schema.Struct({ state: Schema.Literal("executing"), execution: Schema.Struct({ attemptId: Schema.NonEmptyString }) }) })
+
+const journalBinding = Schema.Struct({
+  proposalId: Schema.NonEmptyString, digest: Schema.NonEmptyString, ownerId: Schema.NonEmptyString,
+  agentId: Schema.NonEmptyString, origin: Schema.NonEmptyString, installationId: Schema.NonEmptyString,
+  enrollmentId: Schema.NonEmptyString, agentAttemptId: Schema.optionalKey(Schema.NonEmptyString),
+})
+const readReceipt = Schema.Struct({ ...journalBinding.fields, operationId: Schema.NonEmptyString, operation: Schema.NonEmptyString,
+  agentAttemptId: Schema.NonEmptyString, acknowledged: Schema.Literal(true), evidence: Schema.Struct({ result: Schema.Unknown }),
+})
+type ReadOrigin = typeof readOrigin.Type
+type ReviewedRead = Extract<DeviceOperation, { type: "sms_latest_sender" | "messages_read_selected" | "voicemail_read_selected" | "calendar_availability" | "calendar_read_next" | "calls_read_recent" | "messages_read_recent" | "calendar_read_day" | "calendar_create_local" | "calendar_edit_local" }>
+interface BoundRead { readonly origin: ReadOrigin; readonly pageTicket: number }
+
+type Proposal = typeof listed.Type.proposals[number]
+
+/** The device's proposal as it can be shown in the owner's Settings journal. */
+export interface ActivityProposal {
+  readonly proposal: string
+  readonly title: string
+  readonly detail: string
+  readonly outcome: string
+  readonly declinable: boolean
+  readonly unsettled: boolean
+}
+
+const outcomes: Readonly<Partial<Record<string, string>>> = {
+  pending: "Waiting for approval", approved: "Approved", executing: "Outcome still pending", reconciliation_required: "Needs confirmation",
+  done: "Finished", rejected: "Declined", expired: "Expired", retryable: "Needs another try", failed: "Failed",
+}
+
+const cameraLibraryIdCapability = "camera.capture-library-id.v1"
+const cameraCapabilities = ["camera.capture-photo.v1", "camera.capture-lens.v1", cameraLibraryIdCapability]
+const photosCapabilities = ["photos.library.v1", "photos.view.v1", "photos.view-selected.v1", "photos.view-newest.v1"]
+const filesCapabilities = ["files.browser.v1", "files.shown-target.v1"]
+// spec/app/browser/index.md, "The agent searches, opens, switches, lists and closes tabs and moves through a tab's pages only as the owner's own taps would"
+const browserCapabilities = ["browser.search.v1", "browser.tabs.v1", "browser.tabs.show.v1", "browser.find.v1", "browser.history.v1", "browser.open-new-tab.v1"]
+const openMessageReadCapability = "messages.read.v1"
+const historyWords = { back: "Go back", forward: "Go forward", reload: "Reload page", stop: "Stop loading" } as const
+const systemControlsCapability = "system.controls.v1"
+const phoneCapabilities = ["phone.keypad.v1", "phone.dial.v1", "phone.call.v1", "views.telephony.v1", "sms.compose.v1", "sms.compose.v2", "sms.send.v1", openMessageReadCapability, "messages.recent-read.v1", "sms.latest-sender.v1", "sms.latest-sender.v2", "voicemail.read.v1", "voicemail.delete.v1", "contacts.draft.v1", "calls.recent-read.v1"]
+const contactWriteCapabilities = ["contacts.write.v1", "contacts.write.v2"]
+const contactShowCapability = "contacts.show.v1"
+
+const screenControlCapability = "screen.control.v1"
+
+const needsMessage = (operation: DeviceOperation): boolean => operation.type === "sms_reply_selected" || operation.type === "messages_read_selected"
+const sendsText = (operation: DeviceOperation | undefined): boolean =>
+  operation?.type === "sms_send" || (operation?.type === "sms_compose" && !composeDraftOnly(operation))
+
+export type DirectFilesOperation = Extract<DeviceOperation, { type: "files_filter" | "files_open" }>
+
+interface DirectFiles {
+  readonly files: FilesReadContext
+  readonly current: Effect.Effect<boolean>
+  readonly report: (note: string) => void
+}
+
+type DirectFilesTarget = Pick<MediaCard, "id" | "digest" | "expiresAt" | "operation" | "files">
+
+export interface FilesOrigin {
+  readonly source: View[]
+  readonly destination: View[]
+  readonly panel: Detent
+  readonly route: number
+  readonly spoken: boolean
+}
+
+export interface FilesContinuation {
+  readonly origin: FilesOrigin
+  readonly current: Effect.Effect<boolean>
+  readonly report: (note: string) => void
+}
+
+interface OutsideFiles extends FilesContinuation {
+  readonly ticket: number
+  readonly hold: (work: Effect.Effect<void>) => void
+}
+
+export interface FilesRouteSteps {
+  readonly view: Conversation.Shape
+  readonly revision: number
+  readonly moved: Effect.Effect<boolean>
+  readonly open: (source: Effect.Effect<boolean>) => Effect.Effect<boolean>
+  readonly changes: Stream.Stream<unknown>
+}
+
+interface ForegroundFiles {
+  readonly current: Effect.Effect<boolean>
+  readonly files?: FileReview
+}
+
+/** The Talk session and exact owner, chat and request guard for a spoken review. */
+export interface SpokenReview {
+  readonly session: number
+  readonly turn: number
+  readonly current: Effect.Effect<boolean>
+  /** The turn asked Files directly from Files, so only a page open's card may show: voice shows no Files or other review card there. */
+  readonly pagesOnly?: boolean
+  /** The turn asked Files directly from another screen, so voice shows no Files review card while other cards stay available. */
+  readonly noFiles?: boolean
+}
+
+interface DeviceActionReply {
+  readonly screenVisit?: ScreenVisit
+  /** The reply's own message, under which a review it offered shows how it ended. */
+  readonly messageId?: string
+  readonly spoken?: SpokenReview
+  readonly directFiles?: DirectFiles
+  readonly outsideFiles?: OutsideFiles
+  readonly clientMessageId: string
+  readonly conversationId: string
+  readonly pageTicket: number
+  readonly voicemail?: VoicemailTarget
+  readonly sms?: MessageSmsRequest
+  readonly inboxDraft?: InboxScreenDraft
+  readonly actionResults: readonly { readonly action: string; readonly data: unknown }[]
+}
+
+type FilesPlace = "InFiles" | "Outside"
+
+/** The filter or open the agent proposed as the owner asked, that the place the owner asked from may run directly: from outside Files, never a shown position. */
+function askedFiles(operation: DeviceOperation, place: FilesPlace): DirectFilesOperation | undefined {
+  if (operation.type === "files_filter") return operation
+  return operation.type === "files_open" && (place === "InFiles" || "path" in operation) ? operation : undefined
+}
+
+/**
+ * The session's headers for one turn: its capabilities, or only its Files ones for a turn whose reply handles nothing but Files,
+ * declaring that a page the owner's whole message asked for opens at once only while `atOnce`.
+ */
+// spec/app/files/index.md, "An explicit request to open or filter Files may act directly on the same idle Files view"; spec/app/browser/index.md, "A page the owner's whole message asked for opens at once, typed or spoken, and any other page waits for the owner's Open"; spec/app/contacts/agent.md, "The agent reads only the conversation, voicemail or contact open on screen, as the phone last read it"
+function turnHeaders(opened: Session, filesOnly: boolean, atOnce: boolean, hasOpenMessage: boolean): RuntimeRequestHeaders {
+  const declared = filesOnly ? [...filesCapabilities, directOpenCapability].filter((name) => opened.capabilities.has(name)) : [...opened.capabilities]
+  const kept = declared.filter((name) => (atOnce || name !== directOpenCapability) && (hasOpenMessage || name !== openMessageReadCapability))
+  if (kept.length === 0) {
+    const { "x-eliza-device-capabilities": _omitted, ...rest } = opened.headers
+    return rest
+  }
+  return { ...opened.headers, "x-eliza-device-capabilities": kept.join(",") }
+}
+
+function sameTrail(expected: readonly View[], current: readonly View[]): boolean {
+  return expected.length === current.length && expected.every((view, index) => view === current[index])
+}
+
+export function sameFiles(before: FilesReadContext, after: FilesReadContext | undefined): boolean {
+  if (after === undefined || before.listing !== after.listing || before.search !== after.search) return false
+  const { where } = before
+  const now = after.where
+  return where.inCategory === now.inCategory && where.category === now.category && where.trail.length === now.trail.length
+    && where.trail.every((one, index) => one === now.trail[index])
+}
+
+type ReplyAction = "Review" | "Direct" | "Conflicted"
+
+/** The resident's review and direct-execution terminals bind distinct authorities to a fresh reply. */
+export function repliedDeviceActions(actions: DeviceActionReply["actionResults"]): ReadonlyMap<string, ReplyAction> {
+  const kept = new Map<string, ReplyAction>()
+  for (const { action, data } of actions) {
+    if (action !== "PROPOSE_DEVICE_ACTION" || typeof data !== "object" || data === null
+      || !("proposalId" in data) || typeof data.proposalId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(data.proposalId)
+      || !("state" in data) || data.state !== "pending" || !("executed" in data) || data.executed !== false
+      || !("approvalRequired" in data)) continue
+    const direct = "directRequest" in data && data.directRequest === true
+    const awaiting = "awaitingDeviceExecution" in data && data.awaitingDeviceExecution === true
+    const input = "awaitingUserInput" in data && data.awaitingUserInput === true
+    const kind = data.approvalRequired === true && input && !direct && !awaiting ? "Review"
+      : data.approvalRequired === false && direct && awaiting && !input ? "Direct" : "Conflicted"
+    const previous = kept.get(data.proposalId)
+    kept.set(data.proposalId, previous === undefined || previous === kind ? kind : "Conflicted")
+  }
+  return kept
+}
+
+/** Whether the reply ran a device step at once, as the owner's own request, rather than for review. */
+export function ranDirect(actions: DeviceActionReply["actionResults"]): boolean {
+  return [...repliedDeviceActions(actions).values()].some((action) => action === "Direct")
+}
+
+/** Whether the reply proposed a device action for the owner's review. */
+export function proposedReview(actions: DeviceActionReply["actionResults"]): boolean {
+  return [...repliedDeviceActions(actions).values()].some((action) => action === "Review")
+}
+
+function fromThisEnrollment(proposal: Proposal, opened: Session): boolean {
+  return proposal.payload.installationId === opened.identity.installationId && proposal.payload.enrollmentId === opened.identity.enrollmentId
+}
+
+function directFromReply(proposal: Proposal, opened: Session, message: string, actions: ReadonlyMap<string, ReplyAction>, place: FilesPlace, at: number): boolean {
+  const expires = Date.parse(proposal.expiresAt)
+  if (proposal.state !== "pending" || proposal.payload.workflow !== undefined || !Number.isFinite(expires) || expires <= at
+    || proposal.payload.requestMessageId !== message || actions.get(proposal.id) !== "Direct" || !fromThisEnrollment(proposal, opened)) return false
+  const checked = readOperation(proposal.payload.operation)
+  return checked !== undefined && askedFiles(checked.operation, place) !== undefined && mayRunDirectly(checked, "NoBinding", true)
+}
+
+function reviewFromReply(proposal: Proposal, opened: Session, actions: ReadonlyMap<string, ReplyAction>): boolean {
+  return proposal.payload.requestMessageId === undefined && actions.get(proposal.id) === "Review" && fromThisEnrollment(proposal, opened)
+}
+
+// spec/app/photos/index.md, "The owner, or the agent, narrows the Library to favourites, videos, or a search, without changing it"
+/** Whether `operation` opens at once as asked. `atOnce` (off when Ask before Heir acts is on) governs Browser, keypad, conversation, new-event, volume, Photos filter and open, and field-fill operations. Opening a new contact form, changing appearance or text size, a plain navigation press and an explicit press answering a `data-screen-asks` question run directly. */
+function opensAtOnceAsAsked(operation: DeviceOperation | undefined, atOnce: boolean, visit: ScreenVisit | undefined): boolean {
+  switch (operation?.type) {
+    case "browser_navigate":
+    case "browser_search":
+    case "browser_tab_new":
+    case "browser_tab_switch":
+    case "browser_tabs_show":
+    case "browser_find":
+    case "browser_history":
+    case "phone_keypad":
+    case "calendar_create_local":
+    case "system_volume":
+    case "photos_filter":
+    case "photos_open":
+      return atOnce
+    case "contact_create":
+    case "system_appearance":
+    case "system_text_size":
+      return true
+    case "sms_compose":
+      return atOnce && composeOpensOnly(operation)
+    case "screen_press": {
+      const run = screenRunNow(operation, false, visit)
+      return run === "ControlRunsNow" || run === "ControlAnswers"
+    }
+    case "screen_fill":
+      return atOnce && screenRunNow(operation, false, visit) === "ControlRunsNow"
+    default:
+      return false
+  }
+}
+
+/** The reply to `message` offered this page, keypad, conversation, new-contact, new-event, system or screen control as asked by the owner's message, to open at once on this enrollment. */
+function askedOpen(proposal: Proposal, opened: Session, message: string, actions: ReadonlyMap<string, ReplyAction>, at: number, atOnce: boolean, visit: ScreenVisit | undefined): boolean {
+  const expires = Date.parse(proposal.expiresAt)
+  return proposal.state === "pending" && proposal.payload.workflow === undefined && Number.isFinite(expires) && expires > at
+    && proposal.payload.requestMessageId === message && actions.get(proposal.id) === "Direct" && fromThisEnrollment(proposal, opened)
+    && opensAtOnceAsAsked(readOperation(proposal.payload.operation)?.operation, atOnce, visit)
+}
+
+/** The direct open or screen steps of one reply that `openAsked` actually runs: one step, or several screen steps in reply order. */
+function directOpenSteps(answer: readonly Proposal[], opened: Session, message: string, actions: ReadonlyMap<string, ReplyAction>, at: number, atOnce: boolean, visit: ScreenVisit | undefined): readonly Proposal[] {
+  const asked = answer.filter((proposal) => askedOpen(proposal, opened, message, actions, at, atOnce, visit))
+  if (asked.length === 1) return asked
+  // spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner's own tap and typing reach, and a consequential one only after its review": several screen steps of one reply run one after another, in the reply's order.
+  if (asked.length > 1 && asked.every((proposal) => {
+    const step = readOperation(proposal.payload.operation)?.operation
+    return step !== undefined && isScreenOperation(step)
+  })) {
+    const order = [...actions.keys()]
+    return asked.toSorted((one, other) => order.indexOf(one.id) - order.indexOf(other.id))
+  }
+  return []
+}
+
+export function namedReviewQuery(operation: DeviceOperation): string | undefined {
+  if (operation.type !== "sms_compose" || !reviewedCompose(operation)) return phoneQuery(operation)
+  const recipient = composeRecipient(operation)
+  return recipient.kind === "contact" ? recipient.query.trim() : undefined
+}
+
+function reviewedRead(operation: DeviceOperation): operation is ReviewedRead {
+  return operation.type === "sms_latest_sender" || operation.type === "messages_read_selected"
+    || operation.type === "voicemail_read_selected" || operation.type === "calendar_availability" || operation.type === "calendar_read_next" || operation.type === "calls_read_recent"
+    || operation.type === "messages_read_recent" || operation.type === "calendar_read_day" || operation.type === "calendar_create_local" || operation.type === "calendar_edit_local"
+}
+
+/** Whether `operation` is a read that runs at once, with no card, when the owner's own message asked for it: its result goes only to the owner's agent, to answer that message. */
+function readsAsAsked(operation: DeviceOperation): boolean {
+  return operation.type === "calls_read_recent" || operation.type === "messages_read_recent" || operation.type === "calendar_read_day"
+    || operation.type === "calendar_read_next" || operation.type === "calendar_create_local" || operation.type === "calendar_edit_local"
+}
+
+function acceptsRead(opened: Session, operation: ReviewedRead): boolean {
+  const capabilities = opened.capabilities
+  if (operation.type === "messages_read_selected") return capabilities.has("messages.read.v1")
+  if (operation.type === "voicemail_read_selected") return capabilities.has("voicemail.read.v1")
+  if (operation.type === "calendar_availability") return capabilities.has("calendar.availability-read.v1")
+  if (operation.type === "calendar_read_next") return capabilities.has("calendar.next-read.v1")
+  if (operation.type === "calendar_read_day") return capabilities.has("calendar.day-read.v1")
+  if (operation.type === "calendar_edit_local") return capabilities.has("calendar.edit-draft.v1")
+  if (operation.type === "calendar_create_local") return capabilities.has("calendar.draft.v1")
+  if (operation.type === "calls_read_recent") return capabilities.has("calls.recent-read.v1")
+  if (operation.type === "messages_read_recent") return capabilities.has("messages.recent-read.v1")
+  return capabilities.has("sms.latest-sender.v2") || (!("includeAddress" in operation) && capabilities.has("sms.latest-sender.v1"))
+}
+
+function sameReadOrigin(one: ReadOrigin, other: ReadOrigin): boolean {
+  return one.requestId === other.requestId && one.conversationId === other.conversationId && one.inReplyTo === other.inReplyTo
+}
+
+function exactReadOrigin(proposal: Proposal, message: string, reply: Pick<DeviceActionReply, "clientMessageId" | "conversationId">): ReadOrigin | undefined {
+  const decoded = Schema.decodeUnknownOption(readOrigin, { onExcessProperty: "error" })(proposal.readReplyOrigin)
+  if (Option.isNone(decoded)) return undefined
+  const origin = decoded.value
+  return origin.inReplyTo === message && origin.requestId === reply.clientMessageId && origin.conversationId === reply.conversationId ? origin : undefined
+}
+
+interface DirectReadCandidate {
+  readonly proposal: Proposal
+  readonly operation: ReviewedRead
+  readonly origin: ReadOrigin
+}
+
+/** Direct read proposals of this reply eligible to execute at once when `atOnce` holds: pending, fresh, bound to `message` and `reply`, and allowed directly. */
+function directReadMatches(
+  answer: readonly Proposal[],
+  opened: Session,
+  message: string,
+  reply: Pick<DeviceActionReply, "clientMessageId" | "conversationId">,
+  actions: ReadonlyMap<string, ReplyAction>,
+  at: number,
+): readonly DirectReadCandidate[] {
+  const matched: DirectReadCandidate[] = []
+  for (const proposal of answer) {
+    const expires = Date.parse(proposal.expiresAt)
+    if (proposal.state !== "pending" || proposal.payload.workflow !== undefined || !Number.isFinite(expires) || expires <= at
+      || proposal.payload.requestMessageId !== message || actions.get(proposal.id) !== "Direct" || !fromThisEnrollment(proposal, opened)) continue
+    const exact = readOperation(proposal.payload.operation)
+    if (exact === undefined || !reviewedRead(exact.operation) || !readsAsAsked(exact.operation)
+      || !acceptsRead(opened, exact.operation) || !mayRunDirectly(exact, "NoBinding", true)) continue
+    const origin = exactReadOrigin(proposal, message, reply)
+    if (origin !== undefined) matched.push({ proposal, operation: exact.operation, origin })
+  }
+  return matched
+}
+
+interface SpokenReviewFilter {
+  readonly atOnce: boolean
+  readonly directOpens: ReadonlySet<string>
+  readonly directReads: ReadonlySet<string>
+  readonly hasOpenMessage: boolean
+}
+
+function spokenFilter(
+  answer: readonly Proposal[],
+  opened: Session,
+  message: string,
+  reply: Pick<DeviceActionReply, "clientMessageId" | "conversationId" | "screenVisit">,
+  actions: ReadonlyMap<string, ReplyAction>,
+  at: number,
+  atOnce: boolean,
+  hasOpenMessage: boolean,
+): SpokenReviewFilter {
+  const directOpens = new Set(directOpenSteps(answer, opened, message, actions, at, atOnce, reply.screenVisit).map((proposal) => proposal.id))
+  const reads = atOnce ? directReadMatches(answer, opened, message, reply, actions, at) : []
+  const directReads = new Set(reads.map((one) => one.proposal.id))
+  return { atOnce, directOpens, directReads, hasOpenMessage }
+}
+
+function commsReview(operation: DeviceOperation): boolean {
+  switch (operation.type) {
+    case "phone_keypad":
+    case "contact_create":
+    case "contact_show":
+    case "contact_update":
+    case "contact_delete":
+    case "voicemail_delete_selected":
+    case "sms_reply_selected":
+    case "sms_send": return true
+    case "phone_dial":
+    case "phone_call": return operation.target.kind === "number" || operation.target.kind === "contact"
+    case "sms_compose": return reviewedCompose(operation)
+    default: return false
+  }
+}
+
+const photosOperation = (op: DeviceOperation): boolean => op.type.startsWith("photos_") || op.type.startsWith("photo_library_")
+
+function spokenOperation(proposal: Proposal, opened: Session, message: string, reply: DeviceActionReply,
+  actions: ReadonlyMap<string, ReplyAction>, at: number, filter: SpokenReviewFilter): ReturnType<typeof operation> {
+  const action = actions.get(proposal.id)
+  if (proposal.state !== "pending" || proposal.payload.workflow !== undefined
+    || (action !== "Review" && action !== "Direct") || !fromThisEnrollment(proposal, opened)) return undefined
+  const expires = Date.parse(proposal.expiresAt)
+  const op = operation(proposal.payload.operation)
+  if (op === undefined || op.type === "sms_send" || !Number.isFinite(expires) || expires <= at) return undefined
+  if (reply.spoken?.pagesOnly === true && op.type !== "browser_navigate") return undefined
+  if (reply.spoken?.noFiles === true && op.type.startsWith("files_")) return undefined
+  if (isScreenOperation(op)) {
+    const run = screenRunNow(op, false, reply.screenVisit)
+    if (run === "ControlNotRun" || run === "ControlAnswers") return undefined
+  }
+  if (needsMessage(op) && !filter.hasOpenMessage) return undefined
+  const request = proposal.payload.requestMessageId
+  if (request !== undefined && request !== message) return undefined
+  if (action === "Direct") {
+    if (request !== message || op.type.startsWith("files_") || filter.directOpens.has(proposal.id)
+      || (filter.atOnce && filter.directReads.has(proposal.id))) return undefined
+  }
+  if (reviewedRead(op)) return acceptsRead(opened, op) && (op.type === "calendar_availability" || exactReadOrigin(proposal, message, reply) !== undefined) ? op : undefined
+  if (op.type === "voicemail_delete_selected" && (reply.voicemail?.witness === undefined ||
+    !opened.capabilities.has("voicemail.delete.v1"))) return undefined
+  return request === message || commsReview(op) || op.type.startsWith("files_") || op.type.startsWith("browser_") || isScreenOperation(op)
+    || systemOperation(op) || op.type === "camera_capture_photo" || photosOperation(op) || op.type === "maps_read_selected"
+    || calendarOperation(op) !== undefined || notesOperation(op) !== undefined ? op : undefined
+}
+
+/** The exact Talk request whose reply proposed a text (from Messages or from any other screen using the default texting SIM). */
+export interface SpokenSmsReview extends SpokenReview {
+  readonly selection?: SmsSelection
+  readonly line?: ComposeLine
+  readonly room: ConversationRecord
+  readonly conversation: number
+  readonly revision: number
+}
+
+export interface MediaCard {
+  readonly screenVisit?: ScreenVisit
+  readonly id: string
+  readonly digest: string
+  readonly expiresAt: number
+  readonly operation: DeviceOperation
+  readonly message: string
+  readonly conversation: number
+  readonly revision: number
+  readonly enrollmentId: string
+  readonly title: string
+  readonly detail: string
+  readonly target?: MessageDraftTarget
+  readonly voicemail?: VoicemailTarget
+  readonly sms?: SmsSelection
+  readonly composeLine?: ComposeLine
+  readonly read?: BoundRead
+  readonly files?: FileReview
+  readonly reviewRequest?: string
+  readonly spoken?: SpokenReview
+  readonly spokenSms?: SpokenSmsReview
+  readonly decision?: "Deciding" | "Unconfirmed"
+  readonly phone?: NamedPhoneReview
+  /** The contact name Messages shows for a text's one recipient number, shown with that number on its review. */
+  readonly recipientName?: string
+  /** Why the card can only be declined here: what the owner must open first, a conversation, a voicemail or Files. */
+  readonly notice?: string
+  /** The typed reply that offered this card for review. */
+  readonly offeredBy?: OfferedBy
+  /** A read the owner's own message asked for: it runs at once as that request, and its card is never drawn. */
+  readonly asked?: true
+  /** Where the screen control a press or fill card names stood as the card showed it. */
+  readonly screen?: string
+  readonly inboxDraft?: InboxScreenDraft
+  /** Whether Contacts on this phone accepts direct writes from the inline New contact card. */
+  readonly contactWritable?: boolean
+  /** The owner asked for this same page again while its review card was already waiting for a tap on Open. */
+  readonly reasked?: boolean
+}
+
+/** The reply that offered a review card, and whether offering that one review was all the reply did. */
+export interface OfferedBy { readonly reply: string; readonly only: boolean }
+
+/** How the owner's decision on a phone step ended; `offer` names the card and the reply it stands under once the card has gone. */
+export interface MediaNote {
+  readonly conversation: number
+  readonly text: string
+  readonly offer?: OfferedBy & { readonly card: string }
+}
+
+/** The notes that stand under the reply that offered their card. */
+export function standing(notes: ReadonlyArray<MediaNote>): ReadonlyArray<MediaNote> {
+  return notes.filter((note) => note.offer !== undefined)
+}
+
+/** The notes after `note`: every one standing under its reply, then `note` in place of any other. */
+export function noted(notes: ReadonlyArray<MediaNote>, note: MediaNote): ReadonlyArray<MediaNote> {
+  return [...standing(notes), note]
+}
+
+function offeredBy(reply: DeviceActionReply, actions: ReadonlyMap<string, ReplyAction>, proposal: string): OfferedBy | undefined {
+  if (reply.messageId === undefined || actions.get(proposal) !== "Review") return undefined
+  return { reply: reply.messageId, only: actions.size === 1 && reply.actionResults.every(({ action }) => action === "PROPOSE_DEVICE_ACTION") }
+}
+
+/** What a reviewed read found, in v119's words (Heir 45f6bed30: `ui/telephony/telephony-receipt-text.ts:179-196`). */
+function readSaid(result: NonNullable<ReturnType<typeof latestSenderResult>> | { readonly kind: "messages-read" | "voicemail-read" | "calendar_availability" | "calendar_read_next" | "calls-recent" | "messages-recent" } | { readonly kind: "calendar_read_day" | "calendar_edit_local" | "calendar-draft"; readonly status: string }): string {
+  switch (result.kind) {
+    case "calendar_read_day": return result.status === "read" ? "Read your phone’s calendar." : "Calendar needs access to your phone’s calendar."
+    case "calendar_edit_local": return result.status === "opened" ? "Check the change in Calendar and save it." : "No event was changed."
+    case "calendar-draft": return result.status === "opened" ? "Check the new event in Calendar and save it." : result.status === "draft-open" ? "Save or discard the event open in Calendar first." : "No new event opened."
+    case "calls-recent": return "Shared your recent calls."
+    case "messages-recent": return "Shared your recent texts."
+    case "messages-read": return "Shared the open thread."
+    case "voicemail-read": return "Shared the open voicemail."
+    case "calendar_availability": return "Shared your availability."
+    case "calendar_read_next": return "Shared your next event."
+    case "sms-latest-sender": return result.status !== "found" ? result.status === "empty" ? "No incoming SMS messages." : "The latest incoming SMS has no readable phone number."
+      : "address" in result ? result.address : `Latest incoming SMS sender ends in ${result.numberEnding}.`
+  }
+}
+
+const openFilesNotice = "Open Files to review this action."
+const openMessagesNotice = "Open a conversation in Messages to share it."
+const openVoicemailNotice = "Open a voicemail in Phone to share it."
+
+function sameReviewRequest(card: MediaCard, lastTyped: string): Effect.Effect<boolean> {
+  return card.spoken?.current ?? card.spokenSms?.current ?? succeed(card.reviewRequest === undefined || card.reviewRequest === lastTyped)
+}
+
+/** What a Files card names: the reviewed paths, and a move's destination. */
+function filesDetail(operation: DeviceOperation, files: FileReview, words: string): string {
+  return operation.type === "files_folder_create" ? words
+    : files.targets.map((target) => target.path).join(", ") + (operation.type === "files_move" ? ` → ${operation.dest || "Internal storage"}` : "")
+}
+
+function visibleCards(entries: readonly ({ card: MediaCard; fromTerminal: boolean } | undefined)[], terminalCurrent: boolean): readonly MediaCard[] {
+  const reviewsRead = (card: MediaCard) => reviewedRead(card.operation) && card.asked !== true
+  const firstRead = entries.find((entry) => entry !== undefined && reviewsRead(entry.card))?.card
+  const visible: MediaCard[] = []
+  for (const entry of entries) {
+    if (entry === undefined || (entry.fromTerminal && !terminalCurrent)) continue
+    if (!reviewsRead(entry.card) || entry.card === firstRead) visible.push(entry.card)
+  }
+  return visible
+}
+
+interface Session {
+  readonly epoch: number
+  readonly identity: JournalIdentity
+  readonly headers: RuntimeRequestHeaders
+  readonly capabilities: ReadonlySet<string>
+  readonly workflowProtocol: number
+  readonly contactAccess: ContactAccess
+  readonly execute: DeviceExecution<DeviceOperation>
+  readonly decide: DeviceAgent["decide"]
+}
+
+export type WorkflowPhone = PhoneDeviceTarget & { readonly protocol: number }
+
+type WorkflowOperation = Extract<DeviceOperation, {
+  readonly type: "read_selected_notes" | "read_calendar_range" | "read_selected_reminders" | "create_note" | "post_notification" | "speak_text"
+}>
+
+export interface WorkflowDeviceOffer {
+  readonly id: string
+  readonly digest: string
+  readonly expiresAt: number
+  readonly binding: WorkflowDeviceBinding
+  readonly operation: WorkflowOperation
+  readonly target: PhoneDeviceTarget
+}
+
+function workflowOperation(raw: unknown): WorkflowOperation | undefined {
+  const checked = readOperation(raw)?.operation
+  if (checked?.type === "read_selected_notes" || checked?.type === "read_calendar_range" ||
+      checked?.type === "read_selected_reminders" || checked?.type === "create_note" ||
+      checked?.type === "post_notification" || checked?.type === "speak_text") return checked
+  return undefined
+}
+
+export function sameWorkflowOffer(shown: WorkflowDeviceOffer, next: WorkflowDeviceOffer): boolean {
+  return shown.id === next.id && shown.digest === next.digest && shown.expiresAt === next.expiresAt &&
+    shown.target.installationId === next.target.installationId && shown.target.enrollmentId === next.target.enrollmentId &&
+    JSON.stringify(shown.binding) === JSON.stringify(next.binding) && JSON.stringify(shown.operation) === JSON.stringify(next.operation)
+}
+
+type ContactAccess = "Unavailable" | "Readable" | "Writable"
+
+function operation(raw: unknown) {
+  const checked = readOperation(raw)
+  if (checked === undefined) return undefined
+  const value = checked.operation
+  switch (value.type) {
+    case "phone_keypad":
+    case "contact_create":
+    case "contact_show":
+    case "contact_update":
+    case "contact_delete":
+    case "calls_read_recent":
+    case "messages_read_recent":
+    case "sms_reply_selected":
+    case "sms_send":
+    case "sms_latest_sender":
+    case "messages_read_selected":
+    case "voicemail_read_selected":
+    case "voicemail_delete_selected":
+      return value
+    case "phone_dial":
+    case "phone_call":
+      return value.target.kind === "number" || value.target.kind === "contact" ? value : undefined
+    case "sms_compose":
+      return reviewedCompose(value) ? value : undefined
+    case "camera_capture_photo":
+    case "photos_filter":
+    case "photos_open":
+    case "photo_library_inspect":
+    case "photo_library_select":
+    case "photo_library_review":
+      return value
+    case "files_filter":
+    case "files_open":
+    case "files_folder_create":
+      return value
+    case "photo_library_search":
+      return value.favorites !== undefined && (value.kind === "image" || value.kind === "video") ? undefined : value
+    case "photos_album_create":
+    case "photos_share":
+      return ("selected" in value && value.selected === true) || (value.ids !== undefined && value.ids.length > 0) ? value : undefined
+    case "files_share":
+    case "files_move":
+    case "files_trash":
+    case "browser_navigate":
+    case "browser_search":
+    case "browser_tab_new":
+    case "browser_tab_switch":
+    case "browser_tabs_show":
+    case "browser_find":
+    case "browser_history":
+    case "maps_read_selected":
+    case "system_volume":
+    case "system_appearance":
+    case "system_text_size":
+      return value
+    case "screen_press":
+    case "screen_fill":
+      return value
+    case "browser_tab_close":
+      return "all" in value && value.all === true ? undefined : value
+    default:
+      return notesOperation(value) ?? calendarOperation(value)
+  }
+}
+
+function newContactWords(value: Extract<DeviceOperation, { type: "contact_create" }>): string {
+  const lines = [value.contact.displayName ?? "", ...(value.contact.phoneNumbers ?? []).map(displayNumber), ...(value.contact.emailAddresses ?? [])].filter((line) => line !== "")
+  return lines.length === 0 ? "Open a new contact in Contacts" : lines.join("\n")
+}
+
+/** What a contact change asks for, a line for each value it sets, adds or removes. */
+function contactChangeWords(value: Extract<DeviceOperation, { type: "contact_update" }>): string {
+  const lines = (lead: string, change: { readonly phoneNumbers?: readonly string[]; readonly emailAddresses?: readonly string[] } | undefined) =>
+    [...(change?.phoneNumbers ?? []).map(displayNumber), ...(change?.emailAddresses ?? [])].map((line) => `${lead} ${line}`)
+  return [...(value.set?.displayName === undefined ? [] : [`Rename to ${value.set.displayName}`]),
+    ...lines("Set", value.set), ...lines("Add", value.add), ...lines("Remove", value.remove)].join("\n")
+}
+
+function composeDetails(value: Extract<DeviceOperation, { type: "sms_compose" }>, recipient: string): string {
+  return value.body === undefined ? recipient : `${recipient}\n${value.body}`
+}
+
+function exactPhoneDetail(op: DeviceOperation, phone: NamedPhoneReview | undefined, fallback: string): string {
+  if (phone?.tag !== "Exact") return fallback
+  const identity = `${phone.selected.name} · ${displayNumber(phone.selected.number)}`
+  return op.type === "sms_compose" ? composeDetails(op, identity) : identity
+}
+
+/** The address a page card shows: its host and path, as the Browser's own card shows it. */
+function pageWords(url: string): string {
+  const parsed = URL.parse(url)
+  return parsed === null ? url : `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}${parsed.search}`
+}
+
+const photoFields = "Shares only each item’s identity, revision, kind, date taken and size in pixels."
+
+/** The search the owner approves, in the words of what Photos reads: which items, taken when, how many, and which of their fields. */
+function searchWords(value: Extract<DeviceOperation, { type: "photo_library_search" }>): string {
+  const which = value.favorites === true ? "Favourites" : value.favorites === false ? "Items not marked favourite"
+    : value.kind === "video" ? "Videos" : value.kind === "image" ? "Photos" : "All items"
+  const day = (at: number) => new Date(at).toLocaleDateString()
+  const taken = value.from !== undefined && value.to !== undefined ? ` taken ${day(value.from)} to ${day(value.to)}`
+    : value.from !== undefined ? ` taken since ${day(value.from)}` : value.to !== undefined ? ` taken until ${day(value.to)}` : ""
+  return `${which}${taken}, up to ${value.limit ?? 20}. ${photoFields}`
+}
+
+function words(value: NonNullable<ReturnType<typeof operation>>, visit?: ScreenVisit): { title: string; detail: string } {
+  switch (value.type) {
+    case "notes_move":
+    case "notes_folder_create":
+    case "notes_restore": return notesOperationWords(value)
+    case "phone_keypad": return { title: "Open the keypad", detail: value.number ?? "Phone" }
+    case "contact_create": return { title: "Add a contact", detail: newContactWords(value) }
+    case "contact_show": return { title: "Find in Contacts", detail: `Show contacts matching “${value.query}”.` }
+    case "contact_update": return { title: "Change a contact", detail: `${value.query}\n${contactChangeWords(value)}` }
+    case "contact_delete": return { title: "Delete a contact", detail: `${value.query}\nThe phone finds the contact and asks you to confirm it.` }
+    case "messages_read_recent": return { title: "Share recent texts", detail: `Share ${value.unreadOnly === true ? "your unread texts" : "your texts"}${value.window === "today" ? " from today" : value.window === "week" ? " from the last 7 days" : ""}${value.person === undefined ? "" : ` with ${value.person}`} with the agent.` }
+    case "calls_read_recent": return { title: "Share recent calls", detail: value.missedOnly === true ? "Share your recent missed calls with the agent." : "Share your recent calls with the agent." }
+    case "phone_dial": return { title: "Open the phone dialer", detail: value.target.kind === "number" ? value.target.number : phoneQuery(value) ?? "Phone" }
+    case "phone_call": return { title: "Call", detail: value.target.kind === "number" ? value.target.number : phoneQuery(value) ?? "Phone" }
+    case "sms_reply_selected": return { title: "Draft a reply in Messages", detail: value.body }
+    case "messages_read_selected": return { title: "Share open messages", detail: "Share up to 20 recent messages from the open conversation with the agent." }
+    case "voicemail_read_selected": return { title: "Share open voicemail", detail: "Share this voicemail’s known caller name, date, duration and any transcript already shown with the agent." }
+    case "voicemail_delete_selected": return { title: "Delete open voicemail", detail: "Review the deletion in Phone." }
+    case "sms_latest_sender": return { title: "Read latest text sender", detail: "includeAddress" in value
+      ? "Read the phone number of your latest incoming text."
+      : "Share the last four digits of the newest incoming SMS sender." }
+    case "sms_send": return { title: "Review this text on your phone", detail: `${value.recipients.join(", ")}\n${value.body}` }
+    case "sms_compose": {
+      const recipient = composeRecipient(value)
+      const label = recipient.kind === "number" ? displayNumber(recipient.number) : recipient.query
+      const title = composeOpensOnly(value) ? "Open this conversation in Messages" : composeDraftOnly(value) ? "Open an editable text draft" : "Review this text on your phone"
+      return { title, detail: composeDetails(value, label) }
+    }
+    case "camera_capture_photo": return { title: "Take a photo", detail: value.lens === undefined ? "Open the viewfinder to review the shot" : `Open the ${value.lens === "front" ? "front" : "rear"} camera to review the shot` }
+    case "photos_filter": return { title: "Filter Photos", detail: value.text ?? "Show the requested photos in your library" }
+    case "photos_open": return { title: "Open a photo", detail: "Show the requested item in Photos" }
+    case "photo_library_search": return { title: "Read photo metadata", detail: searchWords(value) }
+    case "photo_library_inspect": return { title: "Read photo details", detail: `The requested item. ${photoFields}` }
+    case "photo_library_select": return { title: "Select photos", detail: `Select ${value.ids.length} items in Photos` }
+    case "photo_library_review": return { title: "Review photo changes", detail: `Review ${value.items.length} items in Photos` }
+    case "photos_album_create": return { title: "Review a new album", detail: value.name }
+    case "photos_share": return { title: "Review photos to share", detail: "Choose a destination in Photos" }
+    case "files_filter": return { title: "Filter Files", detail: filterLabel(value) }
+    case "files_open": return { title: "Open a file", detail: "path" in value ? value.path : `Item ${value.shown} in the current list` }
+    case "files_folder_create": return { title: "Create a folder", detail: `${value.parent || "Internal storage"}/${value.name}` }
+    case "files_share": return { title: "Share in Android", detail: "paths" in value ? value.paths.join(", ") : "Review the selected files" }
+    case "files_move": return { title: "Move files", detail: "paths" in value ? `${value.paths.join(", ")} → ${value.dest || "Internal storage"}` : value.dest || "Internal storage" }
+    case "files_trash": return { title: "Move to Trash", detail: "paths" in value ? value.paths.join(", ") : "Review the selected files" }
+    case "browser_navigate": return { title: "Open this page?", detail: pageWords(value.url) }
+    case "browser_search": return { title: value.site === undefined ? "Search the web" : `Search ${URL.parse(value.site)?.host ?? value.site}`, detail: value.query }
+    case "browser_tab_new": return { title: value.private === true ? "Open a private tab" : "Open a new tab", detail: "Browser" }
+    case "browser_tab_switch": return { title: "Switch tab", detail: value.target }
+    case "browser_tab_close": return { title: "Close tab", detail: "target" in value && typeof value.target === "string" ? value.target : "The tab showing in Browser" }
+    case "browser_tabs_show": return { title: "Show open tabs", detail: "Browser" }
+    case "browser_find": return { title: "Find on page", detail: value.text }
+    case "browser_history": return { title: historyWords[value.action], detail: "The tab showing in Browser" }
+    case "system_volume": case "system_appearance": case "system_text_size": return systemWords(value)
+    case "screen_press": case "screen_fill": return screenWords(value, visit)
+    case "maps_read_selected": return {
+      title: value.target.kind === "map-route" ? "Share this route" : "Share this place",
+      detail: value.target.kind === "map-route"
+        ? "Share the route open in Maps with the agent: where it starts and ends, how you travel, its distance and time, and its provider."
+        : "Share the place open in Maps with the agent: its name, position and provider.",
+    }
+    default: return calendarOperationWords(value)
+  }
+}
+
+export interface SpokenReadOutcome {
+  readonly ran: boolean
+  readonly replies: ReadonlyArray<{ readonly messageId: string; readonly text: string }>
+  readonly notes: readonly string[]
+}
+
+/** Enrollment and the proposal protocol share the same live resident identity. */
+export service MediaReview {
+  session(): (Session | undefined)!!
+  /** The headers of one turn from `session`, read from the owner's preferences as it is sent; only its Files capabilities while `filesOnly`. */
+  turnHeaders(session: Session, filesOnly: boolean): RuntimeRequestHeaders!!
+  workflowDevice(): (WorkflowPhone | undefined)!!
+  workflowOffers(runId: string, current: Effect.Effect<boolean>): readonly WorkflowDeviceOffer[]!!
+  decideWorkflow(offer: WorkflowDeviceOffer, approve: boolean, current: Effect.Effect<boolean>, authorized: Effect.Effect<boolean>): boolean!!
+  filesOrigin(spoken?: boolean): (FilesOrigin | undefined)!!
+  filesContext(): (FilesReadContext | undefined)!!
+  /** The text review a spoken turn's reply proposed; with `again`, only that same pending proposal, unchanged, that a later spoken turn's reply named again. */
+  spokenSms(session: Session, message: string, actions: DeviceActionReply["actionResults"], source: SpokenSmsReview, again?: Pick<MediaCard, "id" | "digest" | "message">): (MediaCard | undefined)!!
+  /** Checks for a matching pending proposal while Talk is compact, without staging a review. */
+  hasSpokenReview(session: Session, message: string, reply: DeviceActionReply): boolean!!
+  spokenFiles(session: Session, message: string, request: DirectFiles, actions: DeviceActionReply["actionResults"]): boolean!!
+  spokenFilesFrom(session: Session, message: string, request: FilesContinuation, route: FilesRouteSteps, actions: DeviceActionReply["actionResults"]): boolean!!
+  /** Opens at once, through the approvals path, the one page, keypad, conversation or new-contact form the reply to `message` offered as asked by the owner's message, while `current`. */
+  openAsked(session: Session, message: string, actions: DeviceActionReply["actionResults"], current: Effect.Effect<boolean>, visit: ScreenVisit | undefined, inboxDraft?: InboxScreenDraft): boolean!!
+  /** Runs at once, when preferences allow, the one direct read the owner's spoken turn asked for and returns its read-completion reply. */
+  spokenReads(session: Session, message: string, reply: Pick<DeviceActionReply, "clientMessageId" | "conversationId" | "pageTicket" | "actionResults">, current: boolean!!, after: boolean!!): SpokenReadOutcome!!
+  /** Whether the reply proposed a text to send (sms_send) for the owner's review on this enrollment, read from the proposals it names. */
+  proposedText(session: Session, actions: DeviceActionReply["actionResults"]): boolean!!
+  messageTarget(): (MessageDraftTarget | undefined)!!
+  voicemailTarget(): (VoicemailTarget | undefined)!!
+  pending(session: Session, message: string, conversation: number, revision: number, target: MessageDraftTarget | undefined, reply: DeviceActionReply): readonly MediaCard[]!!Conversation
+  choosePhone(card: MediaCard, choice: number): void!!(Talk | Conversation | Chats)
+  decide(card: MediaCard, approve: boolean, confirmation?: "Tap" | "Voice" | "Chat", contactCreateMode?: "save" | "edit"): void!!(Talk | Conversation | Chats)
+  /** Builds, for Files as it now shows, the card of each Files change that waited for Files to be opened. */
+  reviewInFiles(): void!!(Talk | Conversation | Chats)
+  /** Same enrollment and custody as the cards, without exposing its tokens or action payloads. */
+  history(): (readonly ActivityProposal[] | undefined)!!
+  /** Acts only against the exact current proposal and the local receipt the SDK can verify. */
+  settle(proposal: string, action: "decline" | "happened" | "did-not-happen"): boolean!!
+}
+
+/** Project retained camera evidence for this connection without changing the journal. */
+function resultForConnection(result: unknown, cameraLibraryId: boolean): unknown {
+  if (cameraLibraryId || typeof result !== "object" || result === null
+    || !("kind" in result) || result.kind !== "camera_capture_photo" || !("libraryId" in result)) return result
+  const { libraryId: _libraryId, ...receipt } = result
+  return receipt
+}
+
+function routes(runtime: Runtime, headers: RuntimeRequestHeaders, cameraLibraryId: boolean): DeviceAgent {
+  const post = (id: string, step: string, body: unknown) => runtime.request(`${prefix}/proposals/${encodeURIComponent(id)}/${step}`, body, headers)
+  return {
+    decide: (id, body) => post(id, "decision", { digest: body.digest, decision: body.approved ? "approve" : "reject" }),
+    claim: async (id, body) => {
+      const raw = await post(id, "claim", { digest: body.digest });
+      const decoded = Schema.decodeUnknownOption(claim)(raw);
+      if (Option.isNone(decoded) || decoded.value.digest !== body.digest) throw new Error("Claim refused");
+      return { attemptId: 1, agentAttemptId: decoded.value.proposal.execution.attemptId };
+    },
+    receipt: (id, body) => post(id, "receipt", {
+      digest: body.digest, attemptId: body.agentAttemptId,
+      receipt: {
+        outcome: body.receipt.reported, operationId: body.receipt.operationId, code: body.receipt.code,
+        result: resultForConnection(body.receipt.result, cameraLibraryId),
+      },
+    }),
+    reconcile: (id, body) => post(id, "reconciliation", {
+      digest: body.digest, attemptId: body.agentAttemptId, review: body.review,
+      applied: body.applied === undefined ? undefined : {
+        ...body.applied, result: resultForConnection(body.applied.result, cameraLibraryId),
+      },
+    }),
+  }
+}
+
+error EnrollmentRefused { reason: string }
+
+type Action = (op: DeviceOperation, call: ExecutorCall) => Promise<unknown>
+
+const syncedCapabilitiesKey = (slot: string) => `heir/assistant/device-capabilities/${slot}@1`
+
+const capabilityFingerprint = (capabilities: readonly string[]) =>
+  [...new Set(capabilities)].sort((left, right) => left < right ? -1 : left > right ? 1 : 0).join(",")
+
+effect function enrolled(
+  epoch: number,
+  owner: string,
+  image: boolean,
+  contactAccess: ContactAccess,
+  runtime: Runtime,
+  executeAction: Action,
+  readBack: Action,
+  store?: KeyValueStore.KeyValueStore,
+): Session!unknown {
+  const offer = try Schema.decodeUnknownEffect(protocol)(try tryPromise(() => runtime.request(`${prefix}/capabilities`)))
+  if (offer.agentId !== owner) throw new EnrollmentRefused({ reason: "Device agent changed" })
+  const origin = "https://device.heir.invalid"
+  const slot = try tryPromise(() => slotFor([origin, owner, offer.agentId]))
+  const { key } = try tryPromise(() => enrollment().enrollmentKey({ slot }))
+  if (!/^[a-f0-9]{64}$/.test(key)) throw new EnrollmentRefused({ reason: "Invalid enrollment key" })
+  const capabilities = [
+    ...(registered("ElizaCamera") ? cameraCapabilities : []),
+    ...(registered("HeirPhotoLibrary") ? photosCapabilities : []),
+    ...(registered("ElizaFiles") ? filesCapabilities : []),
+    ...(registered("HeirNotes") ? ["notes.organize.v1"] : []),
+    ...(registered("ElizaCalendar") ? calendarCapabilities(offer.deviceActions.capabilities) : []),
+    ...(image && registered("ElizaTelephony") ? phoneCapabilities : []),
+    ...(contactAccess !== "Unavailable" ? [contactShowCapability] : []),
+    ...(contactAccess === "Writable" ? contactWriteCapabilities : []),
+    "maps.selected-read.v1",
+    screenControlCapability,
+    systemControlsCapability,
+    directOpenCapability,
+    ...browserCapabilities,
+  ].filter((name) => offer.deviceActions.capabilities.includes(name))
+  if (capabilities.length === 0) throw new EnrollmentRefused({ reason: "Media operations are unavailable" })
+  const headers = { "x-eliza-device-id": offer.agentId, "x-eliza-device-key": key, "x-eliza-device-capabilities": capabilities.join(",") }
+  const syncedKey = syncedCapabilitiesKey(slot)
+  const wantedCapabilities = capabilityFingerprint(capabilities)
+  const syncedCapabilities = store === undefined ? undefined : (store.get(syncedKey) catch () => undefined)
+  let raw = tryPromise(() => runtime.request(`${prefix}/context`, undefined, headers)) catch () => undefined
+  const capabilitiesChanged = syncedCapabilities !== wantedCapabilities
+  if (raw !== undefined && capabilitiesChanged) {
+    const revokeReply = tryPromise(() => runtime.request(`${prefix}/revoke`, {}, headers)) catch (failure) => failure.cause instanceof RuntimeRequestError ? failure.cause : undefined
+    if (revokeReply instanceof RuntimeRequestError) {
+      if (revokeReply.status === 401) {
+        raw = undefined
+      } else if (revokeReply.status !== 404) {
+        throw new EnrollmentRefused({ reason: "The device could not refresh capabilities" })
+      }
+    } else if ((Schema.decodeUnknownEffect(revoked)(revokeReply) catch () => undefined) !== undefined) {
+      raw = undefined
+    } else {
+      throw new EnrollmentRefused({ reason: "The device could not refresh capabilities" })
+    }
+  }
+  const canReadRecords = registered("ElizaCalendar") && registered("HeirNotes")
+  const canPresent = registered("ElizaNotifications") && nativeReadingAvailable()
+  const maximum = !canReadRecords ? 0 : !canPresent ? 1 : registered("ElizaReminders") ? PHONE_WORKFLOW_CALENDAR_ANCHOR_PROTOCOL : 2
+  let workflowProtocol = 0
+  const reenrolled = raw === undefined
+  let registeredFresh = false
+  if (raw === undefined || capabilitiesChanged || maximum > 0) {
+    const offers = maximum > 0
+      ? [PHONE_WORKFLOW_CALENDAR_ANCHOR_PROTOCOL, 3, 2, 1].filter((version) => version <= maximum)
+      : [0]
+    for (const version of offers) {
+      const reply = tryPromise(() => runtime.request(
+        `${prefix}/register`, { label: "HEIR", capabilities, ...(version > 0 ? { workflowProtocol: version } : {}) }, headers,
+      )) catch (failure) => failure.cause instanceof RuntimeRequestError ? failure.cause : undefined
+      if (reply instanceof RuntimeRequestError && reply.status === 409 && reply.code === "unsupported_workflow_protocol") continue
+      const answer = Schema.decodeUnknownEffect(registration)(reply) catch () => undefined
+      if (answer?.installationId === offer.agentId) {
+        raw = try tryPromise(() => runtime.request(`${prefix}/context`, undefined, headers))
+        workflowProtocol = version
+        registeredFresh = true
+      } else if (raw === undefined || answer !== undefined) {
+        throw new EnrollmentRefused({ reason: "The device could not enroll" })
+      }
+      break
+    }
+  }
+  const confirmed = try Schema.decodeUnknownEffect(context)(raw)
+  if (confirmed.subjectUserId !== offer.identityId || confirmed.agentId !== offer.agentId || confirmed.installationId !== offer.agentId) throw new EnrollmentRefused({ reason: "Device scope changed" })
+  if (reenrolled && registeredFresh && store !== undefined) {
+    try ignore(store.set(syncedKey, wantedCapabilities))
+  }
+  const identity = { origin, ownerId: owner, ...confirmed }
+  const agent = routes(runtime, headers, capabilities.includes(cameraLibraryIdCapability))
+  const execute = new DeviceExecution<DeviceOperation>({
+    identity, agent, journal: journal(), validate: (value) => workflowOperation(value) ?? operation(value),
+    execute: executeAction,
+    readBack,
+  })
+  return { epoch, identity, headers, capabilities: new Set(capabilities), workflowProtocol, contactAccess, execute, decide: agent.decide }
+}
+
+/** The same phone enrollment and receipt journal, limited to the active Core screen turn. */
+// spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner's own tap and typing reach, and a consequential one only after its review"
+export effect function coreScreenEnrollment(runtime: Runtime, current: () => Promise<boolean>, executeScreen: (operation: ScreenOperation, call: ExecutorCall) => Promise<unknown>) {
+  const offered = try Schema.decodeUnknownEffect(protocol)(try tryPromise(() => runtime.request(`${prefix}/capabilities`)))
+  if (!offered.deviceActions.capabilities.includes(screenControlCapability) || !(try tryPromise(current))) return undefined
+  const origin = "https://device.heir.invalid"
+  const slot = try tryPromise(() => slotFor([origin, offered.agentId, offered.agentId]))
+  const { key } = try tryPromise(() => enrollment().enrollmentKey({ slot }))
+  if (!/^[a-f0-9]{64}$/.test(key) || !(try tryPromise(current))) return undefined
+  const capabilities = [screenControlCapability]
+  const headers = { "x-eliza-device-id": offered.agentId, "x-eliza-device-key": key, "x-eliza-device-capabilities": capabilities.join(",") }
+  const ownerContext = () => runtime.request(`${prefix}/context`, undefined, headers)
+  let raw = tryPromise(ownerContext) catch (failure) => failure.cause instanceof RuntimeRequestError && failure.cause.status === 401 ? undefined : null
+  if (raw === null) return undefined
+  if (raw === undefined) {
+    if (!(try tryPromise(current))) return undefined
+    const registered = try Schema.decodeUnknownEffect(registration)(try tryPromise(() =>
+      runtime.request(`${prefix}/register`, { label: "HEIR", capabilities }, headers)))
+    if (registered.installationId !== offered.agentId) return undefined
+    raw = try tryPromise(ownerContext)
+  }
+  const confirmed = try Schema.decodeUnknownEffect(context)(raw)
+  if (confirmed.agentId !== offered.agentId || confirmed.installationId !== offered.agentId
+    || confirmed.subjectUserId !== offered.identityId || !(try tryPromise(current))) return undefined
+  const identity = { origin, ownerId: offered.agentId, ...confirmed }
+  const agent = routes(runtime, headers, false)
+  const execute = new DeviceExecution<ScreenOperation>({
+    identity, agent, journal: journal(),
+    validate: (value) => {
+      const found = readOperation(value)?.operation
+      return found !== undefined && isScreenOperation(found) ? found : undefined
+    },
+    execute: async (operation, call) => (await current()) ? executeScreen(operation, call) : { kind: "refused", code: NOT_DISPATCHED },
+    readBack: () => Promise.resolve(undefined),
+  })
+  return {
+    headers,
+    decide: agent.decide,
+    execute,
+    sameOwner: async () => {
+      const latest = Schema.decodeUnknownOption(context)(await ownerContext())
+      return Option.isSome(latest) && latest.value.enrollmentId === identity.enrollmentId &&
+        latest.value.subjectUserId === identity.subjectUserId && latest.value.installationId === identity.installationId
+    },
+    offered: async (message: string, reply: DeviceActionReply["actionResults"]) => {
+      const actions = repliedDeviceActions(reply)
+      if (actions.size === 0) return []
+      const listedProposals = Schema.decodeUnknownOption(listed)(await runtime.request(`${prefix}/proposals`, undefined, headers))
+      if (Option.isNone(listedProposals)) return []
+      return listedProposals.value.proposals.flatMap((proposal) => {
+        const kind = actions.get(proposal.id)
+        if ((kind !== "Review" && kind !== "Direct") || proposal.state !== "pending" || proposal.payload.workflow !== undefined
+          || proposal.payload.installationId !== identity.installationId || proposal.payload.enrollmentId !== identity.enrollmentId
+          || (proposal.payload.requestMessageId !== message && (kind !== "Review" || proposal.payload.requestMessageId !== undefined))) return []
+        const operation = execute.validate(proposal.payload.operation)
+        const expiresAt = Date.parse(proposal.expiresAt)
+        return operation === undefined || !Number.isFinite(expiresAt) ? []
+          : [{ id: proposal.id, digest: proposal.digest, expiresAt, operation, direct: kind === "Direct" }]
+      })
+    },
+  }
+}
+
+function filesCompletion(outcome: FileActionReport, synced: boolean): string {
+  const pending = synced ? "" : " Agent receipt pending."
+  if (outcome.kind === "Filter") {
+    const count = `${outcome.count} ${outcome.count === 1 ? "item" : "items"}`
+    return (outcome.complete ? `Showing ${count} in Files.` : `Files could not finish this search. Showing ${count} from the folders read.`) + pending
+  }
+  const destination = outcome.kind === "Trash" ? " to Trash" : ""
+  return `Moved ${outcome.done} of ${outcome.requested}${destination}.${pending}`
+}
+
+function completion(op: DeviceOperation, synced: boolean, contactCreateMode?: "save" | "edit"): string {
+  switch (op.type) {
+    case "sms_send": return synced ? "Android accepted the text request." : "Android accepted the text request. Agent receipt pending."
+    case "sms_compose": return composeOpensOnly(op) ? "The conversation is open in Messages."
+      : composeDraftOnly(op)
+      ? (synced ? "Your editable draft is ready in Messages." : "Your draft is ready in Messages. Agent receipt pending.")
+      : (synced ? "Android accepted the text request." : "Android accepted the text request. Agent receipt pending.")
+    case "messages_read_selected": return synced ? "Shared the open messages with the agent." : "Open messages prepared. Agent receipt pending."
+    case "voicemail_delete_selected": return synced ? "Voicemail deleted." : "Voicemail deleted. Agent receipt pending."
+    case "contact_create": return contactCreateMode === "edit"
+      ? "Opened in Contacts to review and save."
+      : synced ? "Contact saved." : "Contact saved. Agent receipt pending."
+    case "contact_show": return "Contacts is showing the matches."
+    case "contact_update": return synced ? "Contact saved." : "Contact saved. Agent receipt pending."
+    case "contact_delete": return synced ? "Contact deleted." : "Contact deleted. Agent receipt pending."
+    case "calendar_create_local": return "Check the new event in Calendar and save it."
+    case "photos_album_create":
+    case "photos_share":
+    case "photo_library_review": return "Continue the review in Photos."
+    case "files_share": return "Choose where to share in Android."
+    case "files_move":
+    case "files_trash": return synced ? "Files shows which items changed." : "Files shows which items changed. Agent receipt pending."
+    case "maps_read_selected": return synced ? "Shared what Maps shows with the agent." : "Maps place prepared. Agent receipt pending."
+    case "calendar_availability": return synced ? "Shared your availability." : "Availability prepared. Agent receipt pending."
+    default: return synced ? "Done" : "Done. Agent receipt pending."
+  }
+}
+
+const notStarted = "Heir couldn’t start that action."
+const sameTarget = (one: MessageDraftTarget | undefined, other: MessageDraftTarget | undefined): boolean =>
+  one !== undefined && other !== undefined && one.thread === other.thread && one.ticket === other.ticket
+
+interface AskedOpenContext {
+  readonly preferences: Prefs.Machine.Shape
+  readonly lock: Semaphore.Semaphore
+  readonly scopes: Map<string, ApprovalScope>
+  readonly isLatest: (opened: Session) => boolean
+  readonly enrollmentIsCurrent: (opened: Session) => Effect.Effect<boolean>
+  readonly proposals: (opened: Session) => Effect.Effect<readonly Proposal[] | undefined>
+}
+
+interface FilesReviewContext extends AskedOpenContext {
+  readonly device: Device.Shape
+  readonly shell: Shell.Shape
+  readonly layers: Layers.Machine.Shape
+  readonly executors: MediaExecutors.Shape
+}
+
+function filesActions(context: FilesReviewContext) {
+  const { device, shell, layers, preferences, executors, lock, scopes, isLatest, enrollmentIsCurrent, proposals } = context
+  effect function filesDirectAllowed(): boolean!! {
+    const prefs = try preferences.get()
+    return Prefs.free(prefs) && !Prefs.asksBeforeActing(prefs, "FilesAction") && (try device.showing()) && !Layers.pageInert(try layers.get())
+  }
+  // spec/app/files/index.md, "An explicit request to open or filter Files may act directly on the same idle Files view"
+  effect function filesContext(): (FilesReadContext | undefined)!! {
+    if (!(try filesDirectAllowed()) || !showing(try shell.get(), "Files")) return undefined
+    return try executors.filesContext()
+  }
+  // spec/app/files/index.md, "An exact Files request from another screen may open Files once after the typed reply finishes"
+  effect function filesOrigin(spoken = false): (FilesOrigin | undefined)!! {
+    if (!registered("ElizaFiles") || !(try filesDirectAllowed())) return undefined
+    const current = try shell.get()
+    if (!canAgentOpenFilesFrom(current, current.trail, current.assistant, current.route, spoken)) return undefined
+    return { source: [...current.trail], destination: agentOpenView(current, "Files").trail, panel: current.assistant, route: current.route, spoken }
+  }
+  effect function executeDirectFiles(opened: Session, proposal: { id: string; digest: string; expiresAt: number; operation: DeviceOperation },
+    active: Effect.Effect<boolean>, current: Effect.Effect<boolean>, report: (note: string) => void,
+    files?: FileReview, foregroundFiles?: Effect.Effect<ForegroundFiles | undefined>): boolean!! {
+    if (!(try active)) return false
+    const { id, digest, expiresAt, operation } = proposal
+    const checked = readOperation(operation)
+    const requestEligible = checked !== undefined && mayRunDirectly(checked, "NoBinding", true)
+    const forceReview = Prefs.asksBeforeActing(try preferences.get(), "FilesAction")
+    if (!requestEligible || forceReview) return false
+    let filesOutcome: FileActionReport | undefined
+    scopes.set(id, { active, reportFiles: (outcome) => { filesOutcome = outcome }, ...(files === undefined ? {} : { files }),
+      ...(foregroundFiles === undefined ? {} : { foregroundFiles }) })
+    const done = (tryPromise(() => opened.execute.approve({ id, digest, expiresAt, operation }, {
+        live: true, nonsensitive: true, exact: true, forceReview, requestEligible, reviewed: false,
+      })) |> ensuring(%, sync(() => { scopes.delete(id) }))) catch () => undefined
+    if (done?.kind === "noAuthority" || done?.kind === "invalid") return false
+    if (try current) {
+      const note = done?.kind !== "settled" ? notStarted
+        : done.result.tag === "Unknown" ? "The result could not be confirmed. Check before trying again."
+        : filesOutcome !== undefined ? filesCompletion(filesOutcome, done.synced)
+        : done.result.tag === "Applied" ? done.synced ? "Opened the requested item in Files." : "Opened the requested item in Files. Agent receipt pending."
+        : "Nothing changed."
+      report(note)
+    }
+    return true
+  }
+  effect function actOnFiles(opened: Session, card: DirectFilesTarget, request: DirectFiles): boolean!! {
+    return try lock.withPermits(1)(effect {
+      const matching = effect {
+        return isLatest(opened) && (try request.current)
+          && (try Clock.currentTimeMillis) < card.expiresAt && sameFiles(request.files, try filesContext())
+      }
+      const active = effect { return (try matching) && (try enrollmentIsCurrent(opened)) && (try matching) }
+      return try executeDirectFiles(opened, card, active, request.current, request.report, card.files)
+    })
+  }
+
+  // spec/app/files/index.md, "An exact Files request from another screen may open Files once after the typed reply finishes"
+  effect function continueInFiles(opened: Session, proposal: Proposal, request: FilesContinuation, steps: FilesRouteSteps): boolean!! {
+    return try lock.withPermits(1)(effect {
+      const { origin } = request
+      const { view, revision, moved, open, changes } = steps
+      const checked = readOperation(proposal.payload.operation)
+      const operation = checked === undefined ? undefined : askedFiles(checked.operation, "Outside")
+      if (operation === undefined) return false
+      const expiresAt = Date.parse(proposal.expiresAt)
+      const live = effect {
+        return isLatest(opened) && (try request.current) && !(try view.get()).context.sensitive
+          && (try Clock.currentTimeMillis) < expiresAt && (try filesDirectAllowed())
+      }
+      const source = effect {
+        return (try live) && (try view.get()).context.revision === revision
+          && canAgentOpenFilesFrom(try shell.get(), origin.source, origin.panel, origin.route, origin.spoken)
+      }
+      const atDestination = effect {
+        const shown = try shell.get()
+        return shown.assistant === origin.panel && !shown.drawer && shown.route === origin.route + 1 && sameTrail(origin.destination, shown.trail)
+      }
+      const arrived = effect {
+        const { context } = try view.get()
+        return (try live) && (try moved) && (try atDestination) && context.revision === revision + 1
+          && context.showing.tag === "App" && context.showing.view === "Files"
+      }
+      const active = effect { return (try source) && (try enrollmentIsCurrent(opened)) && (try source) }
+      const updates = Stream.merge(Stream.map(changes, () => undefined), Stream.map(shell.changes, () => undefined))
+      const foreground = effect {
+        if (!(try active) || !(try open(source))) return undefined
+        const entered = try Effect.timeoutOption(Stream.runHead(Stream.filterEffect(updates, effect () => {
+          return (try arrived) || !(try live) || !(try atDestination) || (try view.get()).context.revision > revision + 1
+        })), "10 seconds")
+        if (Option.isNone(entered) || !(try arrived)) return undefined
+        const retired = Effect.as(Stream.runHead(Stream.filterEffect(updates, () => Effect.map(arrived, (valid) => !valid))), undefined)
+        const files = try Effect.raceFirst(executors.readyFiles(), retired)
+        if (files === undefined || !(try arrived)) return undefined
+        effect function current(): boolean!! {
+          if (!(try arrived) || !(try enrollmentIsCurrent(opened)) || !(try arrived)) return false
+          const now = try filesContext()
+          return now !== undefined && files !== undefined && sameFiles(files, now)
+        }
+        const reviewed = operation.type === "files_open" && (try current()) ? try executors.reviewFiles(operation) : undefined
+        if ((operation.type === "files_open" && reviewed === undefined) || !(try current())) return undefined
+        return { current: current(), ...(reviewed === undefined ? {} : { files: reviewed }) }
+      }
+      const report = effect {
+        const shown = try shell.get()
+        return (try request.current) && (try device.showing()) && shown.assistant === origin.panel
+          && ((shown.route === origin.route && sameTrail(origin.source, shown.trail))
+            || (try atDestination))
+      }
+      return try executeDirectFiles(opened, { id: proposal.id, digest: proposal.digest, expiresAt, operation }, active, report, request.report, undefined, foreground)
+    })
+  }
+  effect function spokenFiles(opened: Session, message: string, request: DirectFiles, results: DeviceActionReply["actionResults"]): boolean!! {
+    const actions = repliedDeviceActions(results)
+    if (![...actions.values()].some((action) => action === "Direct") || !(try request.current)) return false
+    const answer = try proposals(opened)
+    const at = try Clock.currentTimeMillis
+    const matching = answer?.filter((proposal) => proposal.state === "pending" && proposal.payload.workflow === undefined
+      && proposal.payload.requestMessageId === message && actions.get(proposal.id) === "Direct" && fromThisEnrollment(proposal, opened)
+      && Date.parse(proposal.expiresAt) > at)
+    if (matching === undefined || matching.length !== 1) return false
+    const offer = matching[0]
+    if (offer === undefined) return false
+    const exact = readOperation(offer.payload.operation)
+    const op = exact === undefined ? undefined : askedFiles(exact.operation, "InFiles")
+    if (exact === undefined || op === undefined || !mayRunDirectly(exact, "NoBinding", true)) return false
+    const files = op.type === "files_open" ? try executors.reviewFiles(op) : undefined
+    if (op.type === "files_open" && files === undefined) return false
+    return try actOnFiles(opened, { id: offer.id, digest: offer.digest, expiresAt: Date.parse(offer.expiresAt), operation: op,
+      ...(files === undefined ? {} : { files }) }, request)
+  }
+  effect function spokenFilesFrom(opened: Session, message: string, request: FilesContinuation, route: FilesRouteSteps, results: DeviceActionReply["actionResults"]): boolean!! {
+    if (!request.origin.spoken || !(try request.current)) return false
+    const actions = repliedDeviceActions(results)
+    if (![...actions.values()].some((action) => action === "Direct")) return false
+    const answer = try proposals(opened)
+    const at = try Clock.currentTimeMillis
+    const candidates = answer?.filter((proposal) => directFromReply(proposal, opened, message, actions, "Outside", at))
+    const candidate = candidates?.[0]
+    if (candidate === undefined || candidates?.length !== 1) return false
+    return try continueInFiles(opened, candidate, request, route)
+  }
+  return { methods: { filesContext, filesOrigin, spokenFiles, spokenFilesFrom }, actOnFiles, continueInFiles }
+}
+
+// spec/app/browser/index.md, "A page the owner's whole message asked for opens at once, typed or spoken, and any other page waits for the owner's Open"; spec/app/contacts/agent.md, "The agent reads only the conversation, voicemail or contact open on screen, as the phone last read it"; spec/app/contacts/index.md, "A new contact the agent proposed opens the form holding what the owner gave"
+function askedOpens(context: AskedOpenContext): MediaReview.Shape["openAsked"] {
+  const { preferences, lock, scopes, isLatest, enrollmentIsCurrent, proposals } = context
+  const atOnce = Effect.map(preferences.get(), opensAtOnce)
+  return effect (opened: Session, message: string, results: DeviceActionReply["actionResults"], current: Effect.Effect<boolean>, visit: ScreenVisit | undefined, inboxDraft?: InboxScreenDraft) => {
+    const actions = repliedDeviceActions(results)
+    if (![...actions.values()].some((action) => action === "Direct") || !(try current)) return false
+    const answer = try proposals(opened)
+    const at = try Clock.currentTimeMillis
+    const allowed = try atOnce
+    const steps = answer === undefined ? [] : directOpenSteps(answer, opened, message, actions, at, allowed, visit)
+    if (steps.length === 0) return false
+    return try lock.withPermits(1)(effect {
+      for (const offer of steps) {
+        const exact = readOperation(offer.payload.operation)
+        if (exact === undefined || !mayRunDirectly(exact, "NoBinding", true)) return false
+        const { id, digest } = offer
+        const expiresAt = Date.parse(offer.expiresAt)
+        const sameDraft = () => exact.operation.type !== "screen_fill" || inboxDraft === undefined || sameInboxScreenDraft(inboxDraft, false)
+        const active = effect { return isLatest(opened) && (try current) && sameDraft() && opensAtOnceAsAsked(exact.operation, try atOnce, visit) && (try enrollmentIsCurrent(opened)) && (try Clock.currentTimeMillis) < expiresAt }
+        if (!(try active)) return false
+        scopes.set(id, { active, ...(visit !== undefined && isScreenOperation(exact.operation) ? { screenVisit: visit } : {}) })
+        const done = (tryPromise(() => opened.execute.approve({ id, digest, expiresAt, operation: exact.operation }, {
+            live: true, nonsensitive: true, exact: true, forceReview: false, requestEligible: true, reviewed: false,
+          })) |> ensuring(%, sync(() => { scopes.delete(id) }))) catch () => undefined
+        if (done?.kind !== "settled" || done.result.tag !== "Applied") return false
+      }
+      return true
+    })
+  }
+}
+
+interface SpokenReadContext extends AskedOpenContext {
+  readonly readAttempt: (opened: Session, card: Pick<MediaCard, "id" | "digest" | "operation" | "voicemail">) => ({ readonly attempt: string; readonly said: string } | undefined)!!
+  readonly postReadCompletion: (opened: Session, id: string, digest: string, attempt: string, origin: ReadOrigin) => ({ readonly messageId: string; readonly text: string } | undefined)!!
+}
+
+function spokenReadRunner(context: SpokenReadContext): MediaReview.Shape["spokenReads"] {
+  const { preferences, lock, scopes, isLatest, enrollmentIsCurrent, proposals, readAttempt, postReadCompletion } = context
+  const none: SpokenReadOutcome = { ran: false, replies: [], notes: [] }
+  return effect (opened, message, reply, current, after) => {
+    const actions = repliedDeviceActions(reply.actionResults)
+    if (![...actions.values()].some((action) => action === "Direct") || !(try current)) return none
+    if (!opensAtOnce(try preferences.get())) return none
+    const answer = try proposals(opened)
+    const at = try Clock.currentTimeMillis
+    const matches = answer === undefined ? [] : directReadMatches(answer, opened, message, reply, actions, at)
+    let outcome = none
+    for (const { proposal, operation: op, origin } of matches) {
+      const expiresAt = Date.parse(proposal.expiresAt)
+      const one = try lock.withPermits(1)(effect {
+        const active = effect {
+          return isLatest(opened) && (try current) && opensAtOnce(try preferences.get())
+            && (try enrollmentIsCurrent(opened)) && (try Clock.currentTimeMillis) < expiresAt
+        }
+        if (!(try active)) return undefined
+        scopes.set(proposal.id, { active })
+        const result = (tryPromise(() => opened.execute.approve({ id: proposal.id, digest: proposal.digest, expiresAt, operation: op }, {
+          live: true, nonsensitive: true, exact: true, forceReview: false, requestEligible: true, reviewed: false,
+        })) |> ensuring(%, sync(() => { scopes.delete(proposal.id) }))) catch () => undefined
+        if (result?.kind === "noAuthority" || result?.kind === "invalid") return undefined
+        // spec/app/calendar/editor.md, "A note or a scan opens a new event already filled in, as edits to review, only when no other draft is kept"
+        const stillAfter = op.type === "calendar_edit_local" || op.type === "calendar_create_local" ? after : current
+        if (result?.kind === "settled" && result.result.tag === "Applied" && result.synced) {
+          const read = try readAttempt(opened, { id: proposal.id, digest: proposal.digest, operation: op })
+          if (read !== undefined && isLatest(opened) && (try stillAfter) && (try enrollmentIsCurrent(opened))) {
+            const completed = try postReadCompletion(opened, proposal.id, proposal.digest, read.attempt, origin)
+            if (completed !== undefined) return { reply: completed }
+          }
+        }
+        const refusedRead = result?.kind === "settled" && result.result.tag === "NoEffect"
+        return { note: refusedRead && op.type === "calls_read_recent" ? "Heir couldn’t read your call log. Check call history access in Phone." : "Heir couldn’t complete that read." }
+      })
+      if (one !== undefined) {
+        outcome = {
+          ran: true,
+          replies: one.reply === undefined ? outcome.replies : [...outcome.replies, one.reply],
+          notes: one.note === undefined ? outcome.notes : [...outcome.notes, one.note],
+        }
+      }
+    }
+    return outcome
+  }
+}
+
+interface PinnedFileReview {
+  readonly digest: string
+  readonly files: FileReview
+  readonly expiresAt: number
+}
+
+interface PendingReviewContext {
+  readonly proposals: (opened: Session) => Effect.Effect<readonly Proposal[] | undefined>
+  readonly messageTarget: () => Effect.Effect<MessageDraftTarget | undefined>
+  readonly voicemailTarget: () => Effect.Effect<VoicemailTarget | undefined>
+  readonly reviewContext: (revision: number, view: Conversation.Shape) => Effect.Effect<boolean>
+  readonly enrollmentIsCurrent: (opened: Session) => Effect.Effect<boolean>
+  readonly isLatest: (opened: Session) => boolean
+  readonly sameSms: (selection: SmsSelection) => Effect.Effect<boolean>
+  readonly executors: MediaExecutors.Shape
+  readonly telephony: Telephony.Shape
+  readonly pinnedFiles: Map<string, PinnedFileReview>
+  readonly actOnFiles: ReturnType<typeof filesActions>["actOnFiles"]
+  readonly continueInFiles: ReturnType<typeof filesActions>["continueInFiles"]
+  readonly preferences: Prefs.Machine.Shape
+  readonly recipientName: (number: string) => Effect.Effect<string | undefined>
+}
+
+function pendingProposals(context: PendingReviewContext): MediaReview.Shape["pending"] {
+  const { proposals, messageTarget, voicemailTarget, reviewContext, enrollmentIsCurrent, isLatest, sameSms,
+    executors, telephony, pinnedFiles, actOnFiles, continueInFiles, preferences, recipientName } = context
+  return effect (opened: Session, message: string, conversation: number, revision: number, target: MessageDraftTarget | undefined, reply: DeviceActionReply) => {
+    const view = try Conversation
+    const spoken = reply.spoken
+    if (spoken !== undefined && (!(try spoken.current) || !(try reviewContext(revision, view)) || !(try enrollmentIsCurrent(opened))
+      || !isLatest(opened) || !(try spoken.current))) return []
+    const answer = try proposals(opened)
+    if (answer === undefined) return []
+    const bound = sameTarget(target, try messageTarget()) ? target : undefined
+    const actions = repliedDeviceActions(reply.actionResults)
+    const currentReview = answer.some((proposal) => reviewFromReply(proposal, opened, actions)) && (try reviewContext(revision, view))
+      && (try enrollmentIsCurrent(opened)) && isLatest(opened) && (try reviewContext(revision, view))
+    const at = try Clock.currentTimeMillis
+    const outside = spoken === undefined ? reply.outsideFiles : undefined
+    const directOutside = outside === undefined ? [] : answer.filter((proposal) => directFromReply(proposal, opened, message, actions, "Outside", at))
+    const [candidate] = directOutside
+    const continued = outside !== undefined && candidate !== undefined && directOutside.length === 1 && (try outside.current) ? candidate : undefined
+    if (outside !== undefined && continued !== undefined) {
+      const current = effect {
+        const state = try view.get()
+        return (try outside.current) && state.turn.send.id === outside.ticket && state.turn.reply === "Complete" && !state.turn.stopping
+      }
+      const moved = effect {
+        const state = try view.get()
+        return state.opening.id === outside.ticket && state.opening.outcome === "Confirmed"
+      }
+      const { source, panel, route } = outside.origin
+      const open = () => navigateFilesForReply(view, outside.ticket, source, panel, route)
+      outside.hold(Effect.asVoid(continueInFiles(opened, continued, { ...outside, current }, { view, revision, moved, open, changes: view.changes })))
+    }
+    for (const [id, pin] of pinnedFiles) if (pin.expiresAt <= at) pinnedFiles.delete(id)
+    const atOnce = opensAtOnce(try preferences.get())
+    const filter = spokenFilter(answer, opened, message, reply, actions, at, atOnce, bound !== undefined)
+    const cards = try Effect.forEach(answer, effect (proposal) => {
+      if (proposal.state !== "pending" || proposal.payload.workflow !== undefined) return undefined
+      const op = spoken === undefined ? operation(proposal.payload.operation) : spokenOperation(proposal, opened, message, reply, actions, at, filter)
+      const expiresAt = Date.parse(proposal.expiresAt)
+      if (op === undefined || !Number.isFinite(expiresAt) || expiresAt <= at) return undefined
+      const exact = readOperation(proposal.payload.operation)
+      const contactReview = op.type === "contact_show" || op.type === "contact_update" || op.type === "contact_delete"
+      if (contactReview && (exact === undefined || !capabilityNamesOf(exact).required.every((name) => opened.capabilities.has(name))
+        || actions.get(proposal.id) !== "Review" || !fromThisEnrollment(proposal, opened))) return undefined
+      const filesOperation = op.type.startsWith("files_")
+      const request = proposal.payload.requestMessageId
+      if (proposal.id === continued?.id || filter.directOpens.has(proposal.id)) return undefined
+      const screenRun = isScreenOperation(op) ? screenRunNow(op, false, reply.screenVisit) : undefined
+      const spot = isScreenOperation(op) && reply.screenVisit?.revision === revision && (try reviewContext(revision, view))
+        && screenRun !== "ControlNotRun" && screenRun !== "ControlAnswers" ? screenSpotNow(op, reply.screenVisit) : undefined
+      if (isScreenOperation(op) && spot === undefined) return undefined
+      const inboxDraft = op.type === "screen_fill" ? reply.inboxDraft : undefined
+      if (inboxDraft !== undefined && !sameInboxScreenDraft(inboxDraft, true)) return undefined
+      const readsContent = reviewedRead(op)
+      const origin = readsContent ? exactReadOrigin(proposal, message, reply) : undefined
+      if (readsContent && !acceptsRead(opened, op)) return undefined
+      if (readsContent && op.type !== "calendar_availability" && (op.type !== "messages_read_selected" || proposal.readReplyOrigin !== undefined)) {
+        if (origin === undefined || (request !== undefined && request !== message) || !fromThisEnrollment(proposal, opened)
+          || !(try reviewContext(revision, view)) || !(try enrollmentIsCurrent(opened)) || !isLatest(opened) || !(try reviewContext(revision, view))) return undefined
+      } else if (request === undefined) {
+        if (!(commsReview(op) || filesOperation || op.type.startsWith("browser_") || op.type === "camera_capture_photo" || isScreenOperation(op)
+          || systemOperation(op) || photosOperation(op) || op.type === "maps_read_selected"
+          || calendarOperation(op) !== undefined || notesOperation(op) !== undefined)
+          || !currentReview || !reviewFromReply(proposal, opened, actions)) return undefined
+      } else if (request !== message || ((filesOperation || op.type === "contact_create") && (!fromThisEnrollment(proposal, opened)
+        || (actions.get(proposal.id) !== "Review" && actions.get(proposal.id) !== "Direct")))) return undefined
+      const selected = needsMessage(op)
+      // spec/app/contacts/agent.md, "The agent reads only the conversation, voicemail or contact open on screen, as the phone last read it"
+      const missingOpenMessages = op.type === "messages_read_selected" && bound === undefined && spoken === undefined
+      if (selected && bound === undefined && !missingOpenMessages) return undefined
+      const deletion = op.type === "voicemail_delete_selected"
+      const voicemail = op.type === "voicemail_read_selected" || deletion ? reply.voicemail : undefined
+      const openVoicemail = op.type === "voicemail_read_selected" || deletion ? try voicemailTarget() : undefined
+      const missingOpenVoicemail = op.type === "voicemail_read_selected" && voicemail === undefined && openVoicemail === undefined && spoken === undefined
+      if ((op.type === "voicemail_read_selected" || deletion) && !missingOpenVoicemail && !sameVoicemail(voicemail, openVoicemail)) return undefined
+      if (deletion && (voicemail?.witness === undefined || !opened.capabilities.has("voicemail.delete.v1")
+        || actions.get(proposal.id) !== "Review" || !fromThisEnrollment(proposal, opened)
+        || !(try reviewContext(revision, view)) || !(try enrollmentIsCurrent(opened)) || !(try reviewContext(revision, view)))) return undefined
+      const sendsCompose = op.type === "sms_compose" && !composeDraftOnly(op)
+      const sms = op.type === "sms_send" || sendsCompose ? reply.sms?.selection : undefined
+      if (op.type === "sms_send" && reply.sms !== undefined && (sms === undefined || sms.subscription.id !== op.subscriptionId || !(try sameSms(sms)))) return undefined
+      if (sendsCompose && (actions.get(proposal.id) !== "Review" || !fromThisEnrollment(proposal, opened)
+        || !(try reviewContext(revision, view)) || (sms !== undefined && !(try sameSms(sms))))) return undefined
+      const line = sendsCompose ? try Effect.provideService(composeLine(reply.sms !== undefined, sms), Telephony, telephony) : undefined
+      if (sendsCompose && (line === undefined || !(try enrollmentIsCurrent(opened)) || !isLatest(opened) || !(try reviewContext(revision, view)))) return undefined
+      const named = op.type === "files_open" || op.type === "files_share" || op.type === "files_move" || op.type === "files_trash" || op.type === "files_folder_create"
+      let files: FileReview | undefined
+      let notice: string | undefined = missingOpenMessages ? openMessagesNotice : missingOpenVoicemail ? openVoicemailNotice : undefined
+      if (named) {
+        const existing = pinnedFiles.get(proposal.id)
+        if (existing !== undefined && existing.digest !== proposal.digest) return undefined
+        const resolved = existing?.files ?? (try executors.reviewFiles(op))
+        if (!isLatest(opened)) return undefined
+        const held = pinnedFiles.get(proposal.id)
+        if (held !== undefined && held.digest !== proposal.digest) return undefined
+        if (held === undefined && resolved !== undefined && pinnedFiles.size < 256) {
+          pinnedFiles.set(proposal.id, { digest: proposal.digest, files: resolved, expiresAt })
+        }
+        files = pinnedFiles.get(proposal.id)?.files
+        // spec/app/files/index.md, "A change the agent proposes while Files is not on screen shows a notice to open Files, and its card is built in Files, for Files as it then shows"
+        const { showing: screen } = (try view.get()).context
+        const filesShown = screen.tag === "App" && screen.view === "Files"
+        if (op.type !== "files_open" && changeCard(filesShown, files !== undefined, true, true) === "ChangeNotice") notice = openFilesNotice
+        else if (files === undefined) return undefined
+      }
+      const rawDetail = words(op, reply.screenVisit)
+      const detail = missingOpenMessages || missingOpenVoicemail ? { ...rawDetail, detail: rawDetail.detail.replace(/\.$/, "") } : rawDetail
+      const labelled = sms === undefined ? (deletion && voicemail !== undefined
+        ? { ...detail, detail: `${voicemail.result.caller ?? "Voicemail"} · ${new Date(voicemail.result.date).toLocaleString()}\n${detail.detail}` }
+        : detail) : sms.multiple ? { ...detail, detail: `SIM ${sms.subscription.slot + 1}\n${detail.detail}` } : detail
+      const query = namedReviewQuery(op)
+      if (query !== undefined && (!(try reviewContext(revision, view)) || !(try enrollmentIsCurrent(opened)) || !(try reviewContext(revision, view)))) return undefined
+      const phone = query === undefined ? undefined : try Effect.provideService(phoneContactChoices(query, !sendsText(op)), Telephony, telephony)
+      if (phone !== undefined && (!isLatest(opened) || !(try reviewContext(revision, view)))) return undefined
+      const contactName = op.type === "sms_send" && op.recipients.length === 1 ? try recipientName(op.recipients[0] ?? "") : undefined
+      const offer = offeredBy(reply, actions, proposal.id)
+      const asked = spoken === undefined && atOnce && filter.directReads.has(proposal.id)
+      const card: MediaCard = { id: proposal.id, digest: proposal.digest, operation: op, expiresAt, message, conversation, revision, enrollmentId: opened.identity.enrollmentId, ...labelled,
+        detail: exactPhoneDetail(op, phone, labelled.detail),
+        ...(selected && bound !== undefined ? { target: bound } : {}),
+        ...(isScreenOperation(op) && reply.screenVisit !== undefined ? { screenVisit: reply.screenVisit, reviewRequest: reply.clientMessageId } : {}),
+        ...(voicemail === undefined ? {} : { voicemail }),
+        ...(sms === undefined ? {} : { sms }),
+        ...(line === undefined ? {} : { composeLine: line }),
+        ...(spoken !== undefined || (request === undefined && op.type !== "browser_navigate") || origin !== undefined || filesOperation || phone !== undefined || contactReview || op.type === "contact_create" || op.type === "sms_compose" || op.type === "sms_send" || deletion || isScreenOperation(op) || systemOperation(op) || (op.type.startsWith("browser_") && op.type !== "browser_navigate") ? { reviewRequest: reply.clientMessageId } : {}),
+        ...(spoken === undefined ? {} : { spoken }),
+        ...(origin === undefined ? {} : { read: { origin, pageTicket: reply.pageTicket } }),
+        ...(phone === undefined ? {} : { phone }),
+        ...(contactName === undefined ? {} : { recipientName: contactName }),
+        ...(files === undefined ? {} : { files, detail: filesDetail(op, files, labelled.detail) }),
+        ...(notice === undefined ? {} : { notice }),
+        ...(spoken === undefined && offer !== undefined ? { offeredBy: offer } : {}),
+        ...(asked ? { asked: true } : {}),
+        ...(spot === undefined ? {} : { screen: spot }),
+        ...(inboxDraft === undefined ? {} : { inboxDraft }),
+        ...(op.type === "contact_create" ? { contactWritable: opened.contactAccess === "Writable" } : {}) }
+      return { card, fromTerminal: request === undefined && origin === undefined }
+    }, { concurrency: 4 })
+    if (spoken !== undefined && (!(try enrollmentIsCurrent(opened)) || !isLatest(opened) ||
+      !(try spoken.current) || !(try reviewContext(revision, view)))) return []
+    const rawVisible = visibleCards(cards, currentReview && isLatest(opened) && (try reviewContext(revision, view)))
+    // spec/app/assistant/cards.md, "At most one pending open-page review waits in a conversation, and asking for the same page again keeps its card"
+    const visible = rawVisible.reduce<MediaCard[]>((kept, card) => {
+      if (card.operation.type !== "browser_navigate") return [...kept, card]
+      const pageUrl = card.operation.url
+      const earlier = kept.find((one) => one.decision !== "Deciding" && one.operation.type === "browser_navigate")
+      if (earlier !== undefined && earlier.operation.type === "browser_navigate") {
+        const choice = pageReviewChoice(true, false, sameBrowserPage(earlier.operation.url, pageUrl))
+        if (choice === "ReusePageCard") return kept
+        return [...kept.filter((one) => one !== earlier), card]
+      }
+      return [...kept, card]
+    }, [])
+    const owner = spoken === undefined ? reply.directFiles : undefined
+    if (owner === undefined || !(try owner.current)) return visible
+    const directs = visible.filter((card) => answer.some((proposal) =>
+      proposal.id === card.id && directFromReply(proposal, opened, message, actions, "InFiles", at)))
+    const [direct] = directs
+    if (direct === undefined || directs.length !== 1) return visible
+    const current = effect { return (try owner.current) && (try reviewContext(revision, view)) }
+    return (try actOnFiles(opened, direct, { ...owner, current })) ? visible.filter((card) => card !== direct) : visible
+  }
+}
+
+const mediaReviewContext = effect {
+  const agent = try Agent
+  const { runtime, life } = agent
+  const executors = try MediaExecutors
+  const device = try Device
+  const telephony = try Telephony
+  const messages = try Messages
+  const shell = try Shell
+  const layers = try Layers.Machine
+  const preferences = try Prefs.Machine
+  const smsContext = try Effect.context<SmsSelectionContext>()
+  const sameSms = (selection: SmsSelection) => Effect.provideContext(currentSmsSelection(selection), smsContext)
+  // spec/app/voice/index.md, "A reply that needs the owner's review in chat keeps voice listening with the microphone open": a text's review names its number's contact as Messages names it.
+  const inbox = Option.getOrUndefined(try Effect.serviceOption(Inbox))
+  const store = Option.getOrUndefined(try Effect.serviceOption(KeyValueStore.KeyValueStore))
+  const recipientName = (number: string) => inbox === undefined ? Effect.succeed(undefined)
+    : Effect.map(inbox.get(), (texts) => texts.names.get(number) || undefined)
+  const voicemailContext = try Effect.context<VoicemailReadContext>()
+  const voicemailTarget = () => Effect.provideContext(selectedVoicemail(), voicemailContext)
+  const [lock, enrolling] = [try Semaphore.make(1), try Semaphore.make(1)]
+  let latest: Session | undefined
+  const isLatest = (opened: Session) => opened === latest
+  const scopes = new Map<string, ApprovalScope>()
+  const pinnedFiles = new Map<string, PinnedFileReview>()
+  const guarded = (operation: DeviceOperation, call: ExecutorCall) => runPromise(effect {
+    const scope = scopes.get(call.proposalId)
+    if (scope === undefined || !(try scope.active) || (scope.beforeDispatch !== undefined && !(try scope.beforeDispatch))) return { kind: "refused", code: NOT_DISPATCHED }
+    const foreground = scope.foregroundFiles === undefined ? undefined : try scope.foregroundFiles
+    if (scope.foregroundFiles !== undefined && foreground === undefined) return { kind: "refused", code: NOT_DISPATCHED }
+    const continueDraft = scope.continueDraft
+    const current = foreground?.current ?? scope.active
+    const files = foreground?.files ?? scope.files
+    if (foreground !== undefined && !(try current)) return { kind: "refused", code: NOT_DISPATCHED }
+    return try executors.execute(operation, call, { current: () => runPromise(current), ...(scope.target === undefined ? {} : { target: scope.target }),
+      ...(continueDraft === undefined ? {} : { continueDraft: () => runPromise(continueDraft) }),
+      ...(scope.voicemail === undefined ? {} : { voicemail: scope.voicemail }), ...(scope.voicemailDeletion === undefined ? {} : { voicemailDeletion: scope.voicemailDeletion }),
+      ...(scope.sms === undefined ? {} : { sms: scope.sms }), ...(files === undefined ? {} : { files }),
+      ...(scope.approvedText === undefined ? {} : { approvedText: scope.approvedText }), ...(scope.composeLine === undefined ? {} : { composeLine: scope.composeLine }),
+      ...(scope.reportFiles === undefined ? {} : { reportFiles: scope.reportFiles }), ...(scope.phone === undefined ? {} : { phone: scope.phone }),
+      ...(scope.workflow === undefined ? {} : { workflow: scope.workflow }), ...(scope.screenVisit === undefined ? {} : { screenVisit: scope.screenVisit }),
+      ...(scope.contactCreateMode === undefined ? {} : { contactCreateMode: scope.contactCreateMode }), ...(scope.reviewed === undefined ? {} : { reviewed: scope.reviewed }) })
+  })
+  const readBack = (operation: DeviceOperation, call: ExecutorCall) => operation.type === "sms_send"
+    ? runPromise(readAgentSms(operation, call) |> Effect.provideService(%, Device, device) |> Effect.provideService(%, Telephony, telephony))
+    : Promise.resolve(undefined)
+  effect function messageTarget(): (MessageDraftTarget | undefined)!! {
+    if (!(try device.showing()) || !showing(try shell.get(), "Messages")) return undefined
+    const state = try messages.get()
+    return state.front && state.pane === "Conversation" && state.page.status === "Loaded" && state.sms.grant === "Granted" ? { thread: state.thread, ticket: state.page.ticket } : undefined
+  }
+  effect function session(): (Session | undefined)!! {
+    if (!registered("HeirMediaEnrollment") || !registered("ElizaActionJournal")) return undefined
+    const status = life.status() catch () => undefined
+    if (status?.state !== "running") { latest = undefined; pinnedFiles.clear(); return undefined }
+    return try enrolling.withPermits(1)(effect {
+      const { image, contacts } = try device.capabilities()
+      const access = contacts && (try device.showing())
+        ? Effect.provideService(callTelephony("contact capabilities", (c) => c.contacts.status()), Telephony, telephony) catch () => undefined
+        : undefined
+      const contactAccess: ContactAccess = !contacts ? "Unavailable" : access === undefined
+        ? (latest?.epoch === status.epoch ? latest.contactAccess : "Unavailable")
+        : !access.available || !access.readable ? "Unavailable"
+        : contactWriteAdvertised("WritingInstall", access) ? "Writable" : "Readable"
+      if (latest?.epoch === status.epoch && latest.contactAccess === contactAccess) return latest
+      pinnedFiles.clear()
+      const owner = Effect.provideService(ownerAt(), Agent, agent) catch () => undefined
+      const fresh = (latest = owner === undefined ? undefined : (enrolled(status.epoch, owner, image, contactAccess, runtime, guarded, readBack, store) catch effect (cause) => {
+        try Effect.logWarning("Device action enrollment failed", cause instanceof Error ? cause.message : typeof cause)
+        return undefined
+      }))
+      if (fresh !== undefined) try ignore(tryPromise(() => fresh.execute.sync()))
+      return latest
+    })
+  }
+  effect function proposals(opened: Session): (readonly Proposal[] | undefined)!! {
+    const answer = (tryPromise(() => runtime.request(`${prefix}/proposals`, undefined, opened.headers)) |> flatMap(%, Schema.decodeUnknownEffect(listed))) catch () => undefined
+    if (answer === undefined || opened !== latest) return undefined
+    return answer.proposals
+  }
+  effect function enrollmentIsCurrent(opened: Session): boolean!! {
+    const status = life.status() catch () => undefined
+    const owner = Effect.provideService(ownerAt(), Agent, agent) catch () => ""
+    if (opened !== latest || status?.state !== "running" || status.epoch !== opened.epoch || owner !== opened.identity.ownerId) return false
+    const front = (tryPromise(() => enrollment().authority()) |> map(%, (one) => one.active === true)) catch () => false
+    const after = life.status() catch () => undefined
+    return front && opened === latest && after?.state === "running" && after.epoch === opened.epoch && (try device.showing())
+  }
+  effect function workflowOffers(runId: string, current: Effect.Effect<boolean>): readonly WorkflowDeviceOffer[]!! {
+    if (!(try current)) return []
+    const opened = try session()
+    if (opened === undefined || opened.workflowProtocol === 0 || !(try enrollmentIsCurrent(opened))) return []
+    const found = try proposals(opened)
+    if (found === undefined || !(try enrollmentIsCurrent(opened)) || !(try current)) return []
+    const { installationId, enrollmentId } = opened.identity
+    const target = { installationId, enrollmentId }
+    const now = try Clock.currentTimeMillis
+    const candidates: WorkflowDeviceOffer[] = []
+    for (const proposal of found) {
+      const expiresAt = Date.parse(proposal.expiresAt)
+      if (proposal.state !== "pending" || !fromThisEnrollment(proposal, opened) ||
+        !Number.isFinite(expiresAt) || expiresAt <= now || proposal.payload.workflow === undefined) continue
+      const binding = parseWorkflowBinding(proposal.payload.workflow) catch () => undefined
+      const operation = workflowOperation(proposal.payload.operation)
+      const needed = operation?.type === "read_selected_reminders" ? 3
+        : operation?.type === "post_notification" || operation?.type === "speak_text" ? 2 : 1
+      if (binding?.runId === runId && operation !== undefined && opened.workflowProtocol >= needed) {
+        candidates.push({ id: proposal.id, digest: proposal.digest, expiresAt, binding, operation, target })
+      }
+    }
+    return candidates
+  }
+  effect function decideWorkflow(shown: WorkflowDeviceOffer, approve: boolean, current: Effect.Effect<boolean>, authorized: Effect.Effect<boolean>): boolean!! {
+    return try lock.withPermits(1)(effect {
+      const found = (try workflowOffers(shown.binding.runId, current)).find((offer) => sameWorkflowOffer(shown, offer))
+      const opened = latest
+      if (found === undefined || opened === undefined) return false
+      const active = effect {
+        return opened === latest && (try current) && (try enrollmentIsCurrent(opened)) &&
+          (try Clock.currentTimeMillis) < found.expiresAt && (try current)
+      }
+      if (!(try active)) return false
+      if (!approve) {
+        const answer = tryPromise(() => opened.decide(found.id, { digest: found.digest, approved: false })) catch () => undefined
+        return answer !== undefined
+      }
+      const beforeDispatch = effect { return (try active) && (try authorized) && (try active) }
+      scopes.set(found.id, { active, beforeDispatch, workflow: { binding: found.binding, digest: found.digest, expiresAt: found.expiresAt } })
+      const result = (tryPromise(() => opened.execute.approve(found, {
+        live: true, nonsensitive: true, exact: true, forceReview: true, requestEligible: true, reviewed: true,
+      })) |> ensuring(%, sync(() => { scopes.delete(found.id) }))) catch () => undefined
+      return result?.kind === "settled" && result.synced && result.result.tag === "Applied"
+    })
+  }
+  effect function reviewContext(revision: number, conversation: Conversation.Shape): boolean!! {
+    const showing = (try conversation.get()).context
+    const { assistant } = try shell.get()
+    return showing.revision === revision && !showing.sensitive && (assistant === "Sheet" || assistant === "Full") && (try device.showing())
+  }
+  effect function hasReceipt(opened: Session, proposal: Proposal): boolean!! {
+    if (proposal.execution === undefined) return false
+    const decoded = (tryPromise(() => journal().get(proposal.id)) |> flatMap(%, Schema.decodeUnknownEffect(journalBinding))) catch () => undefined
+    if (decoded === undefined) return false
+    const { identity } = opened
+    return decoded.proposalId === proposal.id && decoded.digest === proposal.digest && decoded.ownerId === identity.ownerId
+      && decoded.agentId === identity.agentId && decoded.origin === identity.origin && decoded.installationId === identity.installationId
+      && decoded.enrollmentId === identity.enrollmentId && decoded.agentAttemptId === proposal.execution.attemptId
+  }
+  // spec/app/calendar/actions.md, "The next event the owner shared answers the message that asked for it"
+  effect function readAttempt(opened: Session, card: Pick<MediaCard, "id" | "digest" | "operation" | "voicemail">): ({ readonly attempt: string; readonly said: string } | undefined)!! {
+    if (!reviewedRead(card.operation)) return undefined
+    const entry = (tryPromise(() => journal().get(card.id)) |> flatMap(%, Schema.decodeUnknownEffect(readReceipt))) catch () => undefined
+    if (entry === undefined || entry.proposalId !== card.id || entry.operationId !== card.id || entry.digest !== card.digest
+      || entry.operation !== JSON.stringify(card.operation)) return undefined
+    const identity = opened.identity
+    if (entry.ownerId !== identity.ownerId || entry.agentId !== identity.agentId || entry.origin !== identity.origin
+      || entry.installationId !== identity.installationId || entry.enrollmentId !== identity.enrollmentId) return undefined
+    const operation = card.operation
+    if (operation.type === "voicemail_read_selected") {
+      const result = readResult<"voicemail_read_selected">(operation, entry.evidence.result)
+      return card.voicemail !== undefined && result?.status === "read" && JSON.stringify(result) === JSON.stringify(card.voicemail.result)
+        ? { attempt: entry.agentAttemptId, said: readSaid(result) } : undefined
+    }
+    if (operation.type === "sms_latest_sender") {
+      const sender = latestSenderResult(operation, entry.evidence.result)
+      return sender === undefined ? undefined : { attempt: entry.agentAttemptId, said: readSaid(sender) }
+    }
+    if (operation.type === "calendar_availability" || operation.type === "calendar_read_next" || operation.type === "calendar_read_day"
+      || operation.type === "calendar_edit_local" || operation.type === "calendar_create_local") {
+      const answered = readResult<typeof operation.type>(operation, entry.evidence.result)
+      return answered === undefined ? undefined : { attempt: entry.agentAttemptId, said: readSaid(answered) }
+    }
+    if (operation.type === "messages_read_recent") {
+      const texts = readResult<"messages_read_recent">(operation, entry.evidence.result)
+      return texts === undefined || texts.status === "unavailable" ? undefined : { attempt: entry.agentAttemptId, said: readSaid(texts) }
+    }
+    if (operation.type === "calls_read_recent") {
+      const calls = readResult<"calls_read_recent">(operation, entry.evidence.result)
+      return calls?.status === "read" ? { attempt: entry.agentAttemptId, said: readSaid(calls) } : undefined
+    }
+    const shared = readResult<"messages_read_selected">(operation, entry.evidence.result)
+    return shared?.status === "read" ? { attempt: entry.agentAttemptId, said: readSaid(shared) } : undefined
+  }
+  effect function postReadCompletion(opened: Session, id: string, digest: string, attempt: string, origin: ReadOrigin): ({ readonly messageId: string; readonly text: string } | undefined)!! {
+    const body = { ...origin, proposalId: id, digest, attemptId: attempt }
+    const response = (tryPromise(() => runtime.request(`${prefix}/proposals/${encodeURIComponent(id)}/read-completion`, body, opened.headers))
+      |> flatMap(%, Schema.decodeUnknownEffect(readReply))) catch () => undefined
+    if (response === undefined || !sameReadOrigin(response.reply, origin) || response.reply.messageId === origin.inReplyTo) return undefined
+    return { messageId: response.reply.messageId, text: response.reply.text }
+  }
+  const readyToDecline = (proposal: Proposal, at: number) => proposal.state === "pending" && Date.parse(proposal.expiresAt) > at
+  const toSettle = (proposal: Proposal) => proposal.state === "executing" || proposal.state === "reconciliation_required"
+  effect function recoverText(opened: Session, proposal: Proposal) {
+    const attempt = proposal.execution?.attemptId
+    if (attempt === undefined || !(try enrollmentIsCurrent(opened))) return undefined
+    const recovered = tryPromise(() => opened.execute.recover(proposal.id, { attemptId: 1, agentAttemptId: attempt })) catch () => undefined
+    return recovered?.kind === "settled" && recovered.synced && recovered.result.tag !== "Unknown"
+      ? recovered.result.tag === "Applied" ? "Phone confirmed the text request" : "The phone did not send the text"
+      : undefined
+  }
+  const history: Pick<MediaReview.Shape, "history" | "settle"> = {
+    effect history() {
+      const opened = try session()
+      if (opened === undefined || !(try enrollmentIsCurrent(opened))) return undefined
+      const answer = try proposals(opened)
+      if (answer === undefined) return undefined
+      const at = try Clock.currentTimeMillis
+      const rows = try Effect.forEach(answer, effect (proposal) => {
+        if (proposal.payload.workflow !== undefined) return undefined
+        const outcome = outcomes[proposal.state]
+        if (outcome === undefined) return undefined
+        const visible = operation(proposal.payload.operation)
+        const labelled = visible === undefined ? { title: "Phone action", detail: "" } : words(visible)
+        const unsettled = toSettle(proposal) && (try hasReceipt(opened, proposal))
+        const text = sendsText(visible)
+        const recovered = text && unsettled ? try recoverText(opened, proposal) : undefined
+        const reported = text && proposal.state === "reconciliation_required" ? "Phone could not confirm the send" : outcome
+        return { proposal: proposal.id, ...labelled, outcome: recovered ?? reported, declinable: readyToDecline(proposal, at), unsettled: unsettled && !text }
+      }, { concurrency: 4 })
+      if (!(try enrollmentIsCurrent(opened))) return undefined
+      return rows.filter((row) => row !== undefined)
+    },
+    effect settle(id, action) {
+      return try lock.withPermits(1)(effect {
+        const opened = try session()
+        if (opened === undefined || !(try enrollmentIsCurrent(opened))) return false
+        const found = (try proposals(opened))?.find((proposal) => proposal.id === id && proposal.payload.workflow === undefined)
+        if (found === undefined || !(try enrollmentIsCurrent(opened))) return false
+        if (action === "decline") {
+          if (!readyToDecline(found, try Clock.currentTimeMillis)) return false
+          const result = tryPromise(() => opened.decide(found.id, { digest: found.digest, approved: false })) catch () => undefined
+          return result !== undefined
+        }
+        if (!toSettle(found) || !(try hasReceipt(opened, found))) return false
+        if (sendsText(operation(found.payload.operation))) return (try recoverText(opened, found)) !== undefined
+        const result = tryPromise(() => opened.execute.confirmReview(found.id, action === "happened" ? "ReviewedApplied" : "ReviewedNotApplied")) catch () => "refused"
+        return result === "sent"
+      })
+    },
+  }
+  return {
+    runtime, executors, device, telephony, shell, layers, preferences, sameSms, voicemailTarget, lock, isLatest, scopes, pinnedFiles,
+    messageTarget, session, proposals, enrollmentIsCurrent, reviewContext, readAttempt, postReadCompletion, history, workflowOffers, decideWorkflow, recipientName,
+  }
+}
+
+// spec/app/voice/index.md, "A reply that needs the owner's review in chat keeps voice listening with the microphone open"
+function makeSpokenReview(deps: {
+  readonly proposals: (opened: Session) => (readonly Proposal[] | undefined)!!
+  readonly enrollmentIsCurrent: (opened: Session) => boolean!!
+  readonly isLatest: (opened: Session) => boolean
+  readonly telephony: Telephony.Shape
+  readonly sameSms: (selection: SmsSelection) => boolean!!
+  readonly recipientName: (number: string) => (string | undefined)!!
+  readonly preferences: Prefs.Machine.Shape
+  readonly messageTarget: () => (MessageDraftTarget | undefined)!!
+}): Pick<MediaReview.Shape, "hasSpokenReview" | "spokenSms"> {
+  const { proposals, enrollmentIsCurrent, isLatest, telephony, sameSms, recipientName, preferences, messageTarget } = deps
+  return {
+    effect hasSpokenReview(opened, message, reply) {
+      const source = reply.spoken
+      const actions = repliedDeviceActions(reply.actionResults)
+      if (source === undefined || actions.size === 0 || !(try source.current) ||
+        !(try enrollmentIsCurrent(opened)) || !isLatest(opened)) return false
+      const answer = try proposals(opened)
+      const at = try Clock.currentTimeMillis
+      const filter = answer === undefined ? undefined : spokenFilter(answer, opened, message, reply, actions, at, opensAtOnce(try preferences.get()), (try messageTarget()) !== undefined)
+      return answer !== undefined && filter !== undefined
+        && answer.some((proposal) => spokenOperation(proposal, opened, message, reply, actions, at, filter) !== undefined)
+        && (try enrollmentIsCurrent(opened)) && isLatest(opened) && (try source.current)
+    },
+    // spec/app/voice/index.md, "A reply that needs the owner's review in chat keeps voice listening with the microphone open"
+    effect spokenSms(opened, message, results, source, again) {
+      const actions = repliedDeviceActions(results)
+      if (actions.size !== 1 || !opened.capabilities.has("sms.send.v1") || !(try source.current)
+        || !(try enrollmentIsCurrent(opened)) || !isLatest(opened)) return undefined
+      const candidates = (try proposals(opened))?.filter((proposal) => proposal.state === "pending" && proposal.payload.workflow === undefined
+        && actions.get(proposal.id) === "Review" && fromThisEnrollment(proposal, opened)
+        && (again === undefined || (proposal.id === again.id && proposal.digest === again.digest))
+        && (proposal.payload.requestMessageId === undefined || proposal.payload.requestMessageId === (again?.message ?? message)))
+      const proposal = candidates?.length === 1 ? candidates[0] : undefined
+      if (proposal === undefined) return undefined
+      const op = operation(proposal.payload.operation)
+      const expiresAt = Date.parse(proposal.expiresAt)
+      if (op?.type !== "sms_send" || op.recipients.length !== 1 || !Number.isFinite(expiresAt)) return undefined
+      let slot: number
+      let line: ComposeLine | undefined
+      if (source.selection !== undefined) {
+        if (op.subscriptionId !== source.selection.subscription.id) return undefined
+        const status = timeout(effect {
+          const clients = try telephony.clients()
+          return try tryPromise(() => clients.messages.status())
+        }, "350 millis") catch () => undefined
+        if (status?.sendMode !== "direct" || status.permissions.sms !== "granted" || status.permissions.phoneState !== "granted"
+          || status.permissions.sendSms !== "granted" || !activeSmsSelection(source.selection, status.subscriptions)
+          || !(try sameSms(source.selection))) return undefined
+        slot = source.selection.subscription.slot
+      } else {
+        line = source.line ?? (try Effect.provideService(composeLine(false, undefined), Telephony, telephony))
+        if (line === undefined || op.subscriptionId !== line.subscription.id) return undefined
+        slot = line.subscription.slot
+      }
+      if (!(try enrollmentIsCurrent(opened)) || !isLatest(opened) || !(try source.current)
+        || (try Clock.currentTimeMillis) >= expiresAt) return undefined
+      const review = words(op)
+      const named = try recipientName(op.recipients[0] ?? "")
+      return {
+        id: proposal.id, digest: proposal.digest, operation: op, expiresAt, message: again?.message ?? message, conversation: source.conversation,
+        revision: source.revision, enrollmentId: opened.identity.enrollmentId, ...review, ...(named === undefined ? {} : { recipientName: named }),
+        detail: (source.selection?.multiple ?? line?.multiple ?? false) ? `SIM ${slot + 1}\n${review.detail}` : review.detail,
+        ...(source.selection === undefined ? {} : { sms: source.selection }),
+        ...(line === undefined ? {} : { composeLine: line }),
+        spokenSms: line === undefined ? source : { ...source, line },
+      }
+    },
+  }
+}
+
+export const mediaReview = Layer.effect(MediaReview, effect {
+  const {
+    executors, device, telephony, shell, layers, preferences, sameSms, voicemailTarget, lock, isLatest, scopes, pinnedFiles,
+    messageTarget, session, proposals, enrollmentIsCurrent, reviewContext, readAttempt, postReadCompletion, history, workflowOffers, decideWorkflow, recipientName,
+  } = try mediaReviewContext
+  const { methods: files, actOnFiles, continueInFiles } = filesActions({
+    device, shell, layers, preferences, executors, lock, scopes, isLatest, enrollmentIsCurrent, proposals,
+  })
+  const pending = pendingProposals({
+    proposals, messageTarget, voicemailTarget, reviewContext, enrollmentIsCurrent, isLatest, sameSms,
+    executors, telephony, pinnedFiles, actOnFiles, continueInFiles, preferences, recipientName,
+  })
+  return {
+    session,
+    effect turnHeaders(opened, filesOnly) {
+      return turnHeaders(opened, filesOnly, opensAtOnce(try preferences.get()), (try messageTarget()) !== undefined)
+    },
+    openAsked: askedOpens({ preferences, lock, scopes, isLatest, enrollmentIsCurrent, proposals }),
+    spokenReads: spokenReadRunner({ preferences, lock, scopes, isLatest, enrollmentIsCurrent, proposals, readAttempt, postReadCompletion }),
+    // spec/app/voice/index.md, "A reply that needs the owner's review in chat keeps voice listening with the microphone open"
+    effect proposedText(opened, results) {
+      const actions = repliedDeviceActions(results)
+      if (![...actions.values()].some((action) => action === "Review")) return false
+      const answer = try proposals(opened)
+      return answer?.some((proposal) => actions.get(proposal.id) === "Review" && fromThisEnrollment(proposal, opened)
+        && operation(proposal.payload.operation)?.type === "sms_send") === true
+    },
+    ...makeSpokenReview({ proposals, enrollmentIsCurrent, isLatest, telephony, sameSms, recipientName, preferences, messageTarget }),
+    effect workflowDevice() {
+      const opened = try session()
+      if (opened === undefined || opened.workflowProtocol === 0 || !(try enrollmentIsCurrent(opened))) return undefined
+      const { installationId, enrollmentId } = opened.identity
+      return { installationId, enrollmentId, protocol: opened.workflowProtocol }
+    },
+    workflowOffers,
+    decideWorkflow,
+    ...history,
+    messageTarget,
+    voicemailTarget,
+    ...files,
+    pending,
+    effect choosePhone(card: MediaCard, choice: number) {
+      const { board } = try Talk
+      const view = try Conversation
+      const chats = try Chats
+      const option = card.phone?.tag === "Choices" ? card.phone.options[choice] : undefined
+      const query = namedReviewQuery(card.operation)
+      if (option === undefined || query === undefined) return
+      effect function shown(opened: Session): boolean!! {
+        const time = try Clock.currentTimeMillis
+        return isLatest(opened) && card.enrollmentId === opened.identity.enrollmentId
+          && board.snapshot().media.includes(card) && card.conversation === (try chats.get()).chosen
+          && card.decision === undefined && card.reviewRequest !== undefined && (try sameReviewRequest(card, board.lastSentId))
+          && time < card.expiresAt && (try reviewContext(card.revision, view))
+      }
+      try lock.withPermits(1)(effect {
+        const opened = try session()
+        if (opened === undefined || !(try shown(opened)) || !(try enrollmentIsCurrent(opened)) || !(try shown(opened))) return
+        const phone = try Effect.provideService(pickPhoneContact(query, option), Telephony, telephony)
+        if (!(try enrollmentIsCurrent(opened)) || !(try shown(opened))) return
+        const detail = exactPhoneDetail(card.operation, phone, card.detail)
+        board.change({ media: board.snapshot().media.map((one) => one === card ? { ...card, phone, detail } : one) })
+      })
+    },
+    // spec/app/files/index.md, "A change the agent proposes while Files is not on screen shows a notice to open Files, and its card is built in Files, for Files as it then shows"
+    effect reviewInFiles() {
+      const { board } = try Talk
+      const view = try Conversation
+      const chats = try Chats
+      try lock.withPermits(1)(effect {
+        const chosen = (try chats.get()).chosen
+        const waiting = board.snapshot().media.filter((card) => card.notice === openFilesNotice && card.decision === undefined && card.conversation === chosen)
+        const { context } = try view.get()
+        if (waiting.length === 0 || context.sensitive || context.showing.tag !== "App" || context.showing.view !== "Files") return
+        const opened = try session()
+        if (opened === undefined || (try executors.readyFiles()) === undefined || !(try enrollmentIsCurrent(opened))) return
+        const answer = try proposals(opened)
+        if (answer === undefined) return
+        const at = try Clock.currentTimeMillis
+        const built = new Map<MediaCard, MediaCard | undefined>()
+        for (const card of waiting) {
+          const open = answer.some((one) => one.id === card.id && one.digest === card.digest && one.state === "pending" && one.payload.workflow === undefined
+            && fromThisEnrollment(one, opened) && Date.parse(one.expiresAt) > at && at < card.expiresAt)
+          const latest = card.reviewRequest !== undefined && (try sameReviewRequest(card, board.lastSentId))
+          const files = open && latest ? try executors.reviewFiles(card.operation) : undefined
+          const { notice: _waited, ...rest } = card
+          built.set(card, changeCard(true, files !== undefined, open, latest) === "ChangeReviewed" && files !== undefined
+            ? { ...rest, revision: context.revision, files, detail: filesDetail(card.operation, files, card.detail) } : undefined)
+          if (files !== undefined && pinnedFiles.size < 256) pinnedFiles.set(card.id, { digest: card.digest, files, expiresAt: card.expiresAt })
+        }
+        const now = try view.get()
+        if (!isLatest(opened) || now.context.revision !== context.revision || (try chats.get()).chosen !== chosen) return
+        board.change({ media: board.snapshot().media.flatMap((card) => {
+          if (!built.has(card)) return [card]
+          const fresh = built.get(card)
+          return fresh === undefined ? [] : [fresh]
+        }) })
+      })
+    },
+    effect decide(card: MediaCard, approve: boolean, confirmation, contactCreateMode) {
+      const { board } = try Talk
+      const conversation = try Conversation
+      const chats = try Chats
+      const spoken = card.spoken ?? card.spokenSms
+      const sendsReviewedText = approve && confirmation !== undefined
+        && ((card.operation.type === "sms_send" && card.sms !== undefined) || card.composeLine !== undefined)
+      const reviewedShell = try shell.get()
+      const textAskTicket = reviewedShell.textAsk.tag === "TextAskVisit" ? reviewedShell.textAsk.ticket : 0
+      effect function matches(session: Session): boolean!! {
+        if (sendsReviewedText) {
+          const current = try shell.get()
+          const visit = current.textAsk
+          if (current.textAskThrough !== reviewedShell.textAskThrough
+            || (visit.tag === "TextAskVisit" ? visit.closing || visit.ticket !== textAskTicket : textAskTicket !== 0)) return false
+        }
+        const showing = (try conversation.get()).context
+        const chosen = (try chats.get()).chosen
+        const time = try Clock.currentTimeMillis
+        if (!isLatest(session) || (card.target !== undefined && !sameTarget(card.target, try messageTarget())) || (card.sms !== undefined && !(try sameSms(card.sms)))
+          || (card.voicemail !== undefined && !sameVoicemail(card.voicemail, try voicemailTarget()))
+          || card.enrollmentId !== session.identity.enrollmentId || card.conversation !== chosen
+          || (card.asked !== true && card.revision !== showing.revision) || showing.sensitive || time >= card.expiresAt) return false
+        if (card.read !== undefined && (board.known(chosen)?.record.id !== card.read.origin.conversationId
+          || (try chats.get()).page.ticket !== card.read.pageTicket
+          || !board.page(card.read.pageTicket).some((line) => line.mine && line.id === card.read?.origin.inReplyTo))) return false
+        if (card.spokenSms !== undefined) {
+          const room = board.known(chosen)?.record
+          return room?.id === card.spokenSms.room.id && room.roomId === card.spokenSms.room.roomId
+            && (try card.spokenSms.current) && (try reviewContext(card.revision, conversation))
+        }
+        return (try sameReviewRequest(card, board.lastSentId))
+          && (card.reviewRequest === undefined || card.asked === true || (try reviewContext(card.revision, conversation)))
+      }
+      effect function current(session: Session, approving = false): boolean!! {
+        return (try matches(session)) && (try enrollmentIsCurrent(session)) && (try matches(session))
+          && (!approving || card.inboxDraft === undefined || sameInboxScreenDraft(card.inboxDraft, true))
+      }
+      effect function completeRead(session: Session): (string | undefined)!! {
+        if (card.read === undefined) return undefined
+        const read = try readAttempt(session, card)
+        if (read === undefined || !(try current(session))) return undefined
+        const { origin, pageTicket } = card.read
+        const completed = try postReadCompletion(session, card.id, card.digest, read.attempt, origin)
+        if (completed === undefined) return undefined
+        if (!(try current(session))) return read.said
+        const { messageId, text } = completed
+        board.messageNumber(messageId)
+        board.append(pageTicket, card.conversation, { id: messageId, mine: false, text })
+        provide Chats = chats { try keepUpTo(board, 0, (now) => now.chosen === card.conversation && now.page.ticket === pageTicket) }
+        return read.said
+      }
+      effect function canStage(session: Session): boolean!! {
+        const context = (try conversation.get()).context
+        const where = try shell.get()
+        return isLatest(session) && card.enrollmentId === session.identity.enrollmentId && card.conversation === (try chats.get()).chosen
+          && card.reviewRequest !== undefined && (try sameReviewRequest(card, board.lastSentId)) && !context.sensitive && (try Clock.currentTimeMillis) < card.expiresAt
+          && showing(where, "Messages") && (where.assistant === "Sheet" || where.assistant === "Full") && (try device.showing())
+      }
+      effect function continueDraft(session: Session): boolean!! {
+        return (try canStage(session)) && (try enrollmentIsCurrent(session)) && (try canStage(session))
+      }
+      try lock.withPermits(1)(effect {
+        if (card.decision !== undefined || !board.snapshot().media.includes(card) || (approve && card.notice !== undefined)
+          || (approve && namedReviewQuery(card.operation) !== undefined && card.phone?.tag !== "Exact")) return
+        const held = try session()
+        const live = held !== undefined && (try current(held, approve))
+        if (!board.snapshot().media.includes(card)) return
+        const deciding: MediaCard | undefined = spoken === undefined ? undefined : { ...card, decision: "Deciding" }
+        if (deciding !== undefined) board.change({ media: board.snapshot().media.map((one) => one === card ? deciding : one) })
+        const replace = (before: MediaCard, after?: MediaCard) => {
+          const media = board.snapshot().media
+          if (media.includes(before)) board.change({ media: media.flatMap((item) => item !== before ? [item] : after === undefined ? [] : [after]) })
+        }
+        if (!board.snapshot().media.includes(deciding ?? card)) return
+        if (deciding === undefined) replace(card)
+        const report = (text: string) => {
+          const { media, mediaNotes } = board.snapshot()
+          const offer = card.offeredBy === undefined || media.some((one) => one.id === card.id) ? undefined : { ...card.offeredBy, card: card.id }
+          board.change({ mediaNotes: noted(mediaNotes, { conversation: card.conversation, text, ...(offer === undefined ? {} : { offer }) }) })
+        }
+        if (!live || held === undefined) {
+          if (deciding !== undefined) replace(deciding)
+          if (spoken === undefined || ((try spoken.current) && (try reviewContext(card.revision, conversation)))) {
+            report("That review expired. Ask again from the current screen.")
+          }
+          return
+        }
+        effect function finishDecision(opened: Session, confirmed = false): ("Settled" | "Pending" | "Unavailable")!! {
+          if (deciding === undefined || spoken === undefined) return "Settled"
+          if (!board.snapshot().media.includes(deciding)) return "Unavailable"
+          const answer = confirmed ? [] : try proposals(opened)
+          const belongs = (try enrollmentIsCurrent(opened)) && isLatest(opened) && (try spoken.current)
+            && card.conversation === (try chats.get()).chosen && (try reviewContext(card.revision, conversation))
+          if (!board.snapshot().media.includes(deciding)) return "Unavailable"
+          const pending = answer?.find((proposal) => proposal.id === card.id && proposal.digest === card.digest && fromThisEnrollment(proposal, opened))
+          if (belongs && answer === undefined) {
+            replace(deciding, { ...deciding, decision: "Unconfirmed" })
+            return "Unavailable"
+          }
+          const stillPending = belongs && pending?.state === "pending" && (try current(opened))
+          replace(deciding, stillPending ? { ...card } : undefined)
+          return stillPending ? "Pending" : belongs ? "Settled" : "Unavailable"
+        }
+        if (!approve) {
+          const declined = tryPromise(() => held.decide(card.id, { digest: card.digest, approved: false })) catch () => undefined
+          const status = try finishDecision(held)
+          if (status === "Unavailable") return
+          report(status === "Pending" || declined === undefined ? "Heir couldn’t confirm the decline." : "Declined")
+          return
+        }
+        let filesOutcome: FileActionReport | undefined
+        const voicemailDeletion = card.operation.type === "voicemail_delete_selected" && card.voicemail?.witness !== undefined
+          ? { id: card.voicemail.id, opening: card.voicemail.opening, witness: card.voicemail.witness, expiresAt: card.expiresAt } : undefined
+        const approvedText = sendsReviewedText
+          ? { digest: card.digest, expiresAt: card.expiresAt, ...(textAskTicket === 0 ? {} : { textAskTicket }) } : undefined
+        const resolvedContactMode = card.operation.type === "contact_create"
+          ? contactCreateMode ?? "edit"
+          : undefined
+        scopes.set(card.id, { active: current(held, true), ...(card.voicemail === undefined ? {} : { voicemail: card.voicemail }), reportFiles: (outcome) => { filesOutcome = outcome }, ...(card.operation.type === "sms_compose" ? { continueDraft: continueDraft(held) } : {}), ...(card.target === undefined ? {} : { target: card.target }), ...(card.files === undefined ? {} : { files: card.files }),
+          ...(voicemailDeletion === undefined ? {} : { voicemailDeletion }),
+          ...(approvedText === undefined ? {} : { approvedText }),
+          ...(card.composeLine === undefined ? {} : { composeLine: card.composeLine }),
+          ...(card.sms === undefined ? {} : { sms: card.sms }), ...(card.phone?.tag === "Exact" ? { phone: card.phone.selected } : {}),
+          ...(resolvedContactMode === undefined ? {} : { contactCreateMode: resolvedContactMode }),
+          ...(isScreenOperation(card.operation) ? { ...(card.screenVisit === undefined ? {} : { screenVisit: card.screenVisit }), ...(card.screen === undefined ? {} : { reviewed: card.screen }) } : {}) })
+        const { id, digest, expiresAt, operation } = card
+        const reviewed = card.asked !== true
+        const result = (tryPromise(() => held.execute.approve({ id, digest, expiresAt, operation }, { live: true, nonsensitive: true, exact: true, forceReview: reviewed, requestEligible: true, reviewed }))
+          |> ensuring(%, sync(() => { scopes.delete(card.id) }))) catch () => undefined
+        if (card.read !== undefined) {
+          const refusedRead = result?.kind === "settled" && result.result.tag === "NoEffect"
+          const said = result?.kind === "settled" && result.result.tag === "Applied" && result.synced ? try completeRead(held) : undefined
+          if ((try finishDecision(held, result?.kind === "settled" && result.synced)) !== "Unavailable" && (try current(held))) {
+            report(said ?? (refusedRead && card.operation.type === "calendar_availability" ? "Nothing was shared."
+              : refusedRead && card.operation.type === "calls_read_recent" ? "Heir couldn’t read your call log. Check call history access in Phone."
+              : "Heir couldn’t complete that read."))
+          }
+          return
+        }
+        const status = try finishDecision(held, result?.kind === "settled" && result.synced)
+        if (status !== "Settled") return status === "Pending" ? report("That review is still pending.") : undefined
+        const note = result?.kind !== "settled" ? notStarted
+          : result.result.tag === "Unknown" ? "The result could not be confirmed. Check before trying again."
+          : filesOutcome !== undefined ? filesCompletion(filesOutcome, result.synced)
+          : result.result.tag === "Applied" ? completion(card.operation, result.synced, resolvedContactMode)
+          : card.operation.type === "calendar_availability" ? "Nothing was shared." : "Nothing changed."
+        report(note)
+      })
+    },
+  }
+})

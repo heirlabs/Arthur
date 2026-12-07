@@ -1,0 +1,39 @@
+{
+  "key": "heir/app/files/recent@1",
+  "spec": "spec/app/files/recent.md",
+  "shape": "8d2cb0e1679aad07",
+  "sealed": {
+    "shape": "8d2cb0e1679aad07",
+    "state": "8c99a2c540c5b9ae"
+  },
+  "state": {
+    "rows": [
+      {
+        "origin": "Picked",
+        "key": 7,
+        "grant": 1
+      }
+    ],
+    "issued": 1,
+    "reaching": {
+      "status": "Idle",
+      "ticket": 0
+    },
+    "asked": {
+      "origin": "Picked",
+      "key": 0,
+      "grant": 0
+    },
+    "pickers": [
+      1
+    ],
+    "opened": 1,
+    "live": 0,
+    "replacing": 0,
+    "shown": {
+      "origin": "Picked",
+      "key": 0,
+      "grant": 0
+    }
+  }
+}

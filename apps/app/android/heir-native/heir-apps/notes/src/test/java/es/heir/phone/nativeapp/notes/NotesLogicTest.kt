@@ -1,0 +1,604 @@
+package es.heir.phone.nativeapp.notes
+
+import es.heir.phone.nativeapp.common.ipc.AgentConnectionState
+import es.heir.phone.nativeapp.common.ipc.AgentOpenReplySink
+import es.heir.phone.nativeapp.common.ipc.HeirAgentTransport
+import es.heir.phone.nativeapp.common.ipc.AntiSlopGuard
+import es.heir.phone.nativeapp.common.ipc.AssistantAgentReply
+import es.heir.phone.nativeapp.common.ipc.BinderBrokerProbe
+import es.heir.phone.nativeapp.common.ipc.BrokerRequestFrame
+import es.heir.phone.nativeapp.common.ipc.BrokerResponseFrame
+import es.heir.phone.nativeapp.common.ipc.CallAgentInsight
+import es.heir.phone.nativeapp.common.ipc.NoteAgentAnalysis
+import es.heir.phone.nativeapp.common.ipc.ResilientHeirAgentTransport
+import es.heir.phone.nativeapp.common.ipc.VerifiedAgentOpen
+import es.heir.phone.nativeapp.common.screen.ScreenActions
+import es.heir.phone.nativeapp.common.screen.ScreenInput
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NotesLogicTest {
+
+    private fun fixtureNotes(): List<NoteEntry> = listOf(
+        NoteEntry(
+            id = "note-groceries",
+            title = "Weekend Market",
+            body = "",
+            checklist = listOf(
+                ChecklistItem("g1", "Sourdough loaf", checked = false),
+                ChecklistItem("g2", "Honeycrisp apples", checked = false),
+                ChecklistItem("g3", "Oat milk", checked = false),
+                ChecklistItem("g4", "Fresh basil", checked = false),
+                ChecklistItem("g5", "Espresso beans", checked = true),
+                ChecklistItem("g6", "Sparkling water", checked = true),
+            ),
+            isPinned = true,
+            tint = NoteTint.SAGE,
+            updatedEpochSec = 1_764_708_900L,
+            editedLabel = "Edited 2:10 PM",
+        ),
+        NoteEntry(
+            id = "note-design-sync",
+            title = "4:30 Design Sync",
+            body = "Review type scale and insets.",
+            isPinned = true,
+            tint = NoteTint.MIST,
+            updatedEpochSec = 1_764_707_400L,
+            editedLabel = "Edited 1:45 PM",
+        ),
+        NoteEntry(
+            id = "note-packing",
+            title = "Flight Checklist",
+            body = "",
+            checklist = listOf(
+                ChecklistItem("p1", "Passport", checked = true),
+                ChecklistItem("p2", "65W USB-C charger", checked = false),
+                ChecklistItem("p3", "SIM ejector pin", checked = false),
+                ChecklistItem("p4", "Earbuds", checked = false),
+            ),
+            isPinned = false,
+            tint = NoteTint.SAND,
+            updatedEpochSec = 1_764_700_000L,
+            editedLabel = "Edited 11:40 AM",
+        ),
+        NoteEntry(
+            id = "note-coffee",
+            title = "Pour-over recipe",
+            body = "18g grind, 300g water.",
+            isPinned = false,
+            tint = NoteTint.DEFAULT,
+            updatedEpochSec = 1_764_640_000L,
+            editedLabel = "Edited Yesterday",
+        ),
+    )
+
+    private fun createStore(
+        persistence: NotesPersistence = InMemoryNotesPersistence(),
+        probe: BinderBrokerProbe = object : BinderBrokerProbe {
+            override fun tryBind(onConnected: (String?) -> Unit, onDisconnected: () -> Unit): Boolean = false
+            override fun unbind() = Unit
+        },
+        initialSeedNotes: List<NoteEntry> = emptyList(),
+    ): NotesStore {
+        val transport = ResilientHeirAgentTransport(probe = probe)
+        transport.connect()
+        return NotesStore(transport, persistence, initialSeedNotes = initialSeedNotes)
+    }
+
+    @Test
+    fun freshStoreStartsEmptyWithoutSeededDemoNotes() {
+        val persistence = InMemoryNotesPersistence()
+        val store = createStore(persistence = persistence)
+        assertTrue(store.uiState.value.notes.isEmpty())
+        assertTrue(persistence.loadAll().isEmpty())
+    }
+
+    @Test
+    fun sqliteSchemaAndChecklistCodecRoundTripSpecialCharacters() {
+        assertTrue(NotesDbSchema.CREATE_NOTES_TABLE_SQL.contains("CREATE TABLE IF NOT EXISTS notes"))
+        assertTrue(NotesDbSchema.CREATE_NOTES_TABLE_SQL.contains("checklist_json TEXT NOT NULL"))
+        assertTrue(NotesDbSchema.CREATE_META_TABLE_SQL.contains("CREATE TABLE IF NOT EXISTS meta"))
+
+        val items = listOf(
+            ChecklistItem("c1", "Buy \"oat\" milk", checked = false),
+            ChecklistItem("c2", "Pack 65W charger\n+ cable", checked = true),
+            ChecklistItem("c3", "", checked = false),
+        )
+        val encoded = NotesDbSchema.serializeChecklist(items)
+        val decoded = NotesDbSchema.deserializeChecklist(encoded)
+        assertEquals(items, decoded)
+        assertEquals(NoteTint.SAGE, NotesDbSchema.parseTint("SAGE"))
+        assertEquals(NoteTint.DEFAULT, NotesDbSchema.parseTint("unknown"))
+    }
+
+    @Test
+    fun durablePersistenceSurvivesSimulatedProcessRestart() {
+        val sharedDb = InMemoryNotesPersistence()
+        val firstLaunch = createStore(sharedDb, initialSeedNotes = fixtureNotes())
+        val noteId = firstLaunch.createNote(initialTitle = "Persisted Across Kill", initialBody = "SQLite verified")
+        firstLaunch.togglePin(noteId)
+        firstLaunch.setNoteTint(noteId, NoteTint.MIST)
+        firstLaunch.toggleChecklistItem("note-groceries", "g1")
+
+        val relaunched = createStore(sharedDb)
+        val reloaded = relaunched.uiState.value.notes.firstOrNull { it.id == noteId }
+        assertNotNull("Newly created note must survive restart", reloaded)
+        assertEquals("Persisted Across Kill", reloaded!!.title)
+        assertEquals("SQLite verified", reloaded.body)
+        assertTrue(reloaded.isPinned)
+        assertEquals(NoteTint.MIST, reloaded.tint)
+
+        val groceries = relaunched.uiState.value.notes.first { it.id == "note-groceries" }
+        assertTrue(groceries.checkedItems.any { it.id == "g1" })
+    }
+
+    @Test
+    fun togglingChecklistItemUpdatesUncheckedAndCheckedPartitions() {
+        val store = createStore(initialSeedNotes = fixtureNotes())
+        val before = store.uiState.value.notes.first { it.id == "note-groceries" }
+        assertEquals(4, before.uncheckedItems.size)
+        assertEquals(2, before.checkedItems.size)
+
+        store.toggleChecklistItem("note-groceries", "g1")
+        val after = store.uiState.value.notes.first { it.id == "note-groceries" }
+        assertEquals(3, after.uncheckedItems.size)
+        assertEquals(3, after.checkedItems.size)
+        assertTrue(after.checkedItems.any { it.id == "g1" })
+
+        store.toggleChecklistItem("note-groceries", "g1")
+        val reverted = store.uiState.value.notes.first { it.id == "note-groceries" }
+        assertEquals(4, reverted.uncheckedItems.size)
+    }
+
+    @Test
+    fun pinningAndUnpinningMovesNotesBetweenPinnedAndOthersSections() {
+        val store = createStore(initialSeedNotes = fixtureNotes())
+        val initialPartitions = NotesOrganizer.filterAndPartition(store.uiState.value.notes, "")
+        assertEquals(2, initialPartitions.pinned.size)
+        assertEquals(2, initialPartitions.others.size)
+
+        store.togglePin("note-packing")
+        val afterPin = NotesOrganizer.filterAndPartition(store.uiState.value.notes, "")
+        assertEquals(3, afterPin.pinned.size)
+        assertEquals("note-packing", afterPin.pinned.first().id)
+
+        store.togglePin("note-groceries")
+        val afterUnpin = NotesOrganizer.filterAndPartition(store.uiState.value.notes, "")
+        assertEquals(2, afterUnpin.pinned.size)
+        assertTrue(afterUnpin.others.any { it.id == "note-groceries" })
+    }
+
+    @Test
+    fun searchMatchesChecklistItemsAndEmptyNoteDiscardsOnClose() {
+        val store = createStore(initialSeedNotes = fixtureNotes())
+        val matches = NotesOrganizer.filterAndPartition(store.uiState.value.notes, "sourdough")
+        assertEquals("note-groceries", matches.pinned.single().id)
+        assertTrue(matches.others.isEmpty())
+
+        val createdId = store.createNote()
+        assertEquals(createdId, store.uiState.value.editingNoteId)
+        store.closeEditor()
+        assertNull(store.uiState.value.notes.firstOrNull { it.id == createdId })
+    }
+
+    // spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+    @Test
+    fun namedActionsWorkOnlyOnTheCurrentNotesListAndOnlyOnce() = runTest {
+        val store = createStore(initialSeedNotes = fixtureNotes())
+        val assistant = Any()
+        val actions = ScreenActions<Any, NotesScreenFrame>(store::notesScreenSurface)
+        val frames = NotesScreenFrames()
+        fun frame() = frames.capture(store.uiState.value, emptySet())
+        fun offer() = actions.offer(assistant, frame())
+        suspend fun perform(caller: Any, id: String, input: ScreenInput) =
+            requireNotNull(actions.perform(caller, frame(), id, input))
+        fun ScreenActions.Offer.target(role: String) = targets.single { it.role == role }
+        val list = requireNotNull(offer())
+        assertEquals(list, offer())
+
+        assertFalse(perform(Any(), list.target("field").id, ScreenInput.Fill("sourdough")))
+        assertFalse(perform(assistant, list.target("button").id, ScreenInput.Fill("sourdough")))
+        assertFalse(perform(assistant, list.target("field").id, ScreenInput.Fill("sourdough\nextra")))
+        assertFalse(perform(assistant, list.target("field").id, ScreenInput.Fill("x".repeat(4001))))
+        assertEquals("", store.uiState.value.searchQuery)
+        assertTrue(perform(assistant, list.target("field").id, ScreenInput.Fill("sourdough")))
+        val filtered = NotesOrganizer.filterAndPartition(store.uiState.value.notes, store.uiState.value.searchQuery)
+        assertEquals(listOf("note-groceries"), (filtered.pinned + filtered.others).map { it.id })
+        assertFalse(perform(assistant, list.target("field").id, ScreenInput.Fill("replay")))
+
+        val filteredList = requireNotNull(offer())
+        store.openNote("note-groceries")
+        assertFalse(perform(assistant, filteredList.target("button").id, ScreenInput.Press))
+        store.closeEditor()
+        assertFalse(perform(assistant, filteredList.target("button").id, ScreenInput.Press))
+        assertTrue(store.uiState.value.isGridMode)
+
+        store.openNote("note-groceries")
+        assertNull(offer())
+        store.closeEditor()
+        val reopened = requireNotNull(offer())
+        assertTrue(perform(assistant, reopened.target("button").id, ScreenInput.Press))
+        assertFalse(store.uiState.value.isGridMode)
+        val singleColumn = requireNotNull(offer())
+        assertEquals("Grid view", singleColumn.target("button").label)
+        assertFalse(perform(assistant, reopened.target("button").id, ScreenInput.Press))
+        assertTrue(perform(assistant, singleColumn.target("button").id, ScreenInput.Press))
+        assertTrue(store.uiState.value.isGridMode)
+
+        val beforePause = requireNotNull(offer())
+        actions.invalidate()
+        assertFalse(perform(assistant, beforePause.target("field").id, ScreenInput.Fill("")))
+        val visible = requireNotNull(offer())
+        assertTrue(perform(assistant, visible.target("field").id, ScreenInput.Fill("")))
+        assertEquals("", store.uiState.value.searchQuery)
+    }
+
+    // spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+    @Test
+    fun editorControlsKeepTheCurrentVisibleNoteAndUseItsAutosave() = runTest {
+        val persistence = InMemoryNotesPersistence()
+        val store = createStore(persistence)
+        val assistant = Any()
+        val actions = ScreenActions<Any, NotesScreenFrame>(store::notesScreenSurface)
+        val frames = NotesScreenFrames()
+        var placed: Set<NotesScreenControl> = setOf(NotesScreenControl.NEW_NOTE)
+        fun frame() = frames.capture(store.uiState.value, placed)
+        fun offer() = actions.offer(assistant, frame())
+        suspend fun perform(action: String, input: ScreenInput) = requireNotNull(actions.perform(assistant, frame(), action, input))
+        fun ScreenActions.Offer.id(label: String) = targets.single { it.label == label }.id
+
+        val list = requireNotNull(offer())
+        assertTrue(perform(list.id("New note"), ScreenInput.Press))
+        val noteId = requireNotNull(store.uiState.value.editingNoteId)
+        assertTrue(persistence.loadAll().any { it.id == noteId })
+        placed = setOf(NotesScreenControl.BACK, NotesScreenControl.MORE_OPTIONS, NotesScreenControl.TITLE)
+        val clipped = requireNotNull(offer())
+        assertEquals("notes-editor", clipped.layer)
+        assertEquals(setOf("Back" to "button", "More options" to "button", "Title" to "field"), clipped.targets.map { it.label to it.role }.toSet())
+
+        assertTrue(perform(clipped.id("More options"), ScreenInput.Press))
+        assertNull(offer())
+        val popup = Any()
+        frames.coverChanged(popup, true)
+        store.setEditorMenuOpen(false)
+        assertNull(offer())
+        frames.coverChanged(popup, false)
+        assertFalse(perform(clipped.id("Title"), ScreenInput.Fill("stale menu target")))
+        val beforeOwnerOpenedMenu = requireNotNull(offer())
+        store.setEditorMenuOpen(true)
+        store.setEditorMenuOpen(false)
+        assertFalse(perform(beforeOwnerOpenedMenu.id("Title"), ScreenInput.Fill("stale owner menu target")))
+
+        placed = placed + NotesScreenControl.BODY
+        val visible = requireNotNull(offer())
+        assertTrue(perform(visible.id("Title"), ScreenInput.Fill("Prototype note")))
+        assertFalse(perform(visible.id("Back"), ScreenInput.Press))
+        val titled = requireNotNull(offer())
+        val body = "A locally saved example\nSecond line"
+        assertFalse(perform(titled.id("Note"), ScreenInput.Fill("Not\u0000saved")))
+        assertTrue(perform(titled.id("Note"), ScreenInput.Fill(body)))
+        val saved = persistence.loadAll().single { it.id == noteId }
+        assertEquals("Prototype note" to body, saved.title to saved.body)
+
+        placed = setOf(NotesScreenControl.PIN, NotesScreenControl.CHECKLIST)
+        val editorActions = requireNotNull(offer())
+        assertTrue(perform(editorActions.id("Pin note"), ScreenInput.Press))
+        assertTrue(persistence.loadAll().single { it.id == noteId }.isPinned)
+        assertFalse(perform(editorActions.id("Add checklist"), ScreenInput.Press))
+        val pinned = requireNotNull(offer())
+        assertTrue(pinned.targets.any { it.label == "Unpin note" })
+        assertTrue(perform(pinned.id("Add checklist"), ScreenInput.Press))
+        placed = setOf(NotesScreenControl.ADD_ITEM)
+        assertTrue(perform(requireNotNull(offer()).id("List item"), ScreenInput.Press))
+        val checklist = persistence.loadAll().single { it.id == noteId }.checklist
+        placed = setOf(NotesScreenControl.BACK, NotesScreenControl.ChecklistField(checklist[1].id))
+        val drawnChecklist = requireNotNull(offer())
+        assertEquals(setOf("Back", "Checklist item 2"), drawnChecklist.targets.map { it.label }.toSet())
+        assertTrue(perform(drawnChecklist.id("Checklist item 2"), ScreenInput.Fill("Pack the adapter")))
+        val settled = persistence.loadAll().single { it.id == noteId }
+        assertEquals(listOf("A locally saved example", "Pack the adapter", ""), settled.checklist.map { it.text })
+        placed = setOf(NotesScreenControl.BACK, NotesScreenControl.ChecklistField(checklist[0].id))
+        assertFalse(perform(drawnChecklist.id("Checklist item 2"), ScreenInput.Fill("Retired checklist field")))
+
+        val registeredBack = requireNotNull(offer())
+        assertTrue(perform(registeredBack.id("Back"), ScreenInput.Press))
+        assertNull(store.uiState.value.editingNoteId)
+        assertEquals(settled, persistence.loadAll().single { it.id == noteId })
+        placed = setOf(NotesScreenControl.NEW_NOTE)
+        assertTrue(perform(requireNotNull(offer()).id("New note"), ScreenInput.Press))
+        val blankId = requireNotNull(store.uiState.value.editingNoteId)
+        placed = setOf(NotesScreenControl.BACK)
+        assertFalse(perform(registeredBack.id("Back"), ScreenInput.Press))
+        assertTrue(perform(requireNotNull(offer()).id("Back"), ScreenInput.Press))
+        assertFalse(persistence.loadAll().any { it.id == blankId })
+    }
+
+    // spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+    @Test
+    fun askHeirOverflowUsesLiveBinderWhenConnectedAndAppendsCleanly() = runTest {
+        val liveProbe = object : BinderBrokerProbe {
+            override val isConnected: Boolean = true
+            override fun tryBind(onConnected: (String?) -> Unit, onDisconnected: () -> Unit): Boolean {
+                onConnected("""{"model":"Gemma 4 E2B"}""")
+                return true
+            }
+            override fun unbind() = Unit
+            override suspend fun request(frame: BrokerRequestFrame, timeoutMs: Long): BrokerResponseFrame {
+                return BrokerResponseFrame(
+                    callId = frame.callId,
+                    status = 200,
+                    bodyJson = """{"summary":"3 flight items left to pack before departure.","actionItems":["Pack 65W USB-C GaN charger","Pack SIM ejector pin"]}""",
+                )
+            }
+        }
+        val store = createStore(probe = liveProbe, initialSeedNotes = fixtureNotes())
+        store.openNote("note-packing")
+        val assistant = Any()
+        val frames = NotesScreenFrames()
+        val actions = ScreenActions<Any, NotesScreenFrame>(store::notesScreenSurface)
+        fun frame() = frames.capture(store.uiState.value, setOf(NotesScreenControl.BACK))
+        val beforeAnalysis = requireNotNull(actions.offer(assistant, frame()))
+        store.askHeirAboutNote("note-packing")
+
+        val analysis = store.uiState.value.heirAnalysis
+        assertNotNull(analysis)
+        assertFalse(AntiSlopGuard.containsCannedAck(analysis!!.summary))
+        assertEquals("3 flight items left to pack before departure.", analysis.summary)
+        assertNull(actions.offer(assistant, frame()))
+
+        store.appendAnalysisToNote("note-packing")
+        assertNull(store.uiState.value.heirAnalysis)
+        assertEquals(false, actions.perform(assistant, frame(), beforeAnalysis.targets.single().id, ScreenInput.Press))
+        val updated = store.uiState.value.notes.first { it.id == "note-packing" }
+        assertTrue(updated.body.contains("3 flight items left"))
+    }
+
+    @Test
+    fun contextBuilderOmitsRawBodyAndAgentOpenNavigatesCreatesAndReportsMissing() {
+        val store = createStore(initialSeedNotes = fixtureNotes())
+        val created = store.createNote(
+            initialTitle = "Budget",
+            initialBody = "Confidential account number 998877",
+            openInEditor = true,
+        )
+        val snapshot = NotesContextBuilder.fromState(store.uiState.value)
+        val wireJson = snapshot.toBoundedSnapshotJson()
+        assertEquals("notes", snapshot.view)
+        assertEquals("editor", snapshot.screen)
+        assertEquals(created, snapshot.focusedEntityId)
+        assertEquals("Budget", snapshot.summary)
+        assertFalse(wireJson.contains("998877"))
+
+        val replies = mutableListOf<Pair<Boolean, String?>>()
+        val openExisting = VerifiedAgentOpen(
+            uri = "heir://notes/note/note-packing",
+            claimId = "n-1",
+            ticket = 1,
+            nonce = "x-1",
+            payload = null,
+            replySink = AgentOpenReplySink { _, switched, _, err -> replies.add(switched to err) },
+        )
+        assertTrue(NotesAgentOpenHandler.apply(store, openExisting))
+        assertEquals("note-packing", store.uiState.value.editingNoteId)
+        assertEquals(true to null, replies.last())
+
+        val countBeforeTitleParam = store.uiState.value.notes.size
+        val openExistingWithTitleParam = VerifiedAgentOpen(
+            uri = "heir://notes/note/note-packing?title=Ignored",
+            claimId = "n-1b",
+            ticket = 1,
+            nonce = "x-1b",
+            payload = null,
+            replySink = AgentOpenReplySink { _, switched, _, err -> replies.add(switched to err) },
+        )
+        assertTrue(NotesAgentOpenHandler.apply(store, openExistingWithTitleParam))
+        assertEquals("note-packing", store.uiState.value.editingNoteId)
+        assertEquals(countBeforeTitleParam, store.uiState.value.notes.size)
+        assertEquals(true to null, replies.last())
+
+        val openListWithTitleParam = VerifiedAgentOpen(
+            uri = "heir://notes/list?title=Ignored",
+            claimId = "n-1c",
+            ticket = 1,
+            nonce = "x-1c",
+            payload = null,
+            replySink = AgentOpenReplySink { _, switched, _, err -> replies.add(switched to err) },
+        )
+        assertTrue(NotesAgentOpenHandler.apply(store, openListWithTitleParam))
+        assertNull(store.uiState.value.editingNoteId)
+        assertEquals(countBeforeTitleParam, store.uiState.value.notes.size)
+        assertEquals(true to null, replies.last())
+
+        val openNew = VerifiedAgentOpen(
+            uri = "heir://native_notes/new?title=Grocery+List",
+            claimId = "n-2",
+            ticket = 2,
+            nonce = "x-2",
+            payload = """{"body":"Oat milk"}""",
+            replySink = AgentOpenReplySink { _, switched, _, err -> replies.add(switched to err) },
+        )
+        assertTrue(NotesAgentOpenHandler.apply(store, openNew))
+        assertEquals("Grocery List", store.uiState.value.editingNote?.title)
+        assertEquals("Oat milk", store.uiState.value.editingNote?.body)
+
+        val openMissing = VerifiedAgentOpen(
+            uri = "heir://notes/note/does-not-exist",
+            claimId = "n-3",
+            ticket = 3,
+            nonce = "x-3",
+            payload = null,
+            replySink = AgentOpenReplySink { _, switched, _, err -> replies.add(switched to err) },
+        )
+        assertFalse(NotesAgentOpenHandler.apply(store, openMissing))
+        assertEquals(false to "NotFound", replies.last())
+    }
+
+    @Test
+    fun shareFormatterFormatsTitleBodyAndChecklistMarkers() {
+        val note = NoteEntry(
+            id = "n-share",
+            title = "Trip Prep",
+            body = "Leave by 6 AM.",
+            checklist = listOf(
+                ChecklistItem("i1", "Passport", checked = true),
+                ChecklistItem("i2", "Charger", checked = false),
+                ChecklistItem("i3", "   ", checked = false),
+            ),
+            updatedEpochSec = 10L,
+            editedLabel = "Now",
+        )
+        assertEquals(
+            "Trip Prep\n\nLeave by 6 AM.\n\n[x] Passport\n[ ] Charger",
+            NotesShareFormatter.format(note),
+        )
+    }
+
+    @Test
+    fun deleteSupportsSingleStepUndoAndClearCompletedPersistsCleanly() {
+        val persistence = InMemoryNotesPersistence()
+        val store = createStore(persistence = persistence, initialSeedNotes = fixtureNotes())
+        val initialCount = store.uiState.value.notes.size
+
+        store.deleteNote("note-groceries")
+        assertEquals(initialCount - 1, store.uiState.value.notes.size)
+        assertNull(store.uiState.value.notes.firstOrNull { it.id == "note-groceries" })
+        assertEquals("note-groceries", store.uiState.value.recentlyDeletedNote?.id)
+        assertFalse(persistence.loadAll().any { it.id == "note-groceries" })
+
+        store.undoDelete()
+        assertEquals(initialCount, store.uiState.value.notes.size)
+        assertNull(store.uiState.value.recentlyDeletedNote)
+        assertTrue(persistence.loadAll().any { it.id == "note-groceries" })
+
+        store.clearCompletedChecklistItems("note-groceries")
+        val cleaned = store.uiState.value.notes.first { it.id == "note-groceries" }
+        assertTrue(cleaned.checkedItems.isEmpty())
+        assertEquals(4, cleaned.uncheckedItems.size)
+        val persisted = persistence.loadAll().first { it.id == "note-groceries" }
+        assertTrue(persisted.checkedItems.isEmpty())
+        assertEquals(4, persisted.uncheckedItems.size)
+    }
+
+    @Test
+    fun closingBlankChecklistNoteDiscardsEmptyNoteAndAskHeirFailureResetsLoading() = runTest {
+        val persistence = InMemoryNotesPersistence()
+        val throwingTransport = object : HeirAgentTransport {
+            override val connectionState: StateFlow<AgentConnectionState> =
+                MutableStateFlow(AgentConnectionState())
+            override fun connect() = Unit
+            override fun disconnect() = Unit
+            override suspend fun refreshRuntimeStatus() = Unit
+            override suspend fun sendAssistantPrompt(prompt: String, threadId: String?): AssistantAgentReply {
+                throw IllegalStateException("unavailable")
+            }
+            override suspend fun lookupCallerOrVoicemail(phoneNumber: String, displayName: String?): CallAgentInsight? = null
+            override suspend fun analyzeNote(title: String, body: String, uncheckedItems: List<String>): NoteAgentAnalysis {
+                throw IllegalStateException("broker failure")
+            }
+        }
+        val store = NotesStore(throwingTransport, persistence, initialSeedNotes = fixtureNotes())
+
+        val blankChecklistId = store.createNote()
+        store.addToChecklist(blankChecklistId)
+        assertEquals(1, store.uiState.value.editingNote!!.checklist.size)
+        store.closeEditor()
+        assertNull(store.uiState.value.notes.firstOrNull { it.id == blankChecklistId })
+        assertFalse(persistence.loadAll().any { it.id == blankChecklistId })
+
+        store.openNote("note-packing")
+        store.askHeirAboutNote("note-packing")
+        assertFalse(store.uiState.value.isAskingHeir)
+        assertNull(store.uiState.value.heirAnalysis)
+    }
+
+    @Test
+    fun notesIntentParserHandlesCreateNoteRoleIntentStylusExtraAndShareText() {
+        val bareCreateNote = requireNotNull(
+            NotesIntentParser.parse(
+                action = NotesIntentParser.ACTION_CREATE_NOTE,
+                mimeType = null,
+                subjectExtra = null,
+                textExtra = null,
+                createTitleExtra = null,
+                createBodyExtra = null,
+                useStylusMode = true,
+            ),
+        )
+        assertEquals("", bareCreateNote.title)
+        assertEquals("", bareCreateNote.body)
+        assertTrue(bareCreateNote.openInEditor)
+        assertTrue(bareCreateNote.useStylusMode)
+
+        val prefilledCreateNote = requireNotNull(
+            NotesIntentParser.parse(
+                action = NotesIntentParser.ACTION_CREATE_NOTE,
+                mimeType = "text/plain",
+                subjectExtra = "Quick Idea",
+                textExtra = "Sketch widget layout",
+                createTitleExtra = null,
+                createBodyExtra = null,
+                useStylusMode = false,
+            ),
+        )
+        assertEquals("Quick Idea", prefilledCreateNote.title)
+        assertEquals("Sketch widget layout", prefilledCreateNote.body)
+        assertTrue(prefilledCreateNote.openInEditor)
+        assertFalse(prefilledCreateNote.useStylusMode)
+
+        val store = createStore()
+        val createdId = store.createNote(
+            initialTitle = prefilledCreateNote.title,
+            initialBody = prefilledCreateNote.body,
+            openInEditor = prefilledCreateNote.openInEditor,
+        )
+        assertEquals(createdId, store.uiState.value.editingNoteId)
+        assertEquals("Quick Idea", store.uiState.value.editingNote?.title)
+        assertEquals("Sketch widget layout", store.uiState.value.editingNote?.body)
+
+        val plainShare = requireNotNull(
+            NotesIntentParser.parse(
+                action = NotesIntentParser.ACTION_SEND,
+                mimeType = "text/plain",
+                subjectExtra = "Excerpt",
+                textExtra = "Body line",
+                createTitleExtra = null,
+                createBodyExtra = null,
+            ),
+        )
+        assertEquals("Excerpt", plainShare.title)
+        assertEquals("Body line", plainShare.body)
+        assertTrue(plainShare.openInEditor)
+
+        val backgroundCreate = requireNotNull(
+            NotesIntentParser.parse(
+                action = "android.intent.action.MAIN",
+                mimeType = null,
+                subjectExtra = null,
+                textExtra = null,
+                createTitleExtra = "Saved",
+                createBodyExtra = "Quietly",
+            ),
+        )
+        assertEquals("Saved", backgroundCreate.title)
+        assertEquals("Quietly", backgroundCreate.body)
+        assertFalse(backgroundCreate.openInEditor)
+
+        assertNull(
+            NotesIntentParser.parse(
+                action = "android.intent.action.MAIN",
+                mimeType = null,
+                subjectExtra = null,
+                textExtra = null,
+                createTitleExtra = null,
+                createBodyExtra = null,
+            ),
+        )
+    }
+}

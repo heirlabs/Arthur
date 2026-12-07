@@ -1,0 +1,2061 @@
+package es.heir.phone.localllm;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.lang.reflect.Method;
+import java.net.ProtocolFamily;
+import java.net.SocketAddress;
+import java.nio.channels.Channels;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.Test;
+
+/** Pure-JVM unit tests covering catalog hardware fit, chat templates, resumable SHA-256 downloads, and UDS inference. */
+public final class HeirLocalLlmTest {
+    @Test public void catalogPinsApacheAndMitModelsWithAccurateDeviceFit() throws Exception {
+        assertEquals(4, HeirLocalLlmCatalog.all().size());
+        HeirLocalLlmCatalog.ModelEntry gemma2b = HeirLocalLlmCatalog.byId("gemma-4-e2b-it-q4");
+        HeirLocalLlmCatalog.ModelEntry qwen4b = HeirLocalLlmCatalog.byId("qwen3.5-4b-q4");
+        HeirLocalLlmCatalog.ModelEntry gemma4b = HeirLocalLlmCatalog.byId("gemma-4-e4b-it-q2xl");
+        HeirLocalLlmCatalog.ModelEntry bge = HeirLocalLlmCatalog.byId("bge-small-en-v1.5");
+        assertNotNull(gemma2b);
+        assertNotNull(qwen4b);
+        assertNotNull(gemma4b);
+        assertNotNull(bge);
+        assertTrue(gemma2b.recommended());
+        assertEquals("Apache-2.0", gemma2b.license());
+        assertEquals("Apache-2.0", qwen4b.license());
+        assertEquals("Apache-2.0", gemma4b.license());
+        assertEquals(2, gemma2b.optionalArtifacts().size());
+
+        HeirLocalLlmCatalog.DeviceFit pixel10aFit = HeirLocalLlmCatalog.deviceFit(gemma2b, 7326L, 100_000L);
+        assertTrue(pixel10aFit.fits());
+        assertEquals("standard", pixel10aFit.ramTier());
+        assertEquals(8192, pixel10aFit.recommendedContextTokens());
+
+        HeirLocalLlmCatalog.DeviceFit constrained4b = HeirLocalLlmCatalog.deviceFit(gemma4b, 5800L, 100_000L);
+        assertFalse(constrained4b.fits());
+        assertFalse(constrained4b.fitsRam());
+        assertTrue(constrained4b.fitsDisk());
+
+        HeirLocalLlmCatalog.DeviceFit lowDisk = HeirLocalLlmCatalog.deviceFit(gemma2b, 8192L, 1024L);
+        assertFalse(lowDisk.fits());
+        assertTrue(lowDisk.fitsRam());
+        assertFalse(lowDisk.fitsDisk());
+
+        JSONObject json = HeirLocalLlmCatalog.catalogJson(7326L, 100_000L);
+        assertEquals(HeirLocalLlmCatalog.DEFAULT_MODEL_ID, json.getString("defaultModelId"));
+        assertEquals(4, json.getJSONArray("models").length());
+    }
+
+    @Test public void gemma4AndQwen35TemplatesRoundTripToolCalls() throws Exception {
+        JSONObject params = new JSONObject()
+            .put("type", "object")
+            .put("properties", new JSONObject().put("nodeId", new JSONObject().put("type", "string")));
+        List<HeirLocalChatTemplate.ToolSpec> tools = List.of(
+            new HeirLocalChatTemplate.ToolSpec("DEVICE_CONTROL", "Tap or type inside the active app", params)
+        );
+        List<HeirLocalChatTemplate.ChatMessage> messages = List.of(
+            HeirLocalChatTemplate.ChatMessage.of("system", "You are Heir."),
+            HeirLocalChatTemplate.ChatMessage.of("user", "Click More information in Firefox.")
+        );
+
+        String gemmaPrompt = HeirLocalChatTemplate.formatPrompt("gemma4", messages, tools);
+        assertTrue(gemmaPrompt.contains("<start_of_turn>system"));
+        assertTrue(gemmaPrompt.contains("declaration:DEVICE_CONTROL"));
+        assertTrue(gemmaPrompt.endsWith("<start_of_turn>model\n"));
+
+        String gemmaRaw = "<|thought>Plan the tap<thought|>"
+            + "<|tool_call>call:DEVICE_CONTROL{\"op\":{\"type\":\"ui_click\",\"nodeId\":\"w1_n0\"}}<tool_call|><end_of_turn>";
+        HeirLocalChatTemplate.ParsedCompletion gemmaParsed = HeirLocalChatTemplate.parseOutput("gemma4", gemmaRaw, 42, 18);
+        assertEquals("", gemmaParsed.text());
+        assertEquals("tool_calls", gemmaParsed.finishReason());
+        assertEquals(1, gemmaParsed.toolCalls().size());
+        assertEquals("DEVICE_CONTROL", gemmaParsed.toolCalls().get(0).name());
+        assertEquals("ui_click", gemmaParsed.toolCalls().get(0).arguments().getJSONObject("op").getString("type"));
+        assertEquals(60, gemmaParsed.usage().totalTokens());
+
+        String gemmaDirectRaw = "<|call:VIEWS{view:<|\"|>notes<|\"|>}|>";
+        HeirLocalChatTemplate.ParsedCompletion directParsed = HeirLocalChatTemplate.parseOutput("gemma4", gemmaDirectRaw, 10, 6);
+        assertEquals(1, directParsed.toolCalls().size());
+        assertEquals("VIEWS", directParsed.toolCalls().get(0).name());
+        assertEquals("notes", directParsed.toolCalls().get(0).arguments().getString("view"));
+
+        String qwenPrompt = HeirLocalChatTemplate.formatPrompt("qwen35", messages, tools);
+        assertTrue(qwenPrompt.contains("<|im_start|>system"));
+        assertTrue(qwenPrompt.contains("<tools>"));
+        assertTrue(qwenPrompt.endsWith("<|im_start|>assistant\n"));
+
+        String qwenRaw = "<think>Checking tool</think>\n<tool_call>\n{\"name\":\"DEVICE_CONTROL\",\"arguments\":{\"op\":{\"type\":\"ui_scroll\",\"direction\":\"down\"}}}\n</tool_call><|im_end|>";
+        HeirLocalChatTemplate.ParsedCompletion qwenParsed = HeirLocalChatTemplate.parseOutput("qwen35", qwenRaw, 50, 22);
+        assertEquals("", qwenParsed.text());
+        assertEquals("tool_calls", qwenParsed.finishReason());
+        assertEquals(1, qwenParsed.toolCalls().size());
+        assertEquals("down", qwenParsed.toolCalls().get(0).arguments().getJSONObject("op").getString("direction"));
+
+        JSONObject openAi = qwenParsed.toOpenAiJson("qwen3.5-4b-q4");
+        assertEquals("tool_calls", openAi.getJSONArray("choices").getJSONObject(0).getString("finish_reason"));
+    }
+
+    @Test public void modelManagerSupportsResumableRangeSha256MeteredGuardAndTrimMemory() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-mgr-");
+        byte[] payload = "GGUF-LOCAL-GEMMA-4-TEST-WEIGHTS-0123456789ABCDEF".repeat(64).getBytes(StandardCharsets.UTF_8);
+        String expectedSha = sha256(payload);
+        AtomicBoolean metered = new AtomicBoolean(true);
+        AtomicBoolean releaseCalled = new AtomicBoolean(false);
+        AtomicInteger rangeRequests = new AtomicInteger(0);
+
+        HeirLocalModelManager.HttpRangeTransport transport = (url, resumeFrom) -> {
+            if (resumeFrom > 0L) rangeRequests.incrementAndGet();
+            int start = (int) Math.min(resumeFrom, payload.length);
+            byte[] slice = Arrays.copyOfRange(payload, start, payload.length);
+            int status = resumeFrom > 0L ? 206 : 200;
+            return new HeirLocalModelManager.HttpRangeTransport.Response() {
+                @Override public int statusCode() { return status; }
+                @Override public long contentLength() { return slice.length; }
+                @Override public InputStream stream() { return new ByteArrayInputStream(slice); }
+                @Override public void close() {}
+            };
+        };
+
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            tempDir.toFile(),
+            metered::get,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 7326L; }
+                @Override public long freeDiskMb() { return 50_000L; }
+            },
+            transport
+        );
+        manager.setMemoryReleaseHook(() -> {
+            releaseCalled.set(true);
+            return true;
+        });
+
+        HeirLocalLlmCatalog.ModelEntry entry = HeirLocalLlmCatalog.defaultChatModel();
+        try {
+            manager.downloadBlockingForTest(entry, "https://example.invalid/model.gguf", payload.length, expectedSha, false, null);
+            fail("Expected metered network refusal");
+        } catch (HeirLocalModelManager.ModelRefusedException expected) {
+            assertEquals(HeirLocalModelManager.ERROR_METERED_NETWORK, expected.code);
+        }
+
+        metered.set(false);
+        File partial = manager.partialFile(entry);
+        assertTrue(partial.getParentFile().mkdirs());
+        Files.write(partial.toPath(), Arrays.copyOfRange(payload, 0, 128));
+
+        List<HeirLocalModelManager.DownloadProgress> directEvents = new ArrayList<>();
+        List<HeirLocalModelManager.DownloadProgress> subscribedEvents = new ArrayList<>();
+        AutoCloseable subscription = manager.subscribeProgress(subscribedEvents::add);
+        HeirLocalModelManager.DownloadProgress done = manager.downloadBlockingForTest(
+            entry,
+            "https://example.invalid/model.gguf",
+            payload.length,
+            expectedSha,
+            false,
+            directEvents::add
+        );
+        subscription.close();
+        assertEquals("installed", done.phase());
+        assertEquals(1, rangeRequests.get());
+        assertTrue(manager.modelFile(entry).isFile());
+        assertFalse(partial.exists());
+        assertFalse(directEvents.isEmpty());
+        assertEquals(directEvents.size(), subscribedEvents.size());
+        assertTrue(directEvents.stream().anyMatch(p -> "downloading".equals(p.phase())));
+        assertTrue(directEvents.stream().anyMatch(p -> "verifying".equals(p.phase())));
+        assertTrue(directEvents.stream().anyMatch(p -> "installed".equals(p.phase()) && p.percent() == 100));
+        JSONObject lastProgressJson = subscribedEvents.get(subscribedEvents.size() - 1).toJson();
+        assertEquals(entry.id(), lastProgressJson.getString("modelId"));
+        assertEquals(payload.length, lastProgressJson.getLong("downloadedBytes"));
+        assertEquals(payload.length, lastProgressJson.getLong("totalBytes"));
+        assertEquals(100, lastProgressJson.getInt("percent"));
+        assertEquals("installed", lastProgressJson.getString("phase"));
+
+        int eventsBeforeTampered = subscribedEvents.size();
+        HeirLocalModelManager.DownloadProgress tampered = manager.downloadBlockingForTest(
+            HeirLocalLlmCatalog.byId("qwen3.5-4b-q4"),
+            "https://example.invalid/tampered.gguf",
+            payload.length,
+            "0".repeat(64),
+            false,
+            null
+        );
+        assertEquals("failed", tampered.phase());
+        assertEquals("DIGEST_MISMATCH", tampered.error());
+        assertEquals(eventsBeforeTampered, subscribedEvents.size());
+        assertFalse(manager.modelFile(HeirLocalLlmCatalog.byId("qwen3.5-4b-q4")).exists());
+
+        assertTrue(manager.onTrimMemory(40));
+        assertTrue(releaseCalled.get());
+        manager.setMode("local", entry.id());
+        assertEquals("local", manager.mode());
+        manager.delete(entry.id());
+        assertFalse(manager.modelFile(entry).exists());
+    }
+
+    @Test public void inferenceHostStreamsOverPrivateUnixDomainSocketAndEvictsOnTrim() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-uds-");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            tempDir.resolve("models").toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 8192L; }
+                @Override public long freeDiskMb() { return 50_000L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("No network in offline UDS test"); }
+        );
+
+        AtomicInteger closedContexts = new AtomicInteger(0);
+        HeirLocalInferenceHost.NativeLlmEngine fakeEngine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            private int step;
+            private final List<String> pieces = List.of(
+                "Opening ",
+                "Firefox ",
+                "<|tool_call>call:DEVICE_CONTROL{\"op\":{\"type\":\"ui_click\",\"nodeId\":\"w1_n0\"}}<tool_call|>",
+                "<end_of_turn>"
+            );
+
+            @Override public boolean isAvailable() { return true; }
+            @Override public long openContext(String bundleDir) { return 101L; }
+            @Override public void closeContext(long contextHandle) { closedContexts.incrementAndGet(); }
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 1, 2, 3, 4 }; }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                step = 0;
+                return 202L;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {}
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                if (step >= pieces.size()) return "{\"text\":\"\",\"done\":true,\"nout\":0}";
+                String text = pieces.get(step++);
+                boolean done = step >= pieces.size();
+                try {
+                    return new JSONObject().put("text", text).put("done", done).put("nout", 2).toString();
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            @Override public void resetStream(long streamHandle) {}
+            @Override public void closeStream(long streamHandle) {}
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, fakeEngine, hostUnixSocketServerFactory());
+        host.start();
+        try {
+            assertEquals("rw-------", Files.getPosixFilePermissions(socketPath).toString().length() > 0
+                ? java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(socketPath))
+                : "");
+            try (SocketChannel client = openHostUnixClient(socketPath)) {
+                BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(client), StandardCharsets.UTF_8));
+                BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(client), StandardCharsets.UTF_8));
+
+                JSONObject request = new JSONObject()
+                    .put("id", "req-1")
+                    .put("op", "generate_stream")
+                    .put("modelId", HeirLocalLlmCatalog.DEFAULT_MODEL_ID)
+                    .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "Click Firefox")));
+                out.write(request.toString());
+                out.write('\n');
+                out.flush();
+
+                List<String> deltas = new ArrayList<>();
+                JSONObject done = null;
+                String line;
+                while ((line = in.readLine()) != null) {
+                    JSONObject frame = new JSONObject(line);
+                    if ("delta".equals(frame.optString("event"))) {
+                        deltas.add(frame.getString("text"));
+                    } else if ("done".equals(frame.optString("event"))) {
+                        done = frame;
+                        break;
+                    }
+                }
+                assertNotNull(done);
+                assertTrue(done.getBoolean("ok"));
+                assertFalse(deltas.isEmpty());
+                assertEquals("tool_calls", done.getString("finishReason"));
+                assertEquals(1, done.getJSONArray("toolCalls").length());
+                assertEquals("DEVICE_CONTROL", done.getJSONArray("toolCalls").getJSONObject(0).getString("name"));
+            }
+
+            assertTrue(host.onTrimMemory(80));
+            assertEquals(1, closedContexts.get());
+        } finally {
+            host.stop();
+        }
+    }
+
+    @Test public void inferenceHostSupportsMtpVisionAndIsolatedEmbeddingsWithoutEvictingTextContext() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-multimodal-");
+        Path modelsDir = tempDir.resolve("models");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalLlmCatalog.ModelEntry gemma = HeirLocalLlmCatalog.defaultChatModel();
+        HeirLocalLlmCatalog.Artifact mtp = gemma.optionalArtifacts().get(0);
+        HeirLocalLlmCatalog.Artifact vision = gemma.optionalArtifacts().get(1);
+
+        Path gemmaDir = modelsDir.resolve(gemma.id());
+        Files.createDirectories(gemmaDir.resolve("mtp"));
+        Files.createDirectories(gemmaDir.resolve("vision"));
+        Files.write(gemmaDir.resolve(mtp.relativePath()), new byte[] { 1, 2, 3, 4 });
+        Files.write(gemmaDir.resolve(vision.relativePath()), new byte[] { 5, 6, 7, 8 });
+
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            modelsDir.toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 7326L; }
+                @Override public long freeDiskMb() { return 100_000L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+
+        List<String> openedBundles = new ArrayList<>();
+        List<String> seenDrafters = new ArrayList<>();
+        List<String> seenMmprojs = new ArrayList<>();
+        AtomicInteger closedContexts = new AtomicInteger(0);
+
+        HeirLocalInferenceHost.NativeLlmEngine fakeEngine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            private long nextHandle = 100L;
+            @Override public boolean isAvailable() { return true; }
+            @Override public boolean isVisionAvailable() { return true; }
+            @Override public boolean isEmbedAvailable() { return true; }
+            @Override public long openContext(String bundleDir) {
+                openedBundles.add(bundleDir);
+                return ++nextHandle;
+            }
+            @Override public void closeContext(long contextHandle) { closedContexts.incrementAndGet(); }
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 10, 20 }; }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                seenDrafters.add(drafterPath);
+                return 501L;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {}
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                return "{\"text\":\"Ready<end_of_turn>\",\"done\":true,\"nout\":1}";
+            }
+            @Override public void resetStream(long streamHandle) {}
+            @Override public void closeStream(long streamHandle) {}
+            @Override public String describeImage(long contextHandle, byte[] imageBytes, String mmprojPath, String prompt) {
+                seenMmprojs.add(mmprojPath);
+                return "A Pixel 10a home screen (" + imageBytes.length + " bytes)";
+            }
+            @Override public float[] embed(long contextHandle, byte[] textUtf8, int pooling) {
+                assertEquals(HeirLocalInferenceHost.POOLING_CLS, pooling);
+                return new float[] { 0.25f, -0.5f, 0.75f };
+            }
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, fakeEngine, hostUnixSocketServerFactory());
+        host.start();
+        try {
+            try (SocketChannel client = openHostUnixClient(socketPath)) {
+                BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(client), StandardCharsets.UTF_8));
+                BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(client), StandardCharsets.UTF_8));
+
+                out.write(new JSONObject()
+                    .put("id", "gen-1")
+                    .put("op", "generate")
+                    .put("modelId", gemma.id())
+                    .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "Hi")))
+                    .toString());
+                out.write('\n');
+                out.flush();
+                JSONObject genResp = new JSONObject(in.readLine());
+                assertTrue(genResp.getBoolean("ok"));
+                assertTrue(genResp.getBoolean("mtpActive"));
+                assertEquals("Ready", genResp.getString("text"));
+                assertEquals(1, seenDrafters.size());
+                assertTrue(seenDrafters.get(0).endsWith(mtp.relativePath()));
+
+                out.write(new JSONObject()
+                    .put("id", "vis-1")
+                    .put("op", "describe_image")
+                    .put("modelId", gemma.id())
+                    .put("imageBase64", java.util.Base64.getEncoder().encodeToString(new byte[] { 9, 8, 7 }))
+                    .put("prompt", "What is on screen?")
+                    .toString());
+                out.write('\n');
+                out.flush();
+                JSONObject visResp = new JSONObject(in.readLine());
+                assertTrue(visResp.getBoolean("ok"));
+                assertTrue(visResp.getString("text").contains("3 bytes"));
+                assertEquals(1, seenMmprojs.size());
+                assertTrue(seenMmprojs.get(0).endsWith(vision.relativePath()));
+
+                out.write(new JSONObject()
+                    .put("id", "emb-1")
+                    .put("op", "embed")
+                    .put("modelId", HeirLocalLlmCatalog.DEFAULT_EMBEDDING_ID)
+                    .put("text", "HEIR offline memory")
+                    .toString());
+                out.write('\n');
+                out.flush();
+                JSONObject embResp = new JSONObject(in.readLine());
+                assertTrue(embResp.getBoolean("ok"));
+                assertEquals(3, embResp.getInt("dimensions"));
+                assertEquals(3, embResp.getJSONArray("embedding").length());
+                assertEquals(0, closedContexts.get());
+                assertEquals(2, openedBundles.size());
+            }
+            assertTrue(host.onTrimMemory(80));
+            assertEquals(2, closedContexts.get());
+        } finally {
+            host.stop();
+        }
+    }
+
+    @Test public void modelManagerAdoptsPreStagedFlatAndBundleModelsOnFirstBoot() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-prestage-");
+        Path modelsDir = tempDir.resolve("models");
+        Files.createDirectories(modelsDir);
+
+        HeirLocalLlmCatalog.ModelEntry gemma = HeirLocalLlmCatalog.defaultChatModel();
+        HeirLocalLlmCatalog.Artifact mtp = gemma.optionalArtifacts().get(0);
+        HeirLocalLlmCatalog.Artifact vision = gemma.optionalArtifacts().get(1);
+        HeirLocalLlmCatalog.ModelEntry bge = HeirLocalLlmCatalog.byId(HeirLocalLlmCatalog.DEFAULT_EMBEDDING_ID);
+
+        createSparseFile(modelsDir.resolve(gemma.fileName()), gemma.sizeBytes());
+        createSparseFile(modelsDir.resolve(mtp.fileName()), mtp.sizeBytes());
+        createSparseFile(modelsDir.resolve(vision.fileName()), vision.sizeBytes());
+        createSparseFile(modelsDir.resolve(bge.fileName()), bge.sizeBytes());
+
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            modelsDir.toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 7326L; }
+                @Override public long freeDiskMb() { return 100_000L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline pre-stage test"); }
+        );
+
+        assertTrue(manager.isInstalled(gemma));
+        assertTrue(manager.isOptionalArtifactInstalled(gemma, mtp));
+        assertTrue(manager.isOptionalArtifactInstalled(gemma, vision));
+        assertTrue(manager.isInstalled(bge));
+        assertEquals(gemma.id(), manager.activeModelId());
+        assertEquals("ready", manager.activeStatus());
+
+        JSONObject status = manager.statusJson(true, "/tmp/local-llm.sock");
+        assertEquals("ready", status.getString("activeStatus"));
+        JSONObject gemmaStatus = status.getJSONArray("models").getJSONObject(0);
+        assertTrue(gemmaStatus.getBoolean("installed"));
+        assertTrue(gemmaStatus.getBoolean("active"));
+        assertEquals(2, gemmaStatus.getJSONArray("installedOptionalArtifacts").length());
+    }
+
+    @Test public void inferenceHostReusesPersistentStreamAcrossTurnsAndClosesOnUnloadOrSwitch() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-reuse-");
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            tempDir.resolve("models").toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 7326L; }
+                @Override public long freeDiskMb() { return 100_000L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline reuse test"); }
+        );
+
+        AtomicInteger openContexts = new AtomicInteger(0);
+        AtomicInteger closeContexts = new AtomicInteger(0);
+        AtomicInteger openStreams = new AtomicInteger(0);
+        AtomicInteger resetStreams = new AtomicInteger(0);
+        AtomicInteger closeStreams = new AtomicInteger(0);
+        List<String> closeOrder = new ArrayList<>();
+        AtomicBoolean allowReset = new AtomicBoolean(true);
+
+        HeirLocalInferenceHost.NativeLlmEngine fakeEngine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            private int turn;
+            @Override public boolean isAvailable() { return true; }
+            @Override public long openContext(String bundleDir) { return 100L + openContexts.incrementAndGet(); }
+            @Override public void closeContext(long contextHandle) {
+                closeOrder.add("context:" + contextHandle);
+                closeContexts.incrementAndGet();
+            }
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 1, 2, 3 }; }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                return 200L + openStreams.incrementAndGet();
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) { turn++; }
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                return "{\"text\":\"Turn " + turn + " ok<end_of_turn>\",\"done\":true,\"nout\":3}";
+            }
+            @Override public void resetStream(long streamHandle) { resetStreams.incrementAndGet(); }
+            @Override public boolean tryResetStream(long streamHandle) {
+                resetStreams.incrementAndGet();
+                return allowReset.get();
+            }
+            @Override public void closeStream(long streamHandle) {
+                closeOrder.add("stream:" + streamHandle);
+                closeStreams.incrementAndGet();
+            }
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(
+            tempDir.resolve("ipc/local-llm.sock"),
+            manager,
+            fakeEngine,
+            hostUnixSocketServerFactory()
+        );
+
+        List<HeirLocalChatTemplate.ChatMessage> msg = List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Hello"));
+        HeirLocalChatTemplate.ParsedCompletion first = host.generate(HeirLocalLlmCatalog.DEFAULT_MODEL_ID, msg, List.of(), 16, 0.2f, null);
+        assertEquals("Turn 1 ok", first.text());
+        assertTrue(host.lastGenerationMetrics().coldLoad());
+        assertEquals(1, openContexts.get());
+        assertEquals(1, openStreams.get());
+        assertEquals(0, resetStreams.get());
+        assertEquals(0, closeStreams.get());
+
+        HeirLocalChatTemplate.ParsedCompletion second = host.generate(HeirLocalLlmCatalog.DEFAULT_MODEL_ID, msg, List.of(), 32, 0.0f, null);
+        assertEquals("Turn 2 ok", second.text());
+        assertFalse(host.lastGenerationMetrics().coldLoad());
+        assertTrue(host.lastGenerationMetrics().tokensPerSecond() > 0.0d);
+        assertEquals(1, openContexts.get());
+        assertEquals(1, openStreams.get());
+        assertEquals(1, resetStreams.get());
+        assertEquals(0, closeStreams.get());
+
+        Thread.currentThread().interrupt();
+        try {
+            HeirLocalChatTemplate.ParsedCompletion interrupted = host.generate(HeirLocalLlmCatalog.DEFAULT_MODEL_ID, msg, List.of(), 0, 0.2f, null);
+            assertEquals("", interrupted.text());
+            assertEquals(1, openStreams.get());
+            assertEquals(2, resetStreams.get());
+        } finally {
+            assertTrue(Thread.interrupted());
+        }
+
+        allowReset.set(false);
+        HeirLocalChatTemplate.ParsedCompletion fallback = host.generate(HeirLocalLlmCatalog.DEFAULT_MODEL_ID, msg, List.of(), 32, 0.2f, null);
+        assertEquals("Turn 3 ok", fallback.text());
+        assertTrue(host.lastGenerationMetrics().coldLoad());
+        assertEquals(2, openStreams.get());
+        assertEquals(3, resetStreams.get());
+        assertEquals(1, closeStreams.get());
+
+        allowReset.set(true);
+        HeirLocalChatTemplate.ParsedCompletion switched = host.generate("qwen3.5-4b-q4", msg, List.of(), 32, 0.2f, null);
+        assertEquals("Turn 4 ok", switched.text());
+        assertEquals(2, openContexts.get());
+        assertEquals(3, openStreams.get());
+        assertEquals(2, closeStreams.get());
+        assertEquals(1, closeContexts.get());
+
+        closeOrder.clear();
+        host.unload();
+        assertEquals(3, closeStreams.get());
+        assertEquals(2, closeContexts.get());
+        assertEquals(List.of("stream:203", "context:102"), closeOrder);
+    }
+
+    @Test public void inferenceHostBypassesMtpForLongPromptsAndReusesPlainStream() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-mtp-guard-");
+        Path modelsDir = tempDir.resolve("models");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalLlmCatalog.ModelEntry gemma = HeirLocalLlmCatalog.defaultChatModel();
+        HeirLocalLlmCatalog.Artifact mtp = gemma.optionalArtifacts().get(0);
+        Path gemmaDir = modelsDir.resolve(gemma.id());
+        Files.createDirectories(gemmaDir.resolve("mtp"));
+        Files.write(gemmaDir.resolve(mtp.relativePath()), new byte[] { 1, 2, 3, 4 });
+
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            modelsDir.toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 7326L; }
+                @Override public long freeDiskMb() { return 100_000L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline MTP guard test"); }
+        );
+
+        AtomicInteger openStreams = new AtomicInteger(0);
+        AtomicInteger resetStreams = new AtomicInteger(0);
+        AtomicInteger closeStreams = new AtomicInteger(0);
+        AtomicInteger forcedTokenCount = new AtomicInteger(0);
+        List<String> seenDrafters = new ArrayList<>();
+        java.util.Map<Long, Boolean> streamUsesMtp = new java.util.HashMap<>();
+
+        HeirLocalInferenceHost.NativeLlmEngine fakeEngine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            @Override public boolean isAvailable() { return true; }
+            @Override public long openContext(String bundleDir) { return 301L; }
+            @Override public void closeContext(long contextHandle) {}
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) {
+                int override = forcedTokenCount.get();
+                int count = override > 0 ? override : Math.max(1, promptUtf8.length / 3);
+                int[] tokens = new int[count];
+                Arrays.fill(tokens, 7);
+                return tokens;
+            }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                seenDrafters.add(drafterPath);
+                long handle = 400L + openStreams.incrementAndGet();
+                streamUsesMtp.put(handle, drafterPath != null && !drafterPath.isEmpty());
+                return handle;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {
+                if (Boolean.TRUE.equals(streamUsesMtp.get(streamHandle)) && tokens.length > 512) {
+                    throw new AssertionError("MTP prefill exceeded 512-token native batch limit: " + tokens.length);
+                }
+            }
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                return "{\"text\":\"Safe reply<end_of_turn>\",\"done\":true,\"nout\":2}";
+            }
+            @Override public void resetStream(long streamHandle) { resetStreams.incrementAndGet(); }
+            @Override public boolean tryResetStream(long streamHandle) {
+                resetStreams.incrementAndGet();
+                return true;
+            }
+            @Override public void closeStream(long streamHandle) { closeStreams.incrementAndGet(); }
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, fakeEngine, hostUnixSocketServerFactory());
+        host.start();
+        try (SocketChannel client = openHostUnixClient(socketPath)) {
+            BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(client), StandardCharsets.UTF_8));
+            BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(client), StandardCharsets.UTF_8));
+
+            out.write(new JSONObject()
+                .put("id", "short-1")
+                .put("op", "generate")
+                .put("modelId", gemma.id())
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "Hello Heir")))
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject shortResp = new JSONObject(in.readLine());
+            assertTrue(shortResp.getBoolean("ok"));
+            assertTrue(shortResp.getBoolean("mtpActive"));
+            assertTrue(host.lastGenerationMetrics().mtpActive());
+            assertEquals(1, openStreams.get());
+            assertTrue(seenDrafters.get(0).endsWith(mtp.relativePath()));
+
+            String longPlannerPrompt = "You are Heir, an on-device assistant. " + "planner context step ".repeat(115);
+            assertTrue(longPlannerPrompt.length() >= 2400);
+            out.write(new JSONObject()
+                .put("id", "long-1")
+                .put("op", "generate")
+                .put("modelId", gemma.id())
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", longPlannerPrompt)))
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject longFirst = new JSONObject(in.readLine());
+            assertTrue(longFirst.getBoolean("ok"));
+            assertFalse(longFirst.getBoolean("mtpActive"));
+            assertFalse(host.lastGenerationMetrics().mtpActive());
+            assertTrue(host.lastGenerationMetrics().promptTokens() > HeirLocalInferenceHost.MTP_MAX_SAFE_PROMPT_TOKENS);
+            assertEquals(2, openStreams.get());
+            assertEquals(1, closeStreams.get());
+            assertEquals("", seenDrafters.get(1));
+
+            out.write(new JSONObject().put("id", "status-1").put("op", "status").toString());
+            out.write('\n');
+            out.flush();
+            JSONObject statusResp = new JSONObject(in.readLine());
+            assertTrue(statusResp.getBoolean("ok"));
+            assertFalse(statusResp.getBoolean("mtpActive"));
+
+            out.write(new JSONObject()
+                .put("id", "long-2")
+                .put("op", "generate")
+                .put("modelId", gemma.id())
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", longPlannerPrompt + " turn 2")))
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject longSecond = new JSONObject(in.readLine());
+            assertTrue(longSecond.getBoolean("ok"));
+            assertFalse(longSecond.getBoolean("mtpActive"));
+            assertFalse(longSecond.getBoolean("coldLoad"));
+            assertEquals(2, openStreams.get());
+            assertEquals(1, resetStreams.get());
+            assertEquals(1, closeStreams.get());
+
+            forcedTokenCount.set(HeirLocalInferenceHost.MTP_MAX_SAFE_PROMPT_TOKENS);
+            HeirLocalChatTemplate.ParsedCompletion exactLimit = host.generate(
+                gemma.id(),
+                List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Boundary 500")),
+                List.of(),
+                32,
+                0.0f,
+                null
+            );
+            assertEquals("Safe reply", exactLimit.text());
+            assertTrue(host.lastGenerationMetrics().mtpActive());
+            assertEquals(3, openStreams.get());
+            assertTrue(seenDrafters.get(2).endsWith(mtp.relativePath()));
+
+            forcedTokenCount.set(HeirLocalInferenceHost.MTP_MAX_SAFE_PROMPT_TOKENS + 1);
+            HeirLocalChatTemplate.ParsedCompletion overLimit = host.generate(
+                gemma.id(),
+                List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Boundary 501")),
+                List.of(),
+                32,
+                0.0f,
+                null
+            );
+            assertEquals("Safe reply", overLimit.text());
+            assertFalse(host.lastGenerationMetrics().mtpActive());
+            assertEquals(4, openStreams.get());
+            assertEquals("", seenDrafters.get(3));
+        } finally {
+            host.stop();
+        }
+    }
+
+    @Test public void inferenceHostServesStatusAndIdempotentLoadWithoutBlockingDuringGeneration() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-llm-lock-");
+        Path modelsDir = tempDir.resolve("models");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalLlmCatalog.ModelEntry gemma = HeirLocalLlmCatalog.defaultChatModel();
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            modelsDir.toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 7326L; }
+                @Override public long freeDiskMb() { return 100_000L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+        Path modelFile = manager.modelFile(gemma).toPath();
+        Files.createDirectories(modelFile.getParent());
+        createSparseFile(modelFile, gemma.sizeBytes());
+
+        CountDownLatch inDecode = new CountDownLatch(1);
+        CountDownLatch releaseDecode = new CountDownLatch(1);
+        AtomicInteger openContexts = new AtomicInteger(0);
+        HeirLocalInferenceHost.NativeLlmEngine slowEngine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            private int step;
+            @Override public boolean isAvailable() { return true; }
+            @Override public long openContext(String bundleDir) {
+                openContexts.incrementAndGet();
+                return 301L;
+            }
+            @Override public void closeContext(long contextHandle) {}
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 1, 2, 3 }; }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                step = 0;
+                return 401L;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) { step = 0; }
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                if (step++ == 0) {
+                    inDecode.countDown();
+                    try {
+                        assertTrue(releaseDecode.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return "{\"text\":\"1517<end_of_turn>\",\"done\":true,\"nout\":2}";
+                }
+                return "{\"text\":\"\",\"done\":true,\"nout\":0}";
+            }
+            @Override public void resetStream(long streamHandle) {}
+            @Override public void closeStream(long streamHandle) {}
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, slowEngine, hostUnixSocketServerFactory());
+        host.start();
+        ExecutorService exec = Executors.newSingleThreadExecutor();
+        try {
+            Future<JSONObject> generateFuture = exec.submit(() -> {
+                try (SocketChannel client = openHostUnixClient(socketPath)) {
+                    BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(client), StandardCharsets.UTF_8));
+                    BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(client), StandardCharsets.UTF_8));
+                    out.write(new JSONObject()
+                        .put("id", "gen-1")
+                        .put("op", "generate_stream")
+                        .put("modelId", gemma.id())
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "37 * 41")))
+                        .toString());
+                    out.write('\n');
+                    out.flush();
+                    String line;
+                    while ((line = in.readLine()) != null) {
+                        JSONObject frame = new JSONObject(line);
+                        if ("done".equals(frame.optString("event"))) {
+                            return frame;
+                        }
+                    }
+                    return null;
+                }
+            });
+
+            assertTrue(inDecode.await(5, TimeUnit.SECONDS));
+            assertTrue(host.isGenerating());
+
+            try (SocketChannel probe = openHostUnixClient(socketPath)) {
+                BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(probe), StandardCharsets.UTF_8));
+                BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(probe), StandardCharsets.UTF_8));
+
+                out.write(new JSONObject().put("id", "status-mid").put("op", "status").toString());
+                out.write('\n');
+                out.flush();
+                JSONObject statusMid = new JSONObject(in.readLine());
+                assertTrue(statusMid.getBoolean("ok"));
+                assertTrue(statusMid.getBoolean("generating"));
+                assertEquals(gemma.id(), statusMid.getString("loadedModelId"));
+
+                out.write(new JSONObject().put("id", "load-mid").put("op", "load").put("modelId", gemma.id()).toString());
+                out.write('\n');
+                out.flush();
+                JSONObject loadMid = new JSONObject(in.readLine());
+                assertTrue(loadMid.getBoolean("ok"));
+                assertTrue(loadMid.getBoolean("loaded"));
+                assertEquals(gemma.id(), loadMid.getString("modelId"));
+                assertEquals(1, openContexts.get());
+            }
+
+            releaseDecode.countDown();
+            JSONObject done = generateFuture.get(5, TimeUnit.SECONDS);
+            assertNotNull(done);
+            assertTrue(done.getBoolean("ok"));
+            assertEquals("1517", done.getString("text"));
+            assertFalse(host.isGenerating());
+
+            try (SocketChannel probeAfter = openHostUnixClient(socketPath)) {
+                BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(probeAfter), StandardCharsets.UTF_8));
+                BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(probeAfter), StandardCharsets.UTF_8));
+                out.write(new JSONObject().put("id", "status-after").put("op", "status").toString());
+                out.write('\n');
+                out.flush();
+                JSONObject statusAfter = new JSONObject(in.readLine());
+                assertTrue(statusAfter.getBoolean("ok"));
+                assertFalse(statusAfter.getBoolean("generating"));
+            }
+        } finally {
+            releaseDecode.countDown();
+            exec.shutdownNow();
+            host.stop();
+        }
+    }
+
+    @Test public void queuedGenerateDoesNotClobberCancelAndAbortsWaitingTurnPromptly() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-cancel-queue-");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            tempDir.resolve("models").toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 7326L; }
+                @Override public long freeDiskMb() { return 100_000L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+
+        CountDownLatch turnAEntered = new CountDownLatch(1);
+        CountDownLatch releaseTurnA = new CountDownLatch(1);
+        CountDownLatch turnCEntered = new CountDownLatch(1);
+        CountDownLatch releaseTurnC = new CountDownLatch(1);
+        AtomicInteger turnASteps = new AtomicInteger(0);
+        AtomicInteger turnCSteps = new AtomicInteger(0);
+        AtomicInteger activeTurnIndex = new AtomicInteger(0);
+
+        HeirLocalInferenceHost.NativeLlmEngine engine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            private int stepInTurn;
+            @Override public boolean isAvailable() { return true; }
+            @Override public long openContext(String bundleDir) { return 701L; }
+            @Override public void closeContext(long contextHandle) {}
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 1, 2 }; }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                return 801L;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {
+                activeTurnIndex.incrementAndGet();
+                stepInTurn = 0;
+            }
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                int turn = activeTurnIndex.get();
+                int step = stepInTurn++;
+                if (turn == 1) {
+                    turnASteps.incrementAndGet();
+                    if (step == 0) {
+                        turnAEntered.countDown();
+                        try {
+                            assertTrue(releaseTurnA.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return "{\"text\":\"PartA \",\"done\":false,\"nout\":1}";
+                    }
+                    return "{\"text\":\"UnwantedA<end_of_turn>\",\"done\":true,\"nout\":1}";
+                }
+                if (turn == 2) {
+                    return "{\"text\":\"TurnB ok<end_of_turn>\",\"done\":true,\"nout\":2}";
+                }
+                turnCSteps.incrementAndGet();
+                if (step == 0) {
+                    turnCEntered.countDown();
+                    try {
+                        assertTrue(releaseTurnC.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return "{\"text\":\"PartC \",\"done\":false,\"nout\":1}";
+                }
+                return "{\"text\":\"UnwantedC<end_of_turn>\",\"done\":true,\"nout\":1}";
+            }
+            @Override public void resetStream(long streamHandle) {}
+            @Override public void closeStream(long streamHandle) {}
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, engine, hostUnixSocketServerFactory());
+        ExecutorService exec = Executors.newFixedThreadPool(3);
+        try {
+            String modelId = HeirLocalLlmCatalog.DEFAULT_MODEL_ID;
+            Future<HeirLocalChatTemplate.ParsedCompletion> turnAFuture = exec.submit(() -> host.generate(
+                modelId,
+                List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Turn A")),
+                List.of(),
+                32,
+                0.0f,
+                null
+            ));
+            assertTrue(turnAEntered.await(5, TimeUnit.SECONDS));
+
+            host.cancel();
+
+            AtomicReference<Thread> turnBThread = new AtomicReference<>();
+            Future<HeirLocalChatTemplate.ParsedCompletion> turnBFuture = exec.submit(() -> {
+                turnBThread.set(Thread.currentThread());
+                return host.generate(
+                    modelId,
+                    List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Turn B")),
+                    List.of(),
+                    32,
+                    0.0f,
+                    null
+                );
+            });
+            awaitThreadWaiting(turnBThread);
+
+            releaseTurnA.countDown();
+            HeirLocalChatTemplate.ParsedCompletion turnAResult = turnAFuture.get(5, TimeUnit.SECONDS);
+            HeirLocalChatTemplate.ParsedCompletion turnBResult = turnBFuture.get(5, TimeUnit.SECONDS);
+            assertEquals(1, turnASteps.get());
+            assertEquals("PartA", turnAResult.text());
+            assertEquals("TurnB ok", turnBResult.text());
+
+            Future<HeirLocalChatTemplate.ParsedCompletion> turnCFuture = exec.submit(() -> host.generate(
+                modelId,
+                List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Turn C")),
+                List.of(),
+                32,
+                0.0f,
+                null
+            ));
+            assertTrue(turnCEntered.await(5, TimeUnit.SECONDS));
+
+            AtomicReference<Thread> turnDThread = new AtomicReference<>();
+            Future<HeirLocalChatTemplate.ParsedCompletion> turnDFuture = exec.submit(() -> {
+                turnDThread.set(Thread.currentThread());
+                return host.generate(
+                    modelId,
+                    List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Turn D")),
+                    List.of(),
+                    32,
+                    0.0f,
+                    null
+                );
+            });
+            awaitThreadWaiting(turnDThread);
+
+            host.cancel();
+            HeirLocalChatTemplate.ParsedCompletion turnDResult = turnDFuture.get(2, TimeUnit.SECONDS);
+            assertEquals("", turnDResult.text());
+            assertEquals(0, turnDResult.usage().completionTokens());
+            assertFalse(turnCFuture.isDone());
+
+            releaseTurnC.countDown();
+            HeirLocalChatTemplate.ParsedCompletion turnCResult = turnCFuture.get(5, TimeUnit.SECONDS);
+            assertEquals(1, turnCSteps.get());
+            assertEquals("PartC", turnCResult.text());
+            assertEquals(3, activeTurnIndex.get());
+        } finally {
+            releaseTurnA.countDown();
+            releaseTurnC.countDown();
+            exec.shutdownNow();
+            host.stop();
+        }
+    }
+
+    @Test public void trimMemoryEvictsOnlyUnderPressureAndWorkloadEvictionReportsResidency() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-ram-guard-");
+        java.util.concurrent.atomic.AtomicLong totalRam = new java.util.concurrent.atomic.AtomicLong(8_192L);
+        java.util.concurrent.atomic.AtomicLong availRam = new java.util.concurrent.atomic.AtomicLong(1_024L);
+        AtomicBoolean lowMem = new AtomicBoolean(true);
+        AtomicBoolean resident = new AtomicBoolean(true);
+        AtomicInteger releases = new AtomicInteger(0);
+
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            tempDir.resolve("models").toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return totalRam.get(); }
+                @Override public long freeDiskMb() { return 50_000L; }
+                @Override public long availableRamMb() { return availRam.get(); }
+                @Override public boolean isLowMemory() { return lowMem.get(); }
+            },
+            (url, resumeFrom) -> { throw new IOException("No network in RAM guard test"); }
+        );
+        manager.setMemoryReleaseHook(() -> {
+            releases.incrementAndGet();
+            return resident.getAndSet(false);
+        });
+
+        assertFalse(manager.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN));
+        assertFalse(manager.onTrimMemory(5));
+        assertEquals(0, releases.get());
+        assertNull(manager.lastEvictionReason());
+
+        assertTrue(manager.onTrimMemory(10));
+        assertEquals("trim_running_low", manager.lastEvictionReason());
+        assertTrue(manager.onTrimMemory(15));
+        assertEquals("trim_running_critical", manager.lastEvictionReason());
+        assertTrue(manager.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND));
+        assertEquals("trim_background", manager.lastEvictionReason());
+        assertEquals(3, releases.get());
+        assertTrue(manager.lastEvictionAtMs() > 0L);
+
+        resident.set(true);
+        assertTrue(manager.evictForWorkload("avf_terminal_launch"));
+        assertFalse(manager.evictForWorkload("avf_terminal_launch"));
+        assertEquals(5, releases.get());
+        assertEquals("avf_terminal_launch", manager.lastEvictionReason());
+
+        totalRam.set(12_288L);
+        availRam.set(5_000L);
+        lowMem.set(false);
+        JSONObject status = manager.statusJson(true, "/tmp/local-llm.sock");
+        assertEquals(12_288L, status.getLong("deviceRamMb"));
+        assertEquals(5_000L, status.getLong("availableRamMb"));
+        assertFalse(status.getBoolean("lowMemory"));
+        assertFalse(status.getBoolean("constrainedRamDevice"));
+        assertEquals("avf_terminal_launch", status.getString("lastEvictionReason"));
+        assertTrue(status.getLong("lastEvictionAtMs") > 0L);
+
+        totalRam.set(8_192L);
+        assertTrue(manager.statusJson(true, "/tmp/local-llm.sock").getBoolean("constrainedRamDevice"));
+    }
+
+    @Test public void catalogRpcUsesLiveMetricsAndMemoryAdmissionGuardsColdLoads() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-llm-mem-");
+        Path modelsDir = tempDir.resolve("models");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        java.util.concurrent.atomic.AtomicLong totalRam = new java.util.concurrent.atomic.AtomicLong(6_000L);
+        java.util.concurrent.atomic.AtomicLong freeDisk = new java.util.concurrent.atomic.AtomicLong(2_000L);
+        java.util.concurrent.atomic.AtomicLong availRam = new java.util.concurrent.atomic.AtomicLong(1_024L);
+        AtomicBoolean lowMem = new AtomicBoolean(false);
+
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            modelsDir.toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return totalRam.get(); }
+                @Override public long freeDiskMb() { return freeDisk.get(); }
+                @Override public long availableRamMb() { return availRam.get(); }
+                @Override public boolean isLowMemory() { return lowMem.get(); }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+
+        HeirLocalLlmCatalog.ModelEntry gemma = HeirLocalLlmCatalog.defaultChatModel();
+        Path gemmaFile = manager.modelFile(gemma).toPath();
+        Files.createDirectories(gemmaFile.getParent());
+        createSparseFile(gemmaFile, gemma.sizeBytes());
+
+        AtomicInteger openContexts = new AtomicInteger(0);
+        HeirLocalInferenceHost.NativeLlmEngine fakeEngine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            private long nextHandle = 500L;
+            @Override public boolean isAvailable() { return true; }
+            @Override public boolean isEmbedAvailable() { return true; }
+            @Override public long openContext(String bundleDir) {
+                openContexts.incrementAndGet();
+                return ++nextHandle;
+            }
+            @Override public void closeContext(long contextHandle) {}
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 1, 2 }; }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                return 601L;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {}
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                return "{\"text\":\"Warm ok<end_of_turn>\",\"done\":true,\"nout\":2}";
+            }
+            @Override public void resetStream(long streamHandle) {}
+            @Override public void closeStream(long streamHandle) {}
+            @Override public float[] embed(long contextHandle, byte[] textUtf8, int pooling) {
+                return new float[] { 0.1f, 0.2f, 0.3f };
+            }
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(
+            socketPath,
+            manager,
+            fakeEngine,
+            hostUnixSocketServerFactory(),
+            0L
+        );
+        host.start();
+        try (SocketChannel client = openHostUnixClient(socketPath)) {
+            BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(client), StandardCharsets.UTF_8));
+            BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(client), StandardCharsets.UTF_8));
+
+            out.write(new JSONObject().put("id", "cat-1").put("op", "catalog").toString());
+            out.write('\n');
+            out.flush();
+            JSONObject catLow = new JSONObject(in.readLine());
+            assertTrue(catLow.getBoolean("ok"));
+            assertEquals(6_000L, catLow.getLong("deviceRamMb"));
+            assertEquals(2_000L, catLow.getLong("freeDiskMb"));
+            assertEquals("constrained", catLow.getString("ramTier"));
+            JSONObject gemmaLowFit = findCatalogModel(catLow.getJSONArray("models"), gemma.id()).getJSONObject("fit");
+            JSONObject bgeLowFit = findCatalogModel(catLow.getJSONArray("models"), HeirLocalLlmCatalog.DEFAULT_EMBEDDING_ID).getJSONObject("fit");
+            assertFalse(gemmaLowFit.getBoolean("fitsDisk"));
+            assertFalse(gemmaLowFit.getBoolean("fits"));
+            assertTrue(bgeLowFit.getBoolean("fitsDisk"));
+            assertTrue(bgeLowFit.getBoolean("fits"));
+
+            totalRam.set(8_192L);
+            freeDisk.set(50_000L);
+            out.write(new JSONObject().put("id", "cat-2").put("op", "catalog").toString());
+            out.write('\n');
+            out.flush();
+            JSONObject catOk = new JSONObject(in.readLine());
+            assertTrue(catOk.getBoolean("ok"));
+            assertEquals(8_192L, catOk.getLong("deviceRamMb"));
+            assertEquals(50_000L, catOk.getLong("freeDiskMb"));
+            JSONObject gemmaOkFit = findCatalogModel(catOk.getJSONArray("models"), gemma.id()).getJSONObject("fit");
+            assertTrue(gemmaOkFit.getBoolean("fitsDisk"));
+            assertTrue(gemmaOkFit.getBoolean("fits"));
+
+            out.write(new JSONObject().put("id", "load-low").put("op", "load").put("modelId", gemma.id()).toString());
+            out.write('\n');
+            out.flush();
+            JSONObject loadLow = new JSONObject(in.readLine());
+            assertFalse(loadLow.getBoolean("ok"));
+            assertEquals(HeirLocalInferenceHost.ERROR_INSUFFICIENT_MEMORY, loadLow.getString("code"));
+            assertEquals(0, openContexts.get());
+
+            out.write(new JSONObject()
+                .put("id", "gen-low")
+                .put("op", "generate")
+                .put("modelId", gemma.id())
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "Hi")))
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject genLow = new JSONObject(in.readLine());
+            assertFalse(genLow.getBoolean("ok"));
+            assertEquals(HeirLocalInferenceHost.ERROR_INSUFFICIENT_MEMORY, genLow.getString("code"));
+            assertEquals(0, openContexts.get());
+
+            out.write(new JSONObject()
+                .put("id", "stream-low")
+                .put("op", "generate_stream")
+                .put("modelId", gemma.id())
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "Hi")))
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject streamLow = new JSONObject(in.readLine());
+            assertFalse(streamLow.getBoolean("ok"));
+            assertEquals("error", streamLow.getString("event"));
+            assertEquals(HeirLocalInferenceHost.ERROR_INSUFFICIENT_MEMORY, streamLow.getString("code"));
+            assertEquals(0, openContexts.get());
+
+            availRam.set(4_096L);
+            lowMem.set(true);
+            out.write(new JSONObject().put("id", "load-flag").put("op", "load").put("modelId", gemma.id()).toString());
+            out.write('\n');
+            out.flush();
+            JSONObject loadFlag = new JSONObject(in.readLine());
+            assertFalse(loadFlag.getBoolean("ok"));
+            assertEquals(HeirLocalInferenceHost.ERROR_INSUFFICIENT_MEMORY, loadFlag.getString("code"));
+            assertEquals(0, openContexts.get());
+
+            lowMem.set(false);
+            availRam.set(3_072L);
+            out.write(new JSONObject().put("id", "load-ok").put("op", "load").put("modelId", gemma.id()).toString());
+            out.write('\n');
+            out.flush();
+            JSONObject loadOk = new JSONObject(in.readLine());
+            assertTrue(loadOk.getBoolean("ok"));
+            assertTrue(loadOk.getBoolean("loaded"));
+            assertEquals(1, openContexts.get());
+
+            availRam.set(512L);
+            out.write(new JSONObject().put("id", "load-warm").put("op", "load").put("modelId", gemma.id()).toString());
+            out.write('\n');
+            out.flush();
+            JSONObject loadWarm = new JSONObject(in.readLine());
+            assertTrue(loadWarm.getBoolean("ok"));
+            assertEquals(1, openContexts.get());
+
+            out.write(new JSONObject()
+                .put("id", "gen-warm")
+                .put("op", "generate")
+                .put("modelId", gemma.id())
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "Warm")))
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject genWarm = new JSONObject(in.readLine());
+            assertTrue(genWarm.getBoolean("ok"));
+            assertEquals("Warm ok", genWarm.getString("text"));
+            assertEquals(1, openContexts.get());
+
+            availRam.set(128L);
+            out.write(new JSONObject()
+                .put("id", "emb-low")
+                .put("op", "embed")
+                .put("modelId", HeirLocalLlmCatalog.DEFAULT_EMBEDDING_ID)
+                .put("text", "Heir")
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject embLow = new JSONObject(in.readLine());
+            assertFalse(embLow.getBoolean("ok"));
+            assertEquals(HeirLocalInferenceHost.ERROR_INSUFFICIENT_MEMORY, embLow.getString("code"));
+
+            availRam.set(512L);
+            out.write(new JSONObject()
+                .put("id", "emb-ok")
+                .put("op", "embed")
+                .put("modelId", HeirLocalLlmCatalog.DEFAULT_EMBEDDING_ID)
+                .put("text", "Heir")
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject embOk = new JSONObject(in.readLine());
+            assertTrue(embOk.getBoolean("ok"));
+            assertEquals(3, embOk.getInt("dimensions"));
+
+            host.unload();
+            availRam.set(-1L);
+            out.write(new JSONObject().put("id", "load-unknown").put("op", "load").put("modelId", gemma.id()).toString());
+            out.write('\n');
+            out.flush();
+            JSONObject loadUnknown = new JSONObject(in.readLine());
+            assertTrue(loadUnknown.getBoolean("ok"));
+        } finally {
+            host.stop();
+        }
+    }
+
+    @Test public void idleUnloadReleasesWeightsAfterInactivityWithoutInterruptingActiveTurn() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-llm-idle-");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            tempDir.resolve("models").toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 8_192L; }
+                @Override public long freeDiskMb() { return 50_000L; }
+                @Override public long availableRamMb() { return 4_096L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+
+        AtomicInteger openContexts = new AtomicInteger(0);
+        AtomicInteger closedContexts = new AtomicInteger(0);
+        AtomicInteger closedStreams = new AtomicInteger(0);
+        AtomicBoolean slowNextTurn = new AtomicBoolean(false);
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+
+        HeirLocalInferenceHost.NativeLlmEngine engine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            private long nextHandle = 800L;
+            @Override public boolean isAvailable() { return true; }
+            @Override public boolean isEmbedAvailable() { return true; }
+            @Override public long openContext(String bundleDir) {
+                openContexts.incrementAndGet();
+                return ++nextHandle;
+            }
+            @Override public void closeContext(long contextHandle) {
+                closedContexts.incrementAndGet();
+            }
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 1, 2 }; }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                return 901L;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {}
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                if (slowNextTurn.compareAndSet(true, false)) {
+                    slowEntered.countDown();
+                    try {
+                        assertTrue(releaseSlow.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return "{\"text\":\"Active ok<end_of_turn>\",\"done\":true,\"nout\":2}";
+                }
+                return "{\"text\":\"Idle ok<end_of_turn>\",\"done\":true,\"nout\":2}";
+            }
+            @Override public void resetStream(long streamHandle) {}
+            @Override public void closeStream(long streamHandle) {
+                closedStreams.incrementAndGet();
+            }
+            @Override public float[] embed(long contextHandle, byte[] textUtf8, int pooling) {
+                return new float[] { 0.5f, 0.5f };
+            }
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(
+            socketPath,
+            manager,
+            engine,
+            hostUnixSocketServerFactory(),
+            120L
+        );
+        host.start();
+        ExecutorService exec = Executors.newSingleThreadExecutor();
+        try {
+            assertEquals(120L, host.idleUnloadMs());
+            String modelId = HeirLocalLlmCatalog.DEFAULT_MODEL_ID;
+            List<HeirLocalChatTemplate.ChatMessage> msg = List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Ping"));
+
+            HeirLocalChatTemplate.ParsedCompletion first = host.generate(modelId, msg, List.of(), 16, 0.0f, null);
+            assertEquals("Idle ok", first.text());
+            float[] vec = host.embed(HeirLocalLlmCatalog.DEFAULT_EMBEDDING_ID, "Remember", HeirLocalInferenceHost.POOLING_CLS);
+            assertEquals(2, vec.length);
+            assertEquals(2, openContexts.get());
+            assertEquals(0, closedContexts.get());
+
+            awaitAtomicCountAtLeast(closedContexts, 2);
+            assertEquals(1, closedStreams.get());
+
+            try (SocketChannel client = openHostUnixClient(socketPath)) {
+                BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(client), StandardCharsets.UTF_8));
+                BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(client), StandardCharsets.UTF_8));
+                out.write(new JSONObject().put("id", "st-idle").put("op", "status").toString());
+                out.write('\n');
+                out.flush();
+                JSONObject statusAfterIdle = new JSONObject(in.readLine());
+                assertTrue(statusAfterIdle.getBoolean("ok"));
+                assertTrue(statusAfterIdle.isNull("loadedModelId"));
+                assertTrue(statusAfterIdle.isNull("loadedEmbeddingModelId"));
+            }
+
+            slowNextTurn.set(true);
+            Future<HeirLocalChatTemplate.ParsedCompletion> slowFuture = exec.submit(() ->
+                host.generate(modelId, msg, List.of(), 16, 0.0f, null)
+            );
+            assertTrue(slowEntered.await(5, TimeUnit.SECONDS));
+            assertEquals(3, openContexts.get());
+
+            Thread.sleep(300L);
+            assertEquals(2, closedContexts.get());
+            assertTrue(host.isGenerating());
+
+            releaseSlow.countDown();
+            HeirLocalChatTemplate.ParsedCompletion activeResult = slowFuture.get(5, TimeUnit.SECONDS);
+            assertEquals("Active ok", activeResult.text());
+            assertFalse(host.isGenerating());
+
+            awaitAtomicCountAtLeast(closedContexts, 3);
+        } finally {
+            releaseSlow.countDown();
+            exec.shutdownNow();
+            host.stop();
+        }
+    }
+
+    @Test public void catalogDynamicContextTokensScalesWithLiveRamAndHysteresis() {
+        HeirLocalLlmCatalog.ModelEntry gemma = HeirLocalLlmCatalog.defaultChatModel();
+        HeirLocalLlmCatalog.ModelEntry bge = HeirLocalLlmCatalog.byId(HeirLocalLlmCatalog.DEFAULT_EMBEDDING_ID);
+
+        assertEquals(8192, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 7326L, -1L, 0));
+        assertEquals(4096, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 7326L, 2400L, 0));
+        assertEquals(4096, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 7326L, 2400L, 8192));
+        assertEquals(8192, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 7326L, 3600L, 4096));
+        assertEquals(8192, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 7326L, 3000L, 8192));
+        assertEquals(4096, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 7326L, 3000L, 4096));
+        assertEquals(4096, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 7326L, 3000L, 0));
+
+        assertEquals(16384, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 12288L, 4096L, 0));
+        assertEquals(4096, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 12288L, 2400L, 16384));
+        assertEquals(16384, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 12288L, 3000L, 16384));
+
+        assertEquals(4096, HeirLocalLlmCatalog.recommendedContextTokens(gemma, 6144L, 4096L, 0));
+        assertEquals(512, HeirLocalLlmCatalog.recommendedContextTokens(bge, 7326L, 2400L, 0));
+    }
+
+    @Test public void inferenceHostDynamicallyCapsKvContextWithHysteresisAndReportsActiveContextTokens() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-ctx-scale-");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        java.util.concurrent.atomic.AtomicLong liveAvailableRamMb = new java.util.concurrent.atomic.AtomicLong(3600L);
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            tempDir.resolve("models").toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 7326L; }
+                @Override public long freeDiskMb() { return 100_000L; }
+                @Override public long availableRamMb() { return liveAvailableRamMb.get(); }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+
+        List<Integer> configuredContextSizes = new ArrayList<>();
+        AtomicInteger openStreams = new AtomicInteger(0);
+        AtomicInteger resetStreams = new AtomicInteger(0);
+        AtomicInteger closeStreams = new AtomicInteger(0);
+
+        HeirLocalInferenceHost.NativeLlmEngine fakeEngine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            private long nextStream = 500L;
+            @Override public boolean isAvailable() { return true; }
+            @Override public long openContext(String bundleDir) { return 101L; }
+            @Override public void closeContext(long contextHandle) {}
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 1, 2 }; }
+            @Override public void configureContextTokens(int contextTokens) { configuredContextSizes.add(contextTokens); }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                openStreams.incrementAndGet();
+                return ++nextStream;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {}
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                return "{\"text\":\"ok<end_of_turn>\",\"done\":true,\"nout\":1}";
+            }
+            @Override public void resetStream(long streamHandle) { resetStreams.incrementAndGet(); }
+            @Override public void closeStream(long streamHandle) { closeStreams.incrementAndGet(); }
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, fakeEngine, hostUnixSocketServerFactory());
+        host.start();
+        try {
+            List<HeirLocalChatTemplate.ChatMessage> messages = List.of(
+                new HeirLocalChatTemplate.ChatMessage("user", "Hello", null, null, List.of())
+            );
+
+            host.generate(HeirLocalLlmCatalog.DEFAULT_MODEL_ID, messages, null, 64, 0.2f, null);
+            assertEquals(List.of(8192), configuredContextSizes);
+            assertEquals(8192, host.activeContextTokens());
+            assertEquals(1, openStreams.get());
+
+            try (SocketChannel client = openHostUnixClient(socketPath)) {
+                BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(client), StandardCharsets.UTF_8));
+                BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(client), StandardCharsets.UTF_8));
+                out.write(new JSONObject().put("id", "st-1").put("op", "status").toString());
+                out.write('\n');
+                out.flush();
+                JSONObject statusResp = new JSONObject(in.readLine());
+                assertTrue(statusResp.getBoolean("ok"));
+                assertEquals(8192, statusResp.getInt("activeContextTokens"));
+                JSONObject gemmaItem = findCatalogModel(statusResp.getJSONArray("models"), HeirLocalLlmCatalog.DEFAULT_MODEL_ID);
+                assertEquals(8192, gemmaItem.getJSONObject("fit").getInt("recommendedContextTokens"));
+            }
+
+            liveAvailableRamMb.set(3000L);
+            host.generate(HeirLocalLlmCatalog.DEFAULT_MODEL_ID, messages, null, 64, 0.2f, null);
+            assertEquals(1, openStreams.get());
+            assertEquals(1, resetStreams.get());
+            assertEquals(0, closeStreams.get());
+            assertEquals(8192, host.activeContextTokens());
+
+            liveAvailableRamMb.set(2400L);
+            host.generate(HeirLocalLlmCatalog.DEFAULT_MODEL_ID, messages, null, 64, 0.2f, null);
+            assertEquals(List.of(8192, 4096), configuredContextSizes);
+            assertEquals(2, openStreams.get());
+            assertEquals(1, closeStreams.get());
+            assertEquals(4096, host.activeContextTokens());
+            JSONObject tightStatus = manager.statusJson(true, socketPath.toString());
+            assertEquals(
+                4096,
+                findCatalogModel(tightStatus.getJSONArray("models"), HeirLocalLlmCatalog.DEFAULT_MODEL_ID)
+                    .getJSONObject("fit")
+                    .getInt("recommendedContextTokens")
+            );
+
+            liveAvailableRamMb.set(3500L);
+            host.generate(HeirLocalLlmCatalog.DEFAULT_MODEL_ID, messages, null, 64, 0.2f, null);
+            assertEquals(List.of(8192, 4096, 8192), configuredContextSizes);
+            assertEquals(3, openStreams.get());
+            assertEquals(2, closeStreams.get());
+            assertEquals(8192, host.activeContextTokens());
+        } finally {
+            host.stop();
+        }
+    }
+
+    @Test public void inferenceHostReleasesVisionMmprojAfterTurnUnderTightRamAndKeepsWarmWithHeadroom() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-local-llm-vision-release-");
+        Path modelsDir = tempDir.resolve("models");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalLlmCatalog.ModelEntry gemma = HeirLocalLlmCatalog.defaultChatModel();
+        HeirLocalLlmCatalog.Artifact vision = gemma.optionalArtifacts().get(1);
+        Path gemmaDir = modelsDir.resolve(gemma.id());
+        Files.createDirectories(gemmaDir.resolve("vision"));
+        Files.write(gemmaDir.resolve(vision.relativePath()), new byte[] { 5, 6, 7, 8 });
+
+        java.util.concurrent.atomic.AtomicLong liveAvailableRamMb = new java.util.concurrent.atomic.AtomicLong(2400L);
+        AtomicBoolean failVision = new AtomicBoolean(false);
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            modelsDir.toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 7326L; }
+                @Override public long freeDiskMb() { return 100_000L; }
+                @Override public long availableRamMb() { return liveAvailableRamMb.get(); }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+
+        List<String> events = new ArrayList<>();
+        List<Integer> visionContextSizes = new ArrayList<>();
+        AtomicInteger closedContexts = new AtomicInteger(0);
+
+        HeirLocalInferenceHost.NativeLlmEngine fakeEngine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            private long nextCtx = 100L;
+            private long nextStream = 500L;
+            @Override public boolean isAvailable() { return true; }
+            @Override public boolean isVisionAvailable() { return true; }
+            @Override public long openContext(String bundleDir) {
+                events.add("openContext");
+                return ++nextCtx;
+            }
+            @Override public void closeContext(long contextHandle) {
+                closedContexts.incrementAndGet();
+                events.add("closeContext");
+            }
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 1, 2 }; }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                events.add("openStream");
+                return ++nextStream;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {}
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                return "{\"text\":\"hi<end_of_turn>\",\"done\":true,\"nout\":1}";
+            }
+            @Override public void resetStream(long streamHandle) {}
+            @Override public void closeStream(long streamHandle) {
+                events.add("closeStream");
+            }
+            @Override public void configureVisionContextTokens(int contextTokens) {
+                visionContextSizes.add(contextTokens);
+            }
+            @Override public String describeImage(long contextHandle, byte[] imageBytes, String mmprojPath, String prompt) {
+                events.add("describeImage");
+                if (failVision.get()) {
+                    throw new RuntimeException("simulated native vision failure");
+                }
+                return "screen summary";
+            }
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, fakeEngine, hostUnixSocketServerFactory());
+        try {
+            List<HeirLocalChatTemplate.ChatMessage> messages = List.of(
+                new HeirLocalChatTemplate.ChatMessage("user", "Warm text", null, null, List.of())
+            );
+            host.generate(gemma.id(), messages, null, 64, 0.2f, null);
+            assertEquals(0, closedContexts.get());
+
+            String summary = host.describeImage(gemma.id(), new byte[] { 1, 2, 3 }, "What is shown?");
+            assertEquals("screen summary", summary);
+            assertEquals(List.of(2048), visionContextSizes);
+            assertEquals(1, closedContexts.get());
+            assertEquals(
+                List.of("openContext", "openStream", "closeStream", "describeImage", "closeContext"),
+                events
+            );
+
+            failVision.set(true);
+            try {
+                host.describeImage(gemma.id(), new byte[] { 1, 2, 3 }, "Trigger error");
+                fail("Expected RuntimeException");
+            } catch (RuntimeException expected) {
+                assertEquals("simulated native vision failure", expected.getMessage());
+            }
+            assertEquals(2, closedContexts.get());
+
+            failVision.set(false);
+            liveAvailableRamMb.set(4500L);
+            host.generate(gemma.id(), messages, null, 64, 0.2f, null);
+            String warmSummary = host.describeImage(gemma.id(), new byte[] { 4, 5, 6 }, "Describe warm");
+            assertEquals("screen summary", warmSummary);
+            assertEquals(List.of(2048, 2048, 4096), visionContextSizes);
+            assertEquals(2, closedContexts.get());
+        } finally {
+            host.stop();
+        }
+    }
+
+    @Test public void kvPrefixReuseTrimsOnlyDivergentTailAndFallsBackSafely() throws Exception {
+        assertEquals(0, HeirLocalInferenceHost.commonPrefixLength(null, new int[] { 1, 2 }));
+        assertEquals(0, HeirLocalInferenceHost.commonPrefixLength(new int[] { 1 }, new int[] { 1 }));
+        assertEquals(2, HeirLocalInferenceHost.commonPrefixLength(new int[] { 1, 2, 3 }, new int[] { 1, 2, 3 }));
+        assertEquals(3, HeirLocalInferenceHost.commonPrefixLength(new int[] { 10, 20, 30, 40 }, new int[] { 10, 20, 30, 99, 100 }));
+
+        Path tempDir = Files.createTempDirectory("heir-llm-kv-prefix-");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            tempDir.resolve("models").toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 8_192L; }
+                @Override public long freeDiskMb() { return 50_000L; }
+                @Override public long availableRamMb() { return 4_096L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+
+        AtomicReference<int[]> nextTokens = new AtomicReference<>(new int[] { 10, 20, 30, 40, 50 });
+        AtomicInteger forcedKeepReturn = new AtomicInteger(Integer.MIN_VALUE);
+        List<int[]> prefilledBatches = new ArrayList<>();
+        List<Integer> resetKeepRequests = new ArrayList<>();
+        AtomicInteger fullResets = new AtomicInteger(0);
+        AtomicInteger openStreams = new AtomicInteger(0);
+
+        HeirLocalInferenceHost.NativeLlmEngine engine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            @Override public boolean isAvailable() { return true; }
+            @Override public long openContext(String bundleDir) { return 901L; }
+            @Override public void closeContext(long contextHandle) {}
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return nextTokens.get(); }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                return 950L + openStreams.incrementAndGet();
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {
+                prefilledBatches.add(Arrays.copyOf(tokens, tokens.length));
+            }
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                return "{\"text\":\"Prefix ok<end_of_turn>\",\"done\":true,\"nout\":2}";
+            }
+            @Override public void resetStream(long streamHandle) { fullResets.incrementAndGet(); }
+            @Override public boolean tryResetStream(long streamHandle) {
+                fullResets.incrementAndGet();
+                return true;
+            }
+            @Override public int resetStreamKeep(long streamHandle, int nKeep) {
+                resetKeepRequests.add(nKeep);
+                int override = forcedKeepReturn.get();
+                return override == Integer.MIN_VALUE ? nKeep : override;
+            }
+            @Override public void closeStream(long streamHandle) {}
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, engine, hostUnixSocketServerFactory(), 0L);
+        host.start();
+        try (SocketChannel client = openHostUnixClient(socketPath)) {
+            BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(client), StandardCharsets.UTF_8));
+            BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(client), StandardCharsets.UTF_8));
+            String modelId = HeirLocalLlmCatalog.DEFAULT_MODEL_ID;
+
+            out.write(new JSONObject()
+                .put("id", "t1")
+                .put("op", "generate")
+                .put("modelId", modelId)
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "Turn 1")))
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject r1 = new JSONObject(in.readLine());
+            assertTrue(r1.getBoolean("ok"));
+            assertTrue(r1.getBoolean("coldLoad"));
+            assertEquals(0, r1.getInt("reusedPrefixTokens"));
+            assertEquals(0, host.lastGenerationMetrics().reusedPrefixTokens());
+            assertEquals(1, prefilledBatches.size());
+            assertTrue(Arrays.equals(new int[] { 10, 20, 30, 40, 50 }, prefilledBatches.get(0)));
+            assertEquals(0, fullResets.get());
+            assertTrue(resetKeepRequests.isEmpty());
+
+            nextTokens.set(new int[] { 10, 20, 30, 60, 70 });
+            out.write(new JSONObject()
+                .put("id", "t2")
+                .put("op", "generate")
+                .put("modelId", modelId)
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "Turn 2")))
+                .toString());
+            out.write('\n');
+            out.flush();
+            JSONObject r2 = new JSONObject(in.readLine());
+            assertTrue(r2.getBoolean("ok"));
+            assertFalse(r2.getBoolean("coldLoad"));
+            assertEquals(3, r2.getInt("reusedPrefixTokens"));
+            assertEquals(3, host.lastGenerationMetrics().reusedPrefixTokens());
+            assertEquals(List.of(3), resetKeepRequests);
+            assertEquals(0, fullResets.get());
+            assertEquals(1, openStreams.get());
+            assertTrue(Arrays.equals(new int[] { 60, 70 }, prefilledBatches.get(1)));
+
+            nextTokens.set(new int[] { 10, 20, 30, 60, 70 });
+            HeirLocalChatTemplate.ParsedCompletion r3 = host.generate(
+                modelId,
+                List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Turn 3 identical")),
+                List.of(),
+                32,
+                0.2f,
+                null
+            );
+            assertEquals("Prefix ok", r3.text());
+            assertEquals(4, host.lastGenerationMetrics().reusedPrefixTokens());
+            assertEquals(List.of(3, 4), resetKeepRequests);
+            assertTrue(Arrays.equals(new int[] { 70 }, prefilledBatches.get(2)));
+            assertEquals(0, fullResets.get());
+
+            nextTokens.set(new int[] { 99, 98, 97 });
+            host.generate(modelId, List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Divergent")), List.of(), 32, 0.2f, null);
+            assertEquals(0, host.lastGenerationMetrics().reusedPrefixTokens());
+            assertEquals(List.of(3, 4), resetKeepRequests);
+            assertEquals(1, fullResets.get());
+            assertTrue(Arrays.equals(new int[] { 99, 98, 97 }, prefilledBatches.get(3)));
+
+            forcedKeepReturn.set(0);
+            nextTokens.set(new int[] { 99, 98, 91 });
+            host.generate(modelId, List.of(HeirLocalChatTemplate.ChatMessage.of("user", "SWA clear")), List.of(), 32, 0.2f, null);
+            assertEquals(0, host.lastGenerationMetrics().reusedPrefixTokens());
+            assertEquals(List.of(3, 4, 2), resetKeepRequests);
+            assertEquals(1, fullResets.get());
+            assertTrue(Arrays.equals(new int[] { 99, 98, 91 }, prefilledBatches.get(4)));
+
+            forcedKeepReturn.set(-1);
+            nextTokens.set(new int[] { 99, 98, 92 });
+            host.generate(modelId, List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Unsupported keep")), List.of(), 32, 0.2f, null);
+            assertEquals(0, host.lastGenerationMetrics().reusedPrefixTokens());
+            assertEquals(2, fullResets.get());
+            assertTrue(Arrays.equals(new int[] { 99, 98, 92 }, prefilledBatches.get(5)));
+
+            forcedKeepReturn.set(999);
+            nextTokens.set(new int[] { 99, 98, 93 });
+            host.generate(modelId, List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Out of bounds keep")), List.of(), 32, 0.2f, null);
+            assertEquals(0, host.lastGenerationMetrics().reusedPrefixTokens());
+            assertEquals(3, fullResets.get());
+            assertTrue(Arrays.equals(new int[] { 99, 98, 93 }, prefilledBatches.get(6)));
+
+            forcedKeepReturn.set(Integer.MIN_VALUE);
+            host.unload();
+            nextTokens.set(new int[] { 99, 98, 93 });
+            host.generate(modelId, List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Post unload")), List.of(), 32, 0.2f, null);
+            assertEquals(0, host.lastGenerationMetrics().reusedPrefixTokens());
+            assertTrue(host.lastGenerationMetrics().coldLoad());
+            assertEquals(2, openStreams.get());
+            assertTrue(Arrays.equals(new int[] { 99, 98, 93 }, prefilledBatches.get(7)));
+        } finally {
+            host.stop();
+        }
+    }
+
+    @Test public void chunkedPrefillAbortsOnUdsCancelBetweenBatchesAndReusesPrefilledPrefix() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-llm-prefill-cancel-");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            tempDir.resolve("models").toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 8_192L; }
+                @Override public long freeDiskMb() { return 50_000L; }
+                @Override public long availableRamMb() { return 4_096L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+
+        int[] longPrompt = new int[1300];
+        for (int i = 0; i < longPrompt.length; i++) {
+            longPrompt[i] = 1000 + i;
+        }
+        int[] followUpPrompt = new int[600];
+        System.arraycopy(longPrompt, 0, followUpPrompt, 0, 512);
+        for (int i = 512; i < followUpPrompt.length; i++) {
+            followUpPrompt[i] = 9000 + i;
+        }
+
+        AtomicReference<int[]> currentTokens = new AtomicReference<>(longPrompt);
+        CountDownLatch chunkOneStarted = new CountDownLatch(1);
+        CountDownLatch releaseChunkOne = new CountDownLatch(1);
+        List<Integer> prefillChunkSizes = new ArrayList<>();
+        List<Integer> resetKeepCalls = new ArrayList<>();
+        AtomicInteger decodeSteps = new AtomicInteger(0);
+        AtomicInteger closeStreams = new AtomicInteger(0);
+
+        HeirLocalInferenceHost.NativeLlmEngine engine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            @Override public boolean isAvailable() { return true; }
+            @Override public long openContext(String bundleDir) { return 1101L; }
+            @Override public void closeContext(long contextHandle) {}
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return currentTokens.get(); }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                return 1201L;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) {
+                prefillChunkSizes.add(tokens.length);
+                if (prefillChunkSizes.size() == 1) {
+                    chunkOneStarted.countDown();
+                    try {
+                        assertTrue(releaseChunkOne.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                decodeSteps.incrementAndGet();
+                return "{\"text\":\"Recovered<end_of_turn>\",\"done\":true,\"nout\":2}";
+            }
+            @Override public void resetStream(long streamHandle) {}
+            @Override public int resetStreamKeep(long streamHandle, int nKeep) {
+                resetKeepCalls.add(nKeep);
+                return nKeep;
+            }
+            @Override public void closeStream(long streamHandle) { closeStreams.incrementAndGet(); }
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, engine, hostUnixSocketServerFactory(), 0L);
+        host.start();
+        ExecutorService exec = Executors.newSingleThreadExecutor();
+        try {
+            String modelId = HeirLocalLlmCatalog.DEFAULT_MODEL_ID;
+            Future<HeirLocalChatTemplate.ParsedCompletion> cancelledTurn = exec.submit(() -> host.generate(
+                modelId,
+                List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Long prompt")),
+                List.of(),
+                32,
+                0.0f,
+                null
+            ));
+            assertTrue(chunkOneStarted.await(5, TimeUnit.SECONDS));
+
+            try (SocketChannel cancelClient = openHostUnixClient(socketPath)) {
+                BufferedWriter out = new BufferedWriter(new OutputStreamWriter(Channels.newOutputStream(cancelClient), StandardCharsets.UTF_8));
+                BufferedReader in = new BufferedReader(new InputStreamReader(Channels.newInputStream(cancelClient), StandardCharsets.UTF_8));
+                out.write(new JSONObject().put("id", "cancel-1").put("op", "cancel").toString());
+                out.write('\n');
+                out.flush();
+                JSONObject cancelResp = new JSONObject(in.readLine());
+                assertTrue(cancelResp.getBoolean("ok"));
+            }
+
+            releaseChunkOne.countDown();
+            HeirLocalChatTemplate.ParsedCompletion aborted = cancelledTurn.get(5, TimeUnit.SECONDS);
+            assertEquals("", aborted.text());
+            assertEquals(0, aborted.usage().completionTokens());
+            assertEquals(List.of(512), prefillChunkSizes);
+            assertEquals(0, decodeSteps.get());
+            assertEquals(0, closeStreams.get());
+
+            currentTokens.set(followUpPrompt);
+            HeirLocalChatTemplate.ParsedCompletion next = host.generate(
+                modelId,
+                List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Follow up")),
+                List.of(),
+                32,
+                0.0f,
+                null
+            );
+            assertEquals("Recovered", next.text());
+            assertEquals(List.of(512), resetKeepCalls);
+            assertEquals(512, host.lastGenerationMetrics().reusedPrefixTokens());
+            assertEquals(List.of(512, 88), prefillChunkSizes);
+            assertEquals(1, decodeSteps.get());
+            assertEquals(0, closeStreams.get());
+        } finally {
+            releaseChunkOne.countDown();
+            exec.shutdownNow();
+            host.stop();
+        }
+    }
+
+    @Test public void mtpStreamsBypassPrefixKeepAndPrefillInOneBatch() throws Exception {
+        Path tempDir = Files.createTempDirectory("heir-llm-mtp-no-keep-");
+        Path modelsDir = tempDir.resolve("models");
+        Path socketPath = tempDir.resolve("ipc/local-llm.sock");
+        HeirLocalLlmCatalog.ModelEntry gemma = HeirLocalLlmCatalog.defaultChatModel();
+        HeirLocalLlmCatalog.Artifact mtp = gemma.optionalArtifacts().get(0);
+        Path gemmaDir = modelsDir.resolve(gemma.id());
+        Files.createDirectories(gemmaDir.resolve("mtp"));
+        Files.write(gemmaDir.resolve(mtp.relativePath()), new byte[] { 1, 2, 3, 4 });
+
+        HeirLocalModelManager manager = new HeirLocalModelManager(
+            modelsDir.toFile(),
+            () -> false,
+            new HeirLocalModelManager.DeviceMetricsProvider() {
+                @Override public long totalRamMb() { return 8_192L; }
+                @Override public long freeDiskMb() { return 50_000L; }
+                @Override public long availableRamMb() { return 4_096L; }
+            },
+            (url, resumeFrom) -> { throw new IOException("Offline test"); }
+        );
+
+        AtomicInteger resetKeepCalls = new AtomicInteger(0);
+        AtomicInteger fullResets = new AtomicInteger(0);
+        List<Integer> prefillLengths = new ArrayList<>();
+
+        HeirLocalInferenceHost.NativeLlmEngine engine = new HeirLocalInferenceHost.NativeLlmEngine() {
+            @Override public boolean isAvailable() { return true; }
+            @Override public long openContext(String bundleDir) { return 1301L; }
+            @Override public void closeContext(long contextHandle) {}
+            @Override public int[] tokenize(long contextHandle, byte[] promptUtf8) { return new int[] { 5, 6, 7, 8 }; }
+            @Override public long openStream(long contextHandle, int maxTokens, float temperature, float topP, int topK, int nGpuLayers, String drafterPath) {
+                return 1401L;
+            }
+            @Override public void prefill(long streamHandle, int[] tokens) { prefillLengths.add(tokens.length); }
+            @Override public String nextStep(long streamHandle, int maxStepTokens) {
+                return "{\"text\":\"Mtp ok<end_of_turn>\",\"done\":true,\"nout\":2}";
+            }
+            @Override public void resetStream(long streamHandle) { fullResets.incrementAndGet(); }
+            @Override public boolean tryResetStream(long streamHandle) {
+                fullResets.incrementAndGet();
+                return true;
+            }
+            @Override public int resetStreamKeep(long streamHandle, int nKeep) {
+                resetKeepCalls.incrementAndGet();
+                return nKeep;
+            }
+            @Override public void closeStream(long streamHandle) {}
+        };
+
+        HeirLocalInferenceHost host = new HeirLocalInferenceHost(socketPath, manager, engine, hostUnixSocketServerFactory(), 0L);
+        try {
+            List<HeirLocalChatTemplate.ChatMessage> msgs = List.of(HeirLocalChatTemplate.ChatMessage.of("user", "Fast"));
+            host.generate(gemma.id(), msgs, List.of(), 16, 0.0f, null);
+            host.generate(gemma.id(), msgs, List.of(), 16, 0.0f, null);
+            assertEquals(0, resetKeepCalls.get());
+            assertEquals(1, fullResets.get());
+            assertEquals(List.of(4, 4), prefillLengths);
+            assertTrue(host.lastGenerationMetrics().mtpActive());
+            assertEquals(0, host.lastGenerationMetrics().reusedPrefixTokens());
+        } finally {
+            host.stop();
+        }
+    }
+
+    private static JSONObject findCatalogModel(JSONArray models, String modelId) throws Exception {
+        for (int i = 0; i < models.length(); i++) {
+            JSONObject item = models.getJSONObject(i);
+            if (modelId.equals(item.getString("id"))) {
+                return item;
+            }
+        }
+        fail("Model missing from catalog: " + modelId);
+        return null;
+    }
+
+    private static void awaitAtomicCountAtLeast(AtomicInteger counter, int target) throws InterruptedException {
+        long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadlineNs) {
+            if (counter.get() >= target) {
+                return;
+            }
+            Thread.sleep(10L);
+        }
+        fail("Timed out waiting for counter to reach " + target + " (actual=" + counter.get() + ")");
+    }
+
+    private static void awaitThreadWaiting(AtomicReference<Thread> ref) throws InterruptedException {
+        long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadlineNs) {
+            Thread thread = ref.get();
+            if (thread != null && thread.getState() == Thread.State.WAITING) {
+                return;
+            }
+            Thread.sleep(5L);
+        }
+        fail("Timed out waiting for queued generation thread to enter WAITING state");
+    }
+
+    private static void createSparseFile(Path path, long sizeBytes) throws IOException {
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(path.toFile(), "rw")) {
+            raf.setLength(sizeBytes);
+        }
+    }
+
+    private static HeirLocalInferenceHost.SocketServerFactory hostUnixSocketServerFactory() {
+        return path -> {
+            try {
+                ProtocolFamily unix = unixProtocolFamily();
+                SocketAddress address = unixDomainSocketAddress(path);
+                Method openServer = ServerSocketChannel.class.getMethod("open", ProtocolFamily.class);
+                ServerSocketChannel server = (ServerSocketChannel) openServer.invoke(null, unix);
+                server.bind(address);
+                return new HeirLocalInferenceHost.SocketServer() {
+                    @Override public HeirLocalInferenceHost.ClientConnection accept() throws IOException {
+                        SocketChannel client = server.accept();
+                        return new HeirLocalInferenceHost.ClientConnection() {
+                            @Override public InputStream inputStream() {
+                                return Channels.newInputStream(client);
+                            }
+                            @Override public OutputStream outputStream() {
+                                return Channels.newOutputStream(client);
+                            }
+                            @Override public void close() throws IOException {
+                                client.close();
+                            }
+                        };
+                    }
+
+                    @Override public void close() throws IOException {
+                        server.close();
+                    }
+                };
+            } catch (ReflectiveOperationException e) {
+                throw new IOException("Host JDK Unix domain sockets unavailable", e);
+            }
+        };
+    }
+
+    private static SocketChannel openHostUnixClient(Path path) throws IOException {
+        try {
+            ProtocolFamily unix = unixProtocolFamily();
+            SocketAddress address = unixDomainSocketAddress(path);
+            Method openClient = SocketChannel.class.getMethod("open", ProtocolFamily.class);
+            SocketChannel client = (SocketChannel) openClient.invoke(null, unix);
+            client.connect(address);
+            return client;
+        } catch (ReflectiveOperationException e) {
+            throw new IOException("Host JDK Unix domain sockets unavailable", e);
+        }
+    }
+
+    private static ProtocolFamily unixProtocolFamily() throws ReflectiveOperationException {
+        Class<?> familyEnum = Class.forName("java.net.StandardProtocolFamily");
+        return (ProtocolFamily) familyEnum.getField("UNIX").get(null);
+    }
+
+    private static SocketAddress unixDomainSocketAddress(Path path) throws ReflectiveOperationException {
+        Class<?> addrClass = Class.forName("java.net.UnixDomainSocketAddress");
+        Method ofMethod = addrClass.getMethod("of", Path.class);
+        return (SocketAddress) ofMethod.invoke(null, path);
+    }
+
+    private static String sha256(byte[] data) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] sum = md.digest(data);
+        StringBuilder hex = new StringBuilder(sum.length * 2);
+        for (byte b : sum) {
+            hex.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        }
+        return hex.toString();
+    }
+}

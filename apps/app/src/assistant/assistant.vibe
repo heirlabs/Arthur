@@ -1,0 +1,2943 @@
+// spec/app/assistant/index.md, "Story: Ask Heir something"; spec/app/assistant/index.md, "Story: Stop a reply"
+import { BrowserPage, type ClientMessageId, type ShownStep, ConversationRecord, TurnController, encodeTurnContext, findStoppedUserTurn, learnPeer, notLearned, sendsOptionalFields, statusRead, type ChatHeight, type LocationObservation, type PhoneStatus, type ReviewedEmail, type TurnContext, type TurnReply, type TurnResult, type TurnTransport } from "@elizaos/agent"
+import { systemNoticeText } from "@elizaos/core"
+import type { NoteFolder } from "@elizaos/plugin-notes-client"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import * as Conversation from "../../gen/app__assistant.effect.vibe"
+import * as Attachments from "../../gen/app__assistant__attachments.effect.vibe"
+import { picker } from "./attachment-picker.vibe"
+import * as Chats from "../../gen/app__assistant__chats.effect.vibe"
+import * as Composer from "../../gen/app__assistant__composer.effect.vibe"
+import * as Dock from "../../gen/app__assistant__dock.effect.vibe"
+import * as Locator from "../../gen/app__assistant__context.effect.vibe"
+import * as Reply from "../../gen/app__assistant__reply.effect.vibe"
+import * as Pages from "../../gen/app__settings.effect.vibe"
+import * as Prefs from "../../gen/app__settings__preferences.effect.vibe"
+import * as Search from "../../gen/app__assistant__search.effect.vibe"
+import * as Alarms from "../../gen/app__clock__alarms.effect.vibe"
+import * as Timers from "../../gen/app__clock__timers.effect.vibe"
+import * as World from "../../gen/app__clock__world.effect.vibe"
+import * as Stopwatch from "../../gen/app__clock__stopwatch.effect.vibe"
+import * as Contacts from "../../gen/app__contacts.effect.vibe"
+import * as Messages from "../../gen/app__messages.effect.vibe"
+import * as Notes from "../../gen/app__notes.effect.vibe"
+import * as NotesEditor from "../../gen/app__notes__editor.effect.vibe"
+import * as NotesLink from "../../gen/app__notes__linkNote.effect.vibe"
+import * as NotesTrash from "../../gen/app__notes__trash.effect.vibe"
+import * as NotesVoice from "../../gen/app__notes__voice.effect.vibe"
+import * as Reminders from "../../gen/app__reminders.effect.vibe"
+import * as WorkflowsList from "../../gen/app__workflows__list.effect.vibe"
+import * as Comms from "../../gen/app__phone__comms.effect.vibe"
+import * as Voice from "../../gen/app__voice.effect.vibe"
+import { Machine as Speaker } from "../../gen/app__voice__output.effect.vibe"
+import { Machine as Shell, type Shell as Placed, type View, askHeirDrawn, barApp, canAgentGoHome, canAgentShowInside, canAgentShowView, canRaise, canReturnCommsView, showing } from "../../gen/app__shell.effect.vibe"
+import { Machine as Canvas } from "../../gen/app__shell__keyboard.effect.vibe"
+import { Machine as Layers, listed as layerListed } from "../../gen/app__shell__layers.effect.vibe"
+import { accountLayerId, accountSectionNow, accountSections, accountTabOf } from "./account-context.ts"
+import { directCalendarChanged, type Ran } from "../calendar/asked.ts"
+import { CalendarReviews } from "../calendar/reviews.vibe"
+import { syncClockNow } from "../clock/sync.vibe"
+import { type AgendaSource, type CalendarObject, calendarSubjects, dateOfDay, subjectNow } from "../calendar/selection.ts"
+import type { Selected as MapsSelected } from "../maps/maps.vibe"
+import { type NoteTranscript, type NotesSelection, type RendererNote, noteSubjects, notesFolders, notesSelection, transcriptCurrent } from "../notes/selection.vibe"
+import { syncNotesNow } from "../notes/notes.vibe"
+import type { NoteStore } from "../platform/index.vibe"
+import { captureSmsSelection, type MessageSmsRequest, type SmsSelection, type SmsSelectionContext } from "../messages/agent-sim.vibe"
+import { Conversations } from "../messages/messages.vibe"
+import type { Telephony } from "../platform/index.vibe"
+import { syncRemindersNow } from "../reminders/reminders.vibe"
+import { WorkflowsApi } from "../workflows/api.vibe"
+import { Rows as WorkflowRows, syncWorkflowsNow } from "../workflows/list.vibe"
+import { Agent, type ActiveForegroundContext, type NativeScreenOffer, attachOverlayEvents, dismissOverlayHost, getActiveForegroundContext, getNativeScreen, isCloudFundsRefusal, openAppViaOverlay, parseActiveForegroundContext, patience } from "../platform/index.vibe"
+import { AgentNoticeTaps, Device, native } from "../platform/index.vibe"
+import { Location, type NetworkLocation, roughPosition } from "../platform/index.vibe"
+import { type PageInFront, SafariExtension, type TabHost, isSensitiveSafariUrl, pageInFront } from "../platform/index.vibe"
+import type { VoiceBridge } from "../platform/index.vibe"
+import { Refused, ask, outcomeOf } from "../platform/index.vibe"
+import { Attempts, createShelf, fresh } from "../runtime/index.vibe"
+import { currentSurface, parseView } from "../surface.ts"
+import { CommsPrompts, commsViewOf } from "../comms/index.vibe"
+import { MailQuestions, reviewedMail, type MailQuestion } from "../inbox/mail-context.vibe"
+import { emailDraftIn, type EmailDraftHandoff } from "../inbox/handoff.vibe"
+import { MessagingBridge, type MessagingBridgeApi, type MessagingPlatform, boundedMessagingContext } from "../messaging/bridge.vibe"
+import { type Job, answer, applying, asides, contained, fieldsOf, filledStore, following, reacting, run, started, stream, together, untimed, withFields, withoutFields } from "../runtime/index.vibe"
+import { Time } from "../runtime/index.vibe"
+import { type SpokenChatContext, type SpokenChatLease, type TalkTurnGuard, VoiceWords, noteTalkTurn } from "../voice/voice.vibe"
+import { FileContext, documentObservation } from "./file-context.vibe"
+import { inboxDraftOnScreen, nativeScreenShown, screenSensitive, screenShown, screenVisit, type CapturedScreen, type InboxScreenDraft, type ScreenVisit } from "./screen-control.vibe"
+import { MapsContext, mapsDirectionsIn, openMapsDirections, relayingMaps } from "./maps-context.vibe"
+import { type MediaCard, MediaReview, mediaReview, noted, ranDirect, standing } from "./media-review.vibe"
+import {
+  applyPendingReviewDecisions, capturePendingReviews, emptyPendingReviews, hasSlackSendDraft,
+  hasTelegramSendProposal, parsePendingReviewDecisions, type PendingReviewSnapshot,
+} from "./pending-reviews.vibe"
+import { SlackDesk } from "../slack/desk.vibe"
+import { TelegramDesk } from "../telegram/desk.vibe"
+import { agentWarmUp } from "./warm-up.vibe"
+import { type Locating, heldForTurn } from "./locating.vibe"
+import { type ContactAttachmentScope, contactFileSendCurrent, contactFileTargetCurrent } from "./contact-attachments.vibe"
+import { type Attached, type Board, type BrowserPageOffer, type CommsRequest, type DraftSeat, type HistoryBounds, type Line, type Mending, type PostedMessage, type StoredNotice, Talk, keepUpTo, talk } from "./talk.vibe"
+import { Views, carried, carriedAloud, delivery, handoffs, openingReceipt, pageIn, preparedIn, resendWithoutMode } from "./views.vibe"
+import { attachmentAuthority, dropFiles, readFiles, rememberFiles, retireTranscript, sameBinding, stageFiles } from "./attachments.vibe"
+import { readMessage, readPage } from "./read-aloud.vibe"
+import { executeVoiceModeCommand, voiceModeCommand } from "../settings/voice-command.vibe"
+import { phoneStatus } from "../settings/status.vibe"
+import { withoutTurnTags } from "./words.ts"
+import { type DraftAddress, exchangePhoneDraft, readPhoneDraft } from "./draft-device.vibe"
+import { adoptEarlierDraft } from "./earlier-draft.vibe"
+import { offerRecordingSummary } from "./recording-summary.vibe"
+import { From } from "../runtime/index.vibe"
+
+service Turns {
+  readonly controller: TurnController
+  readonly streamed: (clientMessageId: string) => boolean
+  /** One request of a plugin's own protocol to the agent beside the turn, as the turn's transport sends it. */
+  readonly ask: (path: string, body: unknown) => Promise<unknown>
+  /**
+   * Hand `keep` the send key of the next message posted with `text`, and wait for it before the message leaves; once,
+   * and never for another message. The answer stops waiting.
+   */
+  readonly beforePost: (text: string, keep: (clientMessageId: string) => Promise<void>) => () => void
+}
+
+function clientMessageOf(body: unknown): string | undefined {
+  return typeof body === "object" && body !== null && "clientMessageId" in body && typeof body.clientMessageId === "string"
+    ? body.clientMessageId : undefined
+}
+
+function textOf(body: unknown): string | undefined {
+  return typeof body === "object" && body !== null && "text" in body && typeof body.text === "string" ? body.text : undefined
+}
+
+const turns = Layer.effect(Turns, effect {
+  const { runtime } = try Agent
+  let streamed: string | undefined
+  let waiting: { readonly text: string; readonly keep: (clientMessageId: string) => Promise<void> } | undefined
+  const transport: TurnTransport = {
+    request: (path, body, headers) => {
+      if (clientMessageOf(body) === streamed) streamed = undefined
+      return runtime.request(path, body, headers)
+    },
+    stream: (path, body, signal, headers) => {
+      const id = clientMessageOf(body)
+      streamed = id
+      const go = () => runtime.stream(path, body, signal, headers)
+      const keeping = waiting
+      if (keeping === undefined || id === undefined || textOf(body) !== keeping.text) return go()
+      waiting = undefined
+      return keeping.keep(id).then(go, go)
+    },
+  }
+  return {
+    controller: new TurnController(transport),
+    streamed: (id) => id === streamed,
+    ask: (path, body) => runtime.request(path, body),
+    beforePost: (text, keep) => {
+      const armed = { text, keep }
+      waiting = armed
+      return () => { if (waiting === armed) waiting = undefined }
+    },
+  }
+})
+
+const titled = Schema.Struct({ ...ConversationRecord.fields, title: Schema.String })
+const listing = () => Schema.Struct({ conversations: Schema.Array(titled) })
+const made = () => Schema.Struct({ conversation: titled })
+const page = () => Schema.Struct({
+  messages: Schema.Array(Schema.Struct({ id: Schema.NonEmptyString, role: Schema.Literals(["user", "assistant"]), text: Schema.String,
+    timestamp: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))), clientMessageId: Schema.optionalKey(Schema.String),
+    failureKind: Schema.optionalKey(Schema.String), abortCause: Schema.optionalKey(Schema.String), cloudCode: Schema.optionalKey(Schema.String),
+    untold: Schema.optionalKey(Schema.Array(Schema.String)) })),
+  hasMore: Schema.optionalKey(Schema.Boolean), hasEarlier: Schema.optionalKey(Schema.Boolean), hasLater: Schema.optionalKey(Schema.Boolean),
+})
+const pageEdge = () => Schema.Struct({ messages: Schema.Array(Schema.Struct({ id: Schema.NonEmptyString })) })
+const hits = () => Schema.Struct({ results: Schema.Array(Schema.Struct({ conversationId: Schema.NonEmptyString, roomId: Schema.NonEmptyString, messageId: Schema.String, role: Schema.Literals(["user", "assistant"]), text: Schema.String })) })
+
+/** Eliza's pinned history contract projects a redacted body to this exact text. */
+const privateHistoryNotice = "[Private information removed]"
+
+const slotted = Schema.fromJsonString(Schema.Struct({
+  revision: Schema.Int,
+  text: Schema.String,
+  sending: Schema.Boolean,
+  lastSentId: Schema.optionalKey(Schema.String),
+  lastSentWire: Schema.optionalKey(Schema.String),
+}))
+
+/** Bytes that are no longer a slot but still read as an object with a draft's text. */
+const readable = Schema.fromJsonString(Schema.Struct({ text: Schema.String, sending: Schema.optionalKey(Schema.Unknown) }))
+const jsonText = Schema.fromJsonString(Schema.String)
+
+/**
+ * The draft's text that bytes which are no longer a slot still hold, whole or cut short, and whether it may have been
+ * sending: only bytes that said `"sending": false` are an ordinary draft. Nothing comes back from bytes with no text.
+ */
+function salvaged(raw: string): { text: string; sending: boolean } | undefined {
+  const whole = Schema.decodeUnknownOption(readable)(raw)
+  const cut = /"text"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(raw)?.[1]
+  const text = Option.isSome(whole) ? whole.value.text
+    : cut === undefined ? undefined
+    : Option.getOrUndefined(Schema.decodeUnknownOption(jsonText)(`"${cut.replace(/((?:^|[^\\])(?:\\\\)*)\\(?:u[0-9a-fA-F]{0,3})?$/, "$1")}"`))
+  if (text === undefined || text.trim() === "") return undefined
+  return { text, sending: Option.isSome(whole) ? whole.value.sending !== false : !/"sending"\s*:\s*false/.test(raw) }
+}
+
+const pageSize = 20
+
+type DraftSlot = { key: string; seat: NonNullable<Board["draftSeat"]>; phone?: DraftAddress }
+
+function draftSlot(board: Board, binding: Composer.Binding): DraftSlot | undefined {
+  const seat = board.draftSeat
+  if (seat === undefined || seat.number !== binding.owner) return undefined
+  const conversation = board.known(binding.conversation)?.record
+  if (binding.conversation > 0 && conversation === undefined) return undefined
+  const key = [seat.authority.owner, seat.authority.agent, conversation?.id ?? null, conversation?.roomId ?? null]
+  const slot = { key: `heir/assistant/slot-v2/${encodeURIComponent(JSON.stringify(key))}`, seat }
+  if (!native()) return slot
+  const phone = conversation === undefined
+    ? seat.authority
+    : { ...seat.authority, conversation: conversation.id, room: conversation.roomId }
+  return { ...slot, phone }
+}
+
+/** The proof for a current request, pinned to the seat captured before any asynchronous read. */
+effect function ownsSeat(board: Board, seat: Board["draftSeat"]): boolean!!Agent {
+  if (seat === undefined || seat !== board.draftSeat) return false
+  const observed = try attachmentAuthority()
+  return observed !== undefined && seat === board.draftSeat && Attachments.sameArchiveAuthority(seat.authority, observed)
+}
+
+/** Whether the composer holds the conversation showing: a send in hand, something attached, or edits not yet kept. */
+export function holds(composer: Composer.Composer): boolean {
+  return composer.away !== "Free" || Composer.attached(composer.editor) || composer.draft.sync !== "Kept"
+}
+
+/** Whether the conversation showing may give way to another: no turn in flight (`replying`), and nothing `held` there by the composer. */
+export function freedom(replying: boolean, held: boolean, chosen: number) {
+  return { replying, holding: chosen > 0 && held }
+}
+
+effect function readOptionalSupport(): { readonly ok: boolean; readonly takes: boolean }!!Agent {
+  return effect {
+    const read = statusRead(try ask(Agent, HttpClientRequest.get("/api/status"), Schema.Unknown))
+    return { ok: true, takes: sendsOptionalFields(learnPeer(notLearned, read), read) }
+  } catch () => ({ ok: false, takes: false })
+}
+
+// spec/app/assistant/index.md, "The screen is told only to an agent that said, on this connection, that it takes it"
+effect function supported(ticket: number): Conversation.Event!!Agent {
+  const probed = try readOptionalSupport()
+  return { type: "supported", ticket, ok: probed.ok, takes: probed.takes }
+}
+
+function ended(ticket: number, heard: boolean, result: TurnResult | undefined): Conversation.Event {
+  if (result === undefined) return { type: "lose", ticket }
+  return match (result) {
+    when { kind: "Replied" }: { type: "finish", ticket };
+    when { kind: "AgentFailed", let reply }: !heard && reply !== undefined ? { type: "finish", ticket } : { type: "lose", ticket };
+    when { kind: "NotAccepted" }: heard ? { type: "lose", ticket } : { type: "refuse", ticket };
+    when { kind: "RefusedBusy" }: heard ? { type: "lose", ticket } : { type: "refuse", ticket };
+    when { kind: "RefusedStopUnconfirmed" }: heard ? { type: "lose", ticket } : { type: "refuse", ticket };
+    default: { type: "lose", ticket };
+  }
+}
+
+const failures: Readonly<Record<string, Reply.Failure>> = {
+  credential_invalid: "CredentialInvalid", insufficient_credits: "InsufficientCredits", limit_reached: "LimitReached",
+  rate_limited: "LimitReached", provider_issue: "ProviderIssue", timeout: "TimedOut", missing_capability: "MissingCapability",
+  no_provider: "NoProvider",
+}
+
+const isUntoldStep = Schema.is(Schema.Struct({ untold: Schema.Literal(true) }))
+
+// spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined"
+/** The actions of the steps eliza marked untold in a reply's action results, in the order they ran. */
+function untoldSteps(ran: ReadonlyArray<Ran>): readonly string[] {
+  return ran.flatMap(({ action, data }) => isUntoldStep(data) ? [action] : [])
+}
+
+/** The fields of an agent's line that carry its untold steps, none when it marks none. */
+function untoldOf(untold: readonly string[] | undefined): Pick<Line, "untold"> {
+  return untold === undefined || untold.length === 0 ? {} : { untold }
+}
+
+// spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined"
+/** The steps a reply marks untold: those its action results mark, or, for a reply with no failure and no marked step that was resent or has no words, as eliza answers the resend of a reply it already stored with its words alone, those its history row names, read once more if the first read fails. */
+effect function untoldReplied(conversationId: string, reply: TurnReply, resent: boolean): readonly string[]!!Agent {
+  const marked = untoldSteps(reply.actionResults)
+  if (marked.length > 0 || (reply.text !== "" && !resent) || reply.failureKind !== undefined || reply.messageId === "") return marked
+  const path = `/api/conversations/${encodeURIComponent(conversationId)}/messages`
+  const around = HttpClientRequest.get(path, { urlParams: { around: reply.messageId } })
+  let read = ask(Agent, around, page()) catch () => undefined
+  if (read === undefined) read = ask(Agent, around, page()) catch () => undefined
+  return read?.messages.find((one) => one.id === reply.messageId && one.role === "assistant")?.untold ?? []
+}
+
+// spec/app/assistant/reply.md, "The settled reply is the whole final answer, shown and spoken, never the acknowledgment"; spec/app/assistant/reply.md, "A failure refused before any output replaces the streamed text; any other failure is added after it"; spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined"
+function replied(turn: number, result: TurnResult | undefined, untold: readonly string[]): Reply.Event {
+  const failed = (said: TurnReply | undefined, code: string): Reply.Event => ({ type: "failed", turn, kind: failures[said?.failureKind ?? code] ?? "OtherFailure" })
+  if (result === undefined) return { type: "failed", turn, kind: "OtherFailure" }
+  if (result.kind === "Replied") return result.reply.failureKind !== undefined ? failed(result.reply, result.reply.failureKind)
+    : Reply.replyEnding(result.reply.text.length, untold.length) === "Declined" ? { type: "decline", turn }
+    : { type: "done", turn, units: result.reply.text.length }
+  if (result.kind === "AgentFailed") return isCloudFundsRefusal(result) || result.code === "allowance_exhausted" ? { type: "failed", turn, kind: "OutOfFunds" } : failed(result.reply, result.code)
+  if (result.kind === "StoppedByOwner") return { type: "stop", turn }
+  return { type: "failed", turn, kind: "OtherFailure" }
+}
+
+function fixOf(result: TurnResult | undefined): Reply.Fix {
+  const said = result?.kind === "Replied" || result?.kind === "AgentFailed" ? result.reply?.planAction : undefined
+  return said === "sign-in" ? "SignInFix" : said === "funding" ? "FundingFix" : said === "retry" ? "RetryFix" : "NoFix"
+}
+
+// spec/app/assistant/reply.md, "A reply cut off after an action took effect says it was done, or that it needs approval when all it did was ask for approval"
+/** Whether a reply that did not finish had already done something, as the agent says. */
+function cutOffOf(result: TurnResult | undefined): Reply.CutOff {
+  const said = result?.kind === "Replied" || result?.kind === "AgentFailed" ? result.reply?.cutOffEffect : undefined
+  return Reply.cutOffOf(true, 0, 0, said === "applied")
+}
+
+function waitOf(result: TurnResult | undefined): number {
+  const said = result?.kind === "Replied" || result?.kind === "AgentFailed" ? result.reply?.retryAfterMs : undefined
+  return typeof said === "number" ? said : -1
+}
+
+module web {
+  /** @throws {never} */
+  export function zone(): string {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone
+  }
+}
+import { zone } from web
+
+function viewOf(showing: Conversation.Showing): string {
+  return match (showing) {
+    when { tag: "App", let view }: view.toLowerCase();
+    default: "home";
+  }
+}
+
+function messagingPlatformOf(view: View | undefined): MessagingPlatform | undefined {
+  return view === "Telegram" ? "Telegram" : view === "Slack" ? "Slack" : undefined
+}
+
+function showingPlatform(shown: Conversation.Showing): MessagingPlatform | undefined {
+  return match (shown) {
+    when { tag: "App", let view }: messagingPlatformOf(view);
+    default: undefined;
+  }
+}
+
+function messagingAppOf(platform: MessagingPlatform | undefined): Locator.MessagingApp {
+  return platform === "Telegram" ? "OnTelegram" : platform === "Slack" ? "OnSlack" : "NoMessaging"
+}
+
+function shareOf(platform: MessagingPlatform): Prefs.Share {
+  return platform === "Telegram" ? "TelegramContext" : "SlackContext"
+}
+
+const wireChatHeight: Record<Locator.ChatHeight, ChatHeight> = {
+  ChatHidden: "hidden",
+  ChatBar: "bar",
+  ChatTyping: "typing",
+  ChatSheet: "sheet",
+  ChatFull: "full",
+}
+
+// spec/app/assistant/index.md, "The agent is told the view, the time zone, the day only from Calendar, and whether something is selected"; spec/app/assistant/context.md, "The day and the location go only to a peer that takes them, and a sensitive screen sends no optional field"; spec/app/assistant/context.md, "A turn reports the assistant overlay height from the shell detent and dock state, only when the screen is not sensitive and the peer takes optional fields"; spec/app/assistant/context.md, "A turn carries bounded Telegram or Slack context only while that app is in front, authenticated, non-sensitive, allowed by Settings' privacy share, and taken by the peer"; spec/app/assistant/context.md, "A turn carries the page Browser hands it for the tab in front, beside the observation, only to a peer that declares it"; spec/app/assistant/context.md, "A reviewed email or voice-note transcript flag travels in structured turn context, never inside the owner's request text"; spec/app/assistant/context.md, "The time zone told is the one the phone's interface shows, else the one the screen reported, else the one the agent was launched with, else the host's"; spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant's own chat or a review card"
+function observed(
+  told: boolean,
+  context: Conversation.Context,
+  location: LocationObservation | undefined,
+  bridge: MessagingBridgeApi,
+  prefs: Prefs.Preferences,
+  selected?: RendererNote | CalendarObject | MapsSelected | SmsSelection["observation"] | ReturnType<typeof documentObservation> | { readonly kind: "settings"; readonly id: string },
+  front?: PageInFront,
+  email?: ReviewedEmail,
+  useTranscript = false,
+  chatHeight?: ChatHeight,
+  nativeScreen?: NativeScreenOffer,
+) {
+  if (!told) return undefined
+  const platform = showingPlatform(context.showing)
+  const shareAllowed = platform === undefined ? true : Prefs.allows(prefs, shareOf(platform))
+  const raw = platform === undefined ? undefined : bridge.contextOf(platform)
+  const bounded = boundedMessagingContext(raw)
+  const peer = { takes: told, declaresLocation: location !== undefined, declaresPage: front !== undefined }
+  const sendMessaging = platform !== undefined
+    && Locator.sendsMessagingContext(!context.sensitive, messagingAppOf(platform), raw?.authenticated === true, shareAllowed, bounded !== undefined, peer)
+  const section = Pages.selectionOf(context.section)
+  const sensitive = screenSensitive(viewOf(context.showing), context.sensitive || !shareAllowed)
+  const timeZone = Locator.zoneOf(context.zone, "", "", zone())
+  const selectedObject = sensitive ? undefined : front?.selection ?? (selected?.kind === "settings" ? selected : section === "" ? selected : { kind: "settings", id: section })
+  const carriesEmail = Locator.sendsReviewedEmail(email !== undefined, email !== undefined, told)
+  const carriesTranscript = Locator.sendsVoiceNoteTranscript(useTranscript, selectedObject?.kind === "canonical-note", sensitive, told)
+  const carriesChatHeight = chatHeight !== undefined && Locator.sendsChatHeight(!sensitive, told)
+  const view = viewOf(context.showing)
+  const screen = nativeScreen === undefined
+    ? screenShown(view, context.revision, sensitive, told)
+    : nativeScreenShown(nativeScreen, view, context.revision, sensitive, told)
+  const encoded = encodeTurnContext({
+    observation: {
+      view, revision: context.revision, sensitive, timeZone,
+      ...(sensitive || context.day <= 0 ? {} : { calendarDay: { date: dateOfDay(context.day), timeZone } }),
+      ...(selectedObject === undefined ? {} : { selectedObject }),
+      ...(location === undefined ? {} : { location }),
+      ...(carriesChatHeight ? { chatHeight } : {}),
+    },
+    ...(front === undefined || sensitive ? {} : { browserPage: front.page }),
+    ...(screen === undefined ? {} : { screen: screen.description }),
+    ...(carriesEmail && email !== undefined ? { reviewedEmail: email } : {}),
+    ...(carriesTranscript ? { useSelectedVoiceNoteTranscript: true } : {}),
+  }, { optionalFields: told })
+  const askBeforeActing = Prefs.asksBeforeActing(prefs, "WebAction")
+  const withMessaging = sendMessaging && bounded !== undefined ? { ...encoded, messagingContext: bounded } : encoded
+  return { metadata: askBeforeActing ? { ...withMessaging, askBeforeActing: true } : withMessaging, captured: encoded.screen === undefined ? undefined : screen }
+}
+
+// spec/app/assistant/context.md, "A turn carries the location only while the owner allows it, from a screen that is not sensitive, to a peer that declares it, and only a GPS fix at most thirty minutes old or a network answer that still stands"; spec/app/assistant/context.md, "The day and the location go only to a peer that takes them, and a sensitive screen sends no optional field"; spec/app/settings/preferences.md, "Heir shares the phone's location, the Browser page open, or Telegram or Slack screen context with a chat turn, and changes Gmail or Calendar, only when the phone read that the owner allowed it"
+/** Where the phone is for a turn, as the locator holds it once the turn's own reads answered or the wait for them ended. */
+effect function whereabouts(sensitive: boolean, told: boolean): (LocationObservation | undefined)!!(Locating | Talk) {
+  const { board } = try Talk
+  const held = try heldForTurn()
+  if (held === undefined) return undefined
+  const { state, now } = held
+  const position = Locator.gpsCurrent(state, now) ? board.positionFor(state.gps.ticket) : Locator.networkCurrent(state, now) ? board.networkFor(state.network.ticket) : undefined
+  if (position === undefined || !Locator.sendsLocation(state, now, !sensitive, told)) return undefined
+  const accuracy = position.accuracy >= 0 && position.accuracy <= 1_000_000 ? { accuracyMeters: position.accuracy } : {}
+  return { latitude: position.lat / 1e6, longitude: position.lng / 1e6, ...accuracy, capturedAt: Math.trunc(position.taken) }
+}
+
+// spec/app/assistant/context.md, "A spoken turn carries what a typed turn sent at that moment would, the view claim included"; spec/app/assistant/context.md, "A turn reports the assistant overlay height from the shell detent and dock state, only when the screen is not sensitive and the peer takes optional fields"
+service OverlayScreen {
+  readonly snapshot: () => ActiveForegroundContext | undefined
+  readonly publish: (next: ActiveForegroundContext | undefined) => void
+}
+
+const overlayScreenLayer = Layer.sync(OverlayScreen, () => {
+  const shelf = createShelf<ActiveForegroundContext | undefined>(undefined)
+  return { snapshot: shelf.snapshot, publish: shelf.set }
+})
+
+const remoteBrowserPage = Schema.decodeUnknownOption(BrowserPage)
+
+function remoteNoteOf(remote: ActiveForegroundContext | undefined): RendererNote | undefined {
+  const candidate = remote?.snapshot?.selectedObject
+  if (typeof candidate !== "object" || candidate === null) return undefined
+  const record = candidate as Record<string, unknown>
+  if ((record.kind !== "canonical-note" && record.kind !== "canonical-note-source")
+    || typeof record.id !== "string" || typeof record.revision !== "string") return undefined
+  return { kind: record.kind, id: record.id, revision: record.revision }
+}
+
+function remoteFrontOf(remote: ActiveForegroundContext | undefined, revision: number, allowed: boolean, now: number): PageInFront | undefined {
+  if (!allowed || remote?.webUri === undefined || !remote.webUri.startsWith("https://")) return undefined
+  const tabId = remote.packageName ?? "external"
+  const rev = String(revision)
+  const decoded = remoteBrowserPage({
+    tabId,
+    revision: rev,
+    url: remote.webUri,
+    title: remote.title ?? remote.webUri,
+    text: (remote.text ?? "").slice(0, 6000),
+    capturedAt: Math.trunc(now),
+  })
+  if (Option.isNone(decoded)) return undefined
+  return { selection: { kind: "browser-tab", id: tabId, revision: rev }, page: decoded.value }
+}
+
+effect function safariFrontOf(revision: number, now: number): (PageInFront | undefined)!!SafariExtension {
+  const safari = try SafariExtension
+  if (!safari.present) return undefined
+  const status = safari.status() catch () => undefined
+  const url = status?.activeTabUrl ?? undefined
+  if (url === undefined || !url.startsWith("https://") || isSensitiveSafariUrl(url)) return undefined
+  const pages = safari.capturedPages(status?.activeTabTitle ?? "", 1) catch () => []
+  const summary = pages[0]?.summary ?? ""
+  const rev = String(revision)
+  const decoded = remoteBrowserPage({
+    tabId: "safari-active",
+    revision: rev,
+    url,
+    title: status?.activeTabTitle ?? url,
+    text: summary.slice(0, 6000),
+    capturedAt: Math.trunc(now),
+  })
+  if (Option.isNone(decoded)) return undefined
+  return { selection: { kind: "browser-tab", id: "safari-active", revision: rev }, page: decoded.value }
+}
+
+function attachedFrontOf(attachedPage: BrowserPageOffer | undefined, now: number): PageInFront | undefined {
+  if (attachedPage === undefined) return undefined
+  const tabId = attachedPage.tabId ?? `attached:${attachedPage.host}`
+  const rev = attachedPage.revision ?? "1"
+  const decoded = remoteBrowserPage({
+    tabId,
+    revision: rev,
+    url: attachedPage.url,
+    title: attachedPage.title ?? attachedPage.host,
+    capturedAt: Math.trunc(now),
+    ...(attachedPage.content ?? { withheld: "unreadable" }),
+  })
+  if (Option.isNone(decoded)) return undefined
+  return { selection: { kind: "browser-tab", id: tabId, revision: rev }, page: decoded.value }
+}
+
+type ScreenContext = Locator.Machine | Prefs.Machine | MessagingBridge | Location | Time | Talk | NotesSelection | NoteStore | SmsSelectionContext | Telephony | TabHost | SafariExtension | Shell | Layers | Dock.Machine | OverlayScreen
+
+interface ScreenTold {
+  readonly metadata: (TurnContext & { readonly askBeforeActing?: boolean; readonly clientDevice?: { readonly calendarAgendaSource: AgendaSource }; readonly notesFolders?: readonly NoteFolder[]; readonly phoneStatus?: PhoneStatus }) | undefined
+  readonly captured: CapturedScreen | undefined
+  readonly sms: MessageSmsRequest | undefined
+  readonly attachment: Attached | undefined
+}
+
+// spec/app/assistant/context.md, "A turn asked while Files shows a readable document attaches it for that turn"; spec/app/assistant/context.md, "A turn carries the page Browser hands it for the tab in front, beside the observation, only to a peer that declares it"; spec/app/assistant/context.md, "A turn reports the assistant overlay height from the shell detent and dock state, only when the screen is not sensitive and the peer takes optional fields"; spec/app/settings/preferences.md, "Heir shares the phone's location, the Browser page open, or Telegram or Slack screen context with a chat turn, and changes Gmail or Calendar, only when the phone read that the owner allowed it"
+/** What a turn sent now tells the agent of the screen, read as it is sent: a review from Messages uses the same selected SIM its observation names, the open Files document goes as the turn's attachment, the Browser page in front beside the observation, and the live assistant overlay height. */
+effect function screenTold(told: boolean, context: Conversation.Context, transcript?: NoteTranscript, email?: ReviewedEmail, attachedPage?: BrowserPageOffer): ScreenTold!!ScreenContext {
+  const location = try whereabouts(screenSensitive(viewOf(context.showing), context.sensitive), told)
+  const bridge = try MessagingBridge
+  const prefState = try (try Prefs.Machine).get()
+  const shellState = try (try Shell).get()
+  const layerState = try (try Layers).get()
+  const dockState = try (try Dock.Machine).get()
+  const overlayContext = currentSurface().mode === "overlay" ? (try OverlayScreen).snapshot() : undefined
+  const chatHeight = wireChatHeight[Locator.chatHeightOf(
+    shellState.assistant,
+    askHeirDrawn(shellState),
+    Dock.pill(shellState, dockState.tucked),
+  )]
+  const view = viewOf(context.showing)
+  const seeSelection = told && !context.sensitive
+  const nativeScreen = seeSelection && currentSurface().mode === "overlay" ? try getNativeScreen() : undefined
+  // spec/app/assistant/context.md, "An open Account panel reports its fixed section and tab name, and never while signing in"
+  const accountOpen = (view === "settings" || view === "inbox") && layerListed(layerState, accountLayerId)
+  const account = accountOpen ? accountSectionNow() : undefined
+  const accountId = Locator.accountSelection(accountOpen, account?.signingIn === true, accountTabOf(account?.tab))
+  const accountSelected = seeSelection && accountId !== "" ? { kind: "settings" as const, id: accountId } : undefined
+  const seen = seeSelection && view === "notes" ?
+    (transcript === undefined ? try notesSelection() : (try transcriptCurrent(transcript)) ? transcript.record : undefined) : undefined
+  const remoteNote = seeSelection && view === "notes" ? remoteNoteOf(overlayContext) : undefined
+  const note = (seen?.kind === "canonical-note" && !context.selected ? undefined : seen) ?? remoteNote
+  const selection = seeSelection && view === "messages" ? try captureSmsSelection() : undefined
+  const event = seeSelection && view === "calendar" && context.selected ? subjectNow().event : undefined
+  const file = seeSelection && view === "files" ? try (try FileContext).selected() : undefined
+  const place = seeSelection && view === "maps" ? try (try MapsContext).selected() : undefined
+  const attachment = file === undefined ? undefined : try (try FileContext).read(file)
+  const now = try (try Time).now()
+  const localFront = seeSelection && view === "browser" ? try pageInFront(true, Prefs.allows(prefState, "BrowserPage"), now) : undefined
+  const safariFront = localFront === undefined && seeSelection && view === "browser" && Prefs.allows(prefState, "BrowserPage")
+    ? try safariFrontOf(context.revision, now)
+    : undefined
+  const explicitFront = seeSelection ? attachedFrontOf(attachedPage, now) : undefined
+  const front = explicitFront ?? localFront ?? safariFront ?? (seeSelection ? remoteFrontOf(overlayContext, context.revision, Prefs.allows(prefState, "BrowserPage"), now) : undefined)
+  const observation = observed(told, context, location, bridge, prefState, accountSelected ?? note ?? selection?.observation ?? event ?? (file === undefined ? place : documentObservation(file)), front, email, transcript !== undefined, chatHeight, nativeScreen)
+  const turnContext = observation?.metadata
+  const agenda = turnContext?.observation?.calendarDay === undefined || view !== "calendar" ? undefined : subjectNow().agenda
+  const folders = seeSelection && turnContext !== undefined ? try notesFolders() : undefined
+  const foldered = turnContext === undefined ? undefined : {
+    ...turnContext,
+    ...(agenda === undefined ? {} : { clientDevice: { calendarAgendaSource: agenda } }),
+    ...(folders === undefined ? {} : { notesFolders: folders }),
+  }
+  const status = told ? try phoneStatus() : undefined
+  const metadata = foldered === undefined || status === undefined || !Locator.sendsPhoneStatus(context.sensitive, true, { takes: told, declaresLocation: location !== undefined, declaresPage: front !== undefined }) ? foldered : { ...foldered, phoneStatus: status }
+  const sms = view === "messages" ? { selection: metadata?.observation?.selectedObject?.kind === "sms-subscription" ? selection : undefined } : undefined
+  return { metadata, captured: observation?.captured, sms, attachment }
+}
+
+// spec/app/assistant/context.md, "A spoken turn carries what a typed turn sent at that moment would, the view claim included"; spec/app/voice/index.md, "A heard turn waits for the send in hand, is sent once after it, and is given up quietly only after 30 s"
+/** Voice reads the observation of each spoken turn here, as a typed turn sent from that screen would read it. */
+export const spokenScreen = started(effect {
+  const { memory } = try VoiceWords
+  const context = try Effect.context<ScreenContext>()
+  const chatContext = try Effect.context<SpokenChatContext | Composer.Machine | KeyValueStore.KeyValueStore | Time>()
+  const { board, writer } = try Talk
+  const chats = try Chats.Machine
+  const composer = try Composer.Machine
+  const conversation = try Conversation.Machine
+  const free = effect {
+    return !Chats.making(try chats.get()) && !Conversation.inFlight((try conversation.get()).turn) && (try composer.get()).away === "Free"
+      && board.sendWhenMade === 0 && board.waitingRequest === undefined && board.postingRequest === undefined
+  }
+  const changes = Stream.mergeAll([Stream.as(chats.changes, undefined), Stream.as(conversation.changes, undefined), Stream.as(composer.changes, undefined), boardChanges(board)], { concurrency: "unbounded" })
+  memory.chat = { context: chatContext, writer, free, changes, begin: (session, turn, current) => Effect.provideContext(spokenChat(session, turn, current), chatContext) }
+  memory.screen = (shown) => Effect.provideContext(screenTold(true, shown), context)
+}, "telling voice the screen")
+
+/** Each change of the board, from the moment it is run. */
+function boardChanges(board: Board): Stream.Stream<void> {
+  return Stream.callback<void>((queue) => acquireRelease(
+    sync(() => board.subscribe(() => { Queue.offerUnsafe(queue, undefined) })),
+    (off) => sync(off),
+  ))
+}
+
+// spec/app/voice/index.md, "Talk keeps what it sends in the selected Ask Heir conversation"
+effect function spokenChat(session: number, turn: number, current: boolean!!): (SpokenChatLease | undefined)!!(Agent | Chats.Machine | Composer.Machine | Conversation.Machine | Talk | KeyValueStore.KeyValueStore | Time | Device | VoiceBridge | VoiceWords | Voice.Machine | Speaker) {
+  const { board } = try Talk
+  const agent = try Agent
+  const apps = try Effect.context<Agent | KeyValueStore.KeyValueStore | Time>()
+  const audio = try Effect.context<Device | VoiceBridge | VoiceWords | Voice.Machine | Speaker>()
+  const chats = try Chats.Machine
+  const composer = try Composer.Machine
+  const refused = (guard: TalkTurnGuard) => effect {
+    try noteTalkTurn(guard, session, turn)
+    return undefined
+  }
+  const seat = board.draftSeat
+  const heldBack = effect {
+    if (seat === undefined || seat !== board.draftSeat) return "NoSeat" as const
+    if (!(try current)) return "TurnRetired" as const
+    return (try ownsSeat(board, seat)) ? undefined : "NoSeat" as const
+  }
+  const unseated = try heldBack
+  if (seat === undefined || unseated !== undefined) return try refused(unseated ?? "NoSeat")
+  const changed = boardChanges(board)
+  const retiredSeat = Stream.filter(Stream.concat(Stream.succeed(undefined), changed), () => board.draftSeat !== seat)
+  const started = try chats.get()
+  let chosen = started.chosen
+  if (chosen === 0) {
+    const empty = (writing: Composer.Composer) =>
+      writing.binding.owner === seat.number && writing.binding.conversation === 0 && writing.slot === "Open"
+      && writing.away === "Free" && !writing.unsettled && writing.draft.sync === "Kept" && !Composer.content(writing.editor)
+      && !Composer.attached(writing.editor) && board.snapshot().typed === "" && board.sendWhenMade === 0
+      && board.waitingRequest === undefined && board.postingRequest === undefined
+    if (!empty(try composer.get())) return try refused("DraftInBlankChat")
+    const begin = { type: "start", replying: false, holding: false } as const
+    if (seat !== board.draftSeat || !(try current) || !(try contained(chats.send(begin, (live) =>
+      live.chosen === 0 && live.make.id === started.make.id && seat === board.draftSeat && empty(Effect.runSync(composer.get()))), "starting a chat for Talk"))) return try refused("ChatNotMade")
+    const ticket = started.make.id + 1
+    const made = Stream.runHead(Stream.filter(chats.changes, (live) =>
+      live.make.id > ticket || (live.make.id === ticket && !Chats.making(live))))
+    const answer = try Effect.raceFirst(made, Effect.as(Stream.runHead(retiredSeat), Option.none<Chats.Chats>()))
+    if (Option.isNone(answer) || answer.value.make.id !== ticket || answer.value.make.outcome !== "Confirmed") return try refused("ChatNotMade")
+    chosen = answer.value.chosen
+  }
+  const record = board.known(chosen)?.record
+  if (record === undefined) return try refused("RecordMissing")
+  const lost = try heldBack
+  if (lost !== undefined) return try refused(lost)
+  const selected = effect {
+    const live = try chats.get()
+    const now = board.known(live.chosen)?.record
+    return board.draftSeat === seat && live.chosen === chosen && now?.id === record.id && now?.roomId === record.roomId
+  }
+  if (!(try selected)) return try refused("SelectionMoved")
+  const retired = Stream.filterEffect(
+    Stream.merge(Stream.succeed(undefined), Stream.merge(changed, Stream.as(chats.changes, undefined))),
+    () => Effect.map(selected, (matches) => !matches),
+  )
+  const verified = Effect.provideService(effect {
+    return (try selected) && (try ownsSeat(board, seat)) && (try selected)
+  }, Agent, agent)
+  return {
+    session, turn, record, authority: seat.authority, conversation: chosen, current: selected, verified, retired,
+    settleCommand: effect (spoken, answer, sourceCurrent, readAfterSwitch) => {
+      if (!(try verified) || !(try sourceCurrent)) return false
+      const live = try chats.get()
+      if (live.around !== 0) return false
+      const id = `talk-command-${session}-${turn}`
+      board.append(live.page.ticket, chosen, { id, mine: true, text: spoken, phoneCommand: true })
+      board.append(live.page.ticket, chosen, { id: `${id}-answer`, mine: false, text: answer, phoneCommand: true })
+      if (!readAfterSwitch) return false
+      const sameChat = effect {
+        const now = try chats.get()
+        return now.around === 0 && now.page.ticket === live.page.ticket && (try sourceCurrent) && (try selected)
+      }
+      fork.detached Effect.interruptible(Effect.provideContext(sayVoiceSwitch(session, turn, answer, sameChat, retired), audio))
+      return true
+    },
+    settle: effect (result, spoken, resent) => {
+      try Effect.provideService(Effect.provideService(
+        settleSpoken(board, seat, chosen, record, result, spoken, resent, current), Chats.Machine, chats), Agent, agent)
+      fork.detached Effect.provideContext(syncHeirApps(result.reply.actionResults, { conversation: chosen, message: result.reply.messageId }), apps)
+    },
+  }
+}
+
+// spec/app/voice/index.md, "Talk keeps what it sends in the selected Ask Heir conversation"
+effect function sayVoiceSwitch(session: number, turn: number, text: string, sameChat: boolean!!, retired: Stream.Stream<void>): void!!(Device | VoiceBridge | VoiceWords | Voice.Machine | Speaker) {
+  const voice = try Voice.Machine
+  const device = try Device
+  const sameTurn = (state: Voice.Voice) => state.session === session && state.turn === turn
+  const quiet = (state: Voice.Voice) => sameTurn(state) && state.phase === "Idle" && !state.latched && state.mic === "Off" && state.recorder.stage === "Closed"
+  const canRead = effect {
+    return (try sameChat) && (try device.showing()) && quiet(try voice.get())
+  }
+  if (!(try sameChat) || !(try device.showing())) return
+  const ended = Stream.runHead(Stream.filter(voice.changes, (state) => !sameTurn(state) || state.phase === "Failed" || quiet(state)))
+  const stopped = Effect.raceFirst(ended, Effect.as(Stream.runHead(retired), Option.none<Voice.Voice>()))
+  const result = try Effect.timeoutOption(stopped, "5 seconds")
+  if (Option.isNone(result) || Option.isNone(result.value) || !quiet(result.value.value)) return
+  try ignore(readPage({ item: turn, source: "voice-confirmation", words: text, current: () => canRead, retire: () => succeed(undefined) }))
+}
+
+const maxEmailDraftOffers = 20
+
+effect function recordEmailDraft(board: Board, seat: DraftSeat, conversation: number, conversationId: string, message: string, draft: EmailDraftHandoff | undefined): void!! {
+  if (draft === undefined || board.draftSeat !== seat) return
+  const existing = board.snapshot().emailDrafts
+  const id = draft.requestMessageId
+  if (existing.some((one) => one.id === id)) return
+  const offer = { id, conversation, conversationId, message, draft, status: "pending" as const }
+  board.change({ emailDrafts: [...existing, offer].slice(-maxEmailDraftOffers) })
+  const handed = board.emailDraftHanded
+  if (handed !== undefined) fork.detached handed(offer)
+}
+
+effect function settleSpoken(board: Board, seat: DraftSeat, selected: number, record: ConversationRecord, result: Extract<TurnResult, { kind: "Replied" }>, spoken: string, resent: boolean, current: boolean!!): void!!(Agent | Chats.Machine) {
+  const untold = try untoldReplied(record.id, result.reply, resent)
+  if (!(try ownsSeat(board, seat)) || !(try current)) return
+  const chats = try Chats.Machine
+  const live = try chats.get()
+  const bound = board.known(live.chosen)?.record
+  if (live.chosen !== selected || live.around !== 0 || board.draftSeat !== seat
+    || bound?.id !== record.id || bound?.roomId !== record.roomId) return
+  const page = live.page.ticket
+  const { userMessageId, messageId, text, failureKind, cloudCode } = result.reply
+  if (failureKind === undefined) {
+    try recordEmailDraft(board, seat, selected, record.id, messageId, emailDraftIn(result.reply.actionResults, userMessageId))
+  }
+  const lines: Line[] = []
+  if (userMessageId !== undefined && userMessageId !== "") lines.push({ id: userMessageId, mine: true, text: spoken })
+  if (messageId !== "" && messageId !== userMessageId) {
+    const failure = failureKind === undefined ? undefined : Reply.readAgain(failures[failureKind] ?? "OtherFailure", cloudCode !== undefined)
+    lines.push({ id: messageId, mine: false, text, ...(failure === undefined ? {} : { failure }), ...untoldOf(untold) })
+  }
+  const prior = board.page(page)
+  const added = lines.filter((line) => !prior.some((other) => other.id === line.id))
+  if (added.length === 0) return
+  for (const line of added) board.messageNumber(line.id)
+  board.putPage(page, selected, [...prior, ...added])
+  try keepUpTo(board, added.length, (now) => board.draftSeat === seat
+    && now.chosen === selected && now.around === 0 && now.page.ticket === page)
+}
+
+function mutatedWorkflows(actionResults: ReadonlyArray<Ran>): boolean {
+  return actionResults.some(({ action, data }) => {
+    if (action !== "WORKFLOW" && action !== "OWNER_ROUTINES" && action !== "OWNER_REMINDERS") return false
+    if (typeof data !== "object" || data === null) return false
+    const record = data as Record<string, unknown>
+    if (record.code !== undefined || record.outcome !== undefined || record.failedResult !== undefined || record.untold === true) return false
+    if (action === "WORKFLOW") return record.mutationApplied === true
+    if (action === "OWNER_ROUTINES") {
+      return !Array.isArray(record.routines) && typeof record.routineId === "string" && record.routineId !== ""
+    }
+    return !Array.isArray(record.reminders)
+  })
+}
+
+// spec/app/calendar/agent.md, "The card shows in Ask Heir too, under the reply that filed its request, typed or spoken"; spec/app/calendar/index.md, "A committed Calendar change in a reply reads the day again once, in front or not"; spec/app/workflows/list.md, "Story: Find a workflow"
+/** Bring the apps a reply's actions changed up to date: clock, reminders, notes, workflows, and Calendar. */
+effect function syncHeirApps(actionResults: ReadonlyArray<Ran>, reply: { readonly conversation: number; readonly message: string }): void!!(Agent | KeyValueStore.KeyValueStore | Time) {
+  const ranClock = actionResults.some((result) => result.action.startsWith("CLOCK_") || /clock|alarm|timer|world/i.test(result.action))
+  const ranReminders = actionResults.some((result) => result.action === "REMINDERS_MANAGE" || result.action === "OWNER_REMINDERS" || /reminder/i.test(result.action))
+  const ranNotes = actionResults.some((result) => result.action.startsWith("NOTES_") && result.action !== "NOTES_LIST" && result.action !== "NOTES_GET")
+  const ranWorkflows = mutatedWorkflows(actionResults)
+  const ranTelegramSend = hasTelegramSendProposal(actionResults)
+  const ranSlackSend = hasSlackSendDraft(actionResults)
+  const ctx = try Effect.context<never>()
+  const reviews = Context.getOption(ctx, CalendarReviews)
+  const filed = Option.isSome(reviews) && reviews.value.asked.file(reply.conversation, reply.message, actionResults)
+  const ranCalendar = directCalendarChanged(actionResults)
+  if (!ranClock && !ranReminders && !ranNotes && !ranWorkflows && !filed && !ranCalendar && !ranTelegramSend && !ranSlackSend) return
+  if (filed && Option.isSome(reviews)) try reviews.value.relist()
+  if (ranCalendar && Option.isSome(reviews)) try reviews.value.syncNow()
+  if (ranTelegramSend) {
+    const telegram = Context.getOption(ctx, TelegramDesk)
+    if (Option.isSome(telegram)) try telegram.value.look()
+  }
+  if (ranSlackSend) {
+    const slack = Context.getOption(ctx, SlackDesk)
+    if (Option.isSome(slack)) try slack.value.reload()
+  }
+  if (ranClock) {
+    const alarms = Context.getOption(ctx, Alarms.Machine)
+    const timers = Context.getOption(ctx, Timers.Machine)
+    const world = Context.getOption(ctx, World.Machine)
+    const stopwatch = Context.getOption(ctx, Stopwatch.Machine)
+    if (Option.isSome(alarms) && Option.isSome(timers) && Option.isSome(world) && Option.isSome(stopwatch)) {
+      try ignore(Effect.provide(syncClockNow(), Layer.mergeAll(
+        Layer.succeed(Alarms.Machine, alarms.value),
+        Layer.succeed(Timers.Machine, timers.value),
+        Layer.succeed(World.Machine, world.value),
+        Layer.succeed(Stopwatch.Machine, stopwatch.value),
+      )))
+    }
+  }
+  if (ranReminders) {
+    const reminders = Context.getOption(ctx, Reminders.Machine)
+    if (Option.isSome(reminders)) {
+      try ignore(Effect.provide(syncRemindersNow(), Layer.succeed(Reminders.Machine, reminders.value)))
+    }
+  }
+  if (ranNotes) {
+    const notes = Context.getOption(ctx, Notes.Machine)
+    const editor = Context.getOption(ctx, NotesEditor.Machine)
+    const trash = Context.getOption(ctx, NotesTrash.Machine)
+    const link = Context.getOption(ctx, NotesLink.Machine)
+    const voice = Context.getOption(ctx, NotesVoice.Machine)
+    if (Option.isSome(notes) && Option.isSome(editor) && Option.isSome(trash) && Option.isSome(link) && Option.isSome(voice)) {
+      try ignore(Effect.provide(syncNotesNow(), Layer.mergeAll(
+        Layer.succeed(Notes.Machine, notes.value),
+        Layer.succeed(NotesEditor.Machine, editor.value),
+        Layer.succeed(NotesTrash.Machine, trash.value),
+        Layer.succeed(NotesLink.Machine, link.value),
+        Layer.succeed(NotesVoice.Machine, voice.value),
+      )))
+    }
+  }
+  if (ranWorkflows) {
+    const workflows = Context.getOption(ctx, WorkflowsList.Machine)
+    const api = Context.getOption(ctx, WorkflowsApi)
+    const rows = Context.getOption(ctx, WorkflowRows)
+    if (Option.isSome(workflows) && Option.isSome(api) && Option.isSome(rows)) {
+      try ignore(Effect.provide(syncWorkflowsNow(), Layer.mergeAll(
+        Layer.succeed(WorkflowsList.Machine, workflows.value),
+        Layer.succeed(WorkflowsApi, api.value),
+        Layer.succeed(WorkflowRows, rows.value),
+      )))
+    }
+  }
+}
+
+// spec/app/assistant/index.md, "Every message asked is posted exactly once, under a new ticket, whoever gave the text, with the screen showing and never a sensitive one"; spec/app/assistant/index.md, "The first word of a reply shows that the agent has the message, and a withdrawal that came too late stops it there"
+// spec/app/assistant/composer.md, "A quoted message goes with the next send, until the owner removes the quote"
+/** Retiring the displayed archive also retires the picker's matching preview ticket. */
+effect function bindArchiveAuthority(board: Board, authority: Attachments.ArchiveAuthority | undefined): void!!Attachments.Machine {
+  if (!board.bindArchiveAuthority(authority)) return
+  const picker = try Attachments.Machine
+  if (Attachments.canClosePreview(try picker.get())) try ignore(picker.send({ type: "closePreview" }))
+}
+
+/** Record a settled typed reply, offer any recording summary or device reviews, and hold post-reply view handoffs. */
+effect function settleReplied(input: {
+  readonly ticket: number
+  readonly told: boolean
+  readonly context: Conversation.Context
+  readonly seat: DraftSeat
+  readonly chosen: number
+  readonly conversationId: string
+  readonly pageTicket: number
+  readonly mine: Line
+  readonly visit: ScreenVisit | undefined
+  readonly asked: number
+  readonly directFiles: boolean
+  readonly requestedFiles: Effect.Success<ReturnType<MediaReview.Shape["filesContext"]>>
+  readonly outsideOrigin: Effect.Success<ReturnType<MediaReview.Shape["filesOrigin"]>>
+  readonly enrolled: Effect.Success<ReturnType<MediaReview.Shape["session"]>>
+  readonly messageTarget: Effect.Success<ReturnType<MediaReview.Shape["messageTarget"]>>
+  readonly voicemail: Effect.Success<ReturnType<MediaReview.Shape["voicemailTarget"]>>
+  readonly sms: Effect.Success<ReturnType<typeof screenTold>>["sms"]
+  readonly inboxDraft: InboxScreenDraft | undefined
+  readonly transcript: ReturnType<Board["snapshot"]>["transcript"]
+  readonly result: Extract<TurnResult, { kind: "Replied" }>
+  readonly untold: readonly string[]
+  readonly pendingBeforeTurn: PendingReviewSnapshot
+}): void!!(Views | Agent | Device | KeyValueStore.KeyValueStore | Turns | Chats.Machine | Conversation.Machine | Talk | MediaReview | NoteStore | Time) {
+  const { board } = try Talk
+  const { streamed } = try Turns
+  const history = try Chats.Machine
+  const conversation = try Conversation.Machine
+  const views = try Views
+  const review = try MediaReview
+  const { ticket, told, context, seat, chosen, conversationId, pageTicket, mine, visit, asked, directFiles, requestedFiles, outsideOrigin, enrolled, messageTarget, voicemail, sms, inboxDraft, transcript, result, untold, pendingBeforeTurn } = input
+  const prepared = told ? preparedIn(result.reply.actionResults, views.clientId) : undefined
+  const page = told ? pageIn(result.reply.actionResults, views.clientId) : undefined
+  let continueFiles: Effect.Effect<void> | undefined
+  let openAsked: (boolean!!) | undefined
+  if (result.reply.userMessageId !== undefined) {
+    board.messageNumber(result.reply.userMessageId)
+    board.rename(pageTicket, mine, result.reply.userMessageId)
+  }
+  board.messageNumber(result.reply.messageId)
+  if (result.reply.text !== "" || result.reply.failureKind !== undefined || result.reply.actionResults.length > 0 || untold.length > 0) board.append(pageTicket, chosen, { id: result.reply.messageId, mine: false, text: result.reply.text, ...untoldOf(untold) })
+  const recordingSummary = transcript === undefined || result.reply.failureKind !== undefined
+    ? undefined : try offerRecordingSummary({ source: transcript.offered, seat, conversation: chosen,
+      conversationId, message: result.reply.messageId }, result.reply.text)
+  if (board.draftSeat === seat) board.change({ recordingSummary })
+  if (result.reply.failureKind === undefined) {
+    try recordEmailDraft(board, seat, chosen, conversationId, result.reply.messageId, emailDraftIn(result.reply.actionResults, result.reply.userMessageId))
+    const chatDecisions = streamed(result.clientMessageId) ? parsePendingReviewDecisions(result.reply.actionResults) : []
+    if (chatDecisions.length > 0 && board.draftSeat === seat && (try history.get()).chosen === chosen
+      && (try conversation.get()).context.revision === context.revision && !context.sensitive) {
+      try applyPendingReviewDecisions(chatDecisions, pendingBeforeTurn, board, "Chat")
+    }
+  }
+  fork.detached syncHeirApps(result.reply.actionResults, { conversation: chosen, message: result.reply.messageId })
+  if (enrolled !== undefined && result.reply.userMessageId !== undefined) {
+    const replied = streamed(result.clientMessageId)
+    const stillAuthored = effect {
+      return board.draftSeat === seat && board.lastSentId === result.clientMessageId
+        && (try views.current()) === asked && (try history.get()).chosen === chosen
+    }
+    const currentFiles = effect {
+      const now = try conversation.get()
+      return (try stillAuthored) && Conversation.canFinish(now, ticket) && !now.turn.stopping
+        && !now.context.sensitive && now.context.revision === context.revision
+    }
+    const report = (note: string) => {
+      if (board.draftSeat === seat) board.change({ mediaNotes: noted(board.snapshot().mediaNotes, { conversation: chosen, text: note }) })
+    }
+    const eligible = replied && result.reply.failureKind === undefined
+    const inFiles = !directFiles || requestedFiles === undefined || !eligible
+      ? undefined : { files: requestedFiles, current: currentFiles, report }
+    const continued = effect {
+      const now = try conversation.get()
+      return (try stillAuthored) && now.turn.send.id === ticket && !now.turn.stopping && !now.context.sensitive
+    }
+    const outsideFiles = !directFiles || outsideOrigin === undefined || !eligible || !(try currentFiles)
+      ? undefined : { origin: outsideOrigin, ticket, current: continued, report,
+        hold: (work: Effect.Effect<void>) => { continueFiles = work } }
+    const media = try review.pending(enrolled, result.reply.userMessageId, chosen, context.revision, messageTarget,
+      { messageId: result.reply.messageId, clientMessageId: result.clientMessageId, conversationId, pageTicket,
+        actionResults: replied ? result.reply.actionResults : [], ...(visit === undefined ? {} : { screenVisit: visit }), ...(sms === undefined ? {} : { sms }),
+        ...(inboxDraft === undefined ? {} : { inboxDraft }),
+        ...(voicemail === undefined ? {} : { voicemail }), ...(inFiles === undefined ? {} : { directFiles: inFiles }),
+        ...(outsideFiles === undefined ? {} : { outsideFiles }) })
+    // spec/app/browser/index.md, "A page the owner's whole message asked for opens at once, typed or spoken, and any other page waits for the owner's Open"
+    if (eligible && ranDirect(result.reply.actionResults)) openAsked = review.openAsked(enrolled, result.reply.userMessageId, result.reply.actionResults, continued, visit, inboxDraft)
+    if (board.lastSentId === result.clientMessageId && (try conversation.get()).context.revision === context.revision
+      && (try history.get()).chosen === chosen) {
+      const kept = keptReviews(board.snapshot().media, chosen)
+      const refreshed = kept.map((card) =>
+        card.decision !== "Deciding" && card.operation.type === "browser_navigate"
+        && media.some((next) => next.id === card.id && next.digest === card.digest)
+          ? (card.reasked ? card : { ...card, reasked: true }) : card)
+      board.change({ media: [...refreshed, ...media.filter((card) => !kept.some((held) => held.id === card.id && held.digest === card.digest))] })
+      // spec/app/phone/index.md, "The agent reads the newest calls of the window the owner asked about, and only missed ones when asked"
+      for (const card of media) if (card.asked === true) fork.detached review.decide(card, true)
+    }
+  }
+  if (continueFiles !== undefined) try views.hold(ticket, { asked, continueFiles })
+  else if (page !== undefined) try views.hold(ticket, { asked, page })
+  else if (openAsked !== undefined) {
+    const ownView = prepared !== undefined && ["browser", "phone", "contacts", "calendar", "messages"].includes(prepared.navigationBinding.viewId.toLowerCase())
+    try views.hold(ticket, { asked, openAsked, ...(prepared === undefined ? {} : { handoff: prepared, handoffAfter: !ownView }) })
+  }
+  else if (prepared !== undefined) try views.hold(ticket, { asked, handoff: prepared })
+  else if (result.reply.failureKind === undefined) {
+    const directions = mapsDirectionsIn(result.reply.actionResults)
+    if (directions !== undefined) try views.hold(ticket, { asked, directions })
+  }
+}
+
+// spec/app/assistant/cards.md, "A phone step's review is live only on the screen its reply was asked from, and once that screen changes an undecided one says it was withdrawn"
+/** The review cards a typed turn keeps: each whose decision is under way, and every other card of `conversation` the owner reads by text, which stays under its reply, withdrawn once its screen changes or a newer message is sent. */
+function keptReviews(media: ReadonlyArray<MediaCard>, conversation: number): ReadonlyArray<MediaCard> {
+  return media.filter((card) => card.decision === "Deciding" || (card.conversation === conversation && card.spoken === undefined && card.spokenSms === undefined))
+}
+
+// spec/app/assistant/context.md, "A reviewed email or voice-note transcript flag travels in structured turn context, never inside the owner's request text"
+effect function ensureOptionalFieldsSupport(told: boolean, needsStructured: boolean): boolean!!(Agent | Conversation.Machine) {
+  if (told || !needsStructured) return told
+  const conversation = try Conversation.Machine
+  const current = try conversation.get()
+  if (current.observing) return true
+  if (current.support.status === "Loaded") return false
+  const probed = try readOptionalSupport()
+  const after = try conversation.get()
+  if (probed.ok && Conversation.canSupported(after, after.support.ticket)) {
+    try ignore(conversation.send({ type: "supported", ticket: after.support.ticket, ok: true, takes: probed.takes }))
+  }
+  return (probed.ok && probed.takes) || (try conversation.get()).observing
+}
+
+// spec/app/assistant/context.md, "A reviewed email or voice-note transcript flag travels in structured turn context, never inside the owner's request text"
+effect function reviewedEmailForSend(heldMail: boolean, attachment: MailQuestion | undefined, told: boolean): { readonly ok: boolean; readonly email?: ReviewedEmail }!!MailQuestions {
+  const mail = try MailQuestions
+  const email = heldMail
+    ? (attachment !== undefined && attachment === mail.attached() ? (reviewedMail(attachment) catch () => undefined) : undefined)
+    : undefined
+  if (heldMail && !Locator.sendsReviewedEmail(true, email !== undefined, told)) {
+    if (email === undefined) mail.show({ failure: "changed" })
+    return { ok: false }
+  }
+  return { ok: true, email }
+}
+
+// spec/app/assistant/context.md, "A reviewed email or voice-note transcript flag travels in structured turn context, never inside the owner's request text"
+function structuredAttachmentsReady(
+  held: Composer.Message,
+  exactNote: boolean,
+  screen: TurnContext | undefined,
+  sensitive: boolean,
+  told: boolean,
+): { readonly exact: boolean; readonly carried: boolean } {
+  const exact = !held.transcript || (
+    Locator.sendsVoiceNoteTranscript(true, exactNote, sensitive, told)
+    && screen?.useSelectedVoiceNoteTranscript === true
+  )
+  const carried = Locator.turnContextCarriesAttachment(
+    held.mail, screen?.reviewedEmail !== undefined, held.transcript, exactNote, sensitive, told,
+  )
+  return { exact, carried }
+}
+
+function sameStagedTranscript(
+  transcript: NonNullable<Board["staged"]>["transcript"],
+  staged: Board["staged"],
+  board: Board,
+  composer: Composer.Composer,
+  currentComposer: Composer.Composer,
+  current: Conversation.Conversation,
+  selected: NonNullable<TurnContext["observation"]>["selectedObject"],
+): boolean {
+  return transcript !== undefined && transcript === board.snapshot().transcript &&
+    staged === board.staged && currentComposer.away === "Asked" && currentComposer.held.transcript &&
+    currentComposer.hold === composer.hold && sameBinding(currentComposer.binding, composer.binding) &&
+    !current.context.sensitive && current.context.selected && selected?.kind === "canonical-note" &&
+    selected.id === transcript.offered.record.id && selected.revision === transcript.offered.record.revision
+}
+
+effect function prepareTurnReviews(
+  board: Board,
+  conversation: number,
+  conversationId: string,
+  revision: number,
+  sensitive: boolean,
+  effectiveTold: boolean,
+): PendingReviewSnapshot!! {
+  board.change({
+    media: keptReviews(board.snapshot().media, conversation),
+    mediaNotes: standing(board.snapshot().mediaNotes),
+  })
+  return !effectiveTold || sensitive
+    ? emptyPendingReviews
+    : try capturePendingReviews({ board, conversation, conversationId, revision, sensitive })
+}
+
+effect function endRefused(queue: Queue.Queue<Conversation.Event, Cause.Done>, ticket: number, declineReply: boolean, offer = true): void!!Reply.Machine {
+  if (declineReply) try ignore((try Reply.Machine).send({ type: "decline", turn: ticket }))
+  if (offer) Queue.offerUnsafe(queue, { type: "refuse", ticket })
+  Queue.endUnsafe(queue)
+}
+
+function postTurn(ticket: number, told: boolean, context: Conversation.Context) {
+  return (queue: Queue.Queue<Conversation.Event, Cause.Done>, request: CommsRequest | undefined) => effect {
+    const { controller } = try Turns
+    const { board } = try Talk
+    const reply = try Reply.Machine
+    const history = try Chats.Machine
+    const conversation = try Conversation.Machine
+    const seat = board.draftSeat
+    if (seat === undefined || !(try ownsSeat(board, seat))) return try endRefused(queue, ticket, false)
+    const chats = try history.get()
+    const known = board.known(chats.chosen)
+    const text = (request?.text ?? board.outgoing).trim()
+    const composer = try (try Composer.Machine).get()
+    const held = request === undefined ? composer.held : Composer.blankMessage
+    const stage = board.staged
+    const contact = request?.contact
+    const contactDraft = contact?.draft
+    const staged = stage?.ticket === ticket && (contactDraft !== undefined
+      ? stage.contactDraft === contactDraft && stage.binding.owner === seat.number && stage.binding.conversation === chats.chosen
+      : request === undefined && stage.contactDraft === undefined && stage.hold === composer.hold && sameBinding(stage.binding, composer.binding)) ? stage : undefined
+    const files = staged?.files ?? []
+    const quoted = board.line(chats.chosen, held.quote)
+    const expectedFiles = contactDraft?.files.length ?? held.files
+    if (known === undefined || (text.trim() === "" && files.length === 0 && !held.mail && !held.transcript) || (held.quote > 0 && quoted === undefined) || expectedFiles !== files.length) {
+      return try endRefused(queue, ticket, false)
+    }
+    if (controller.conversation?.id !== known.record.id) try ignore(tryPromise(() => controller.bind(known.record)))
+    const review = try MediaReview
+    const enrolled = context.sensitive ? undefined : try review.session()
+    const messageTarget = enrolled === undefined ? undefined : try review.messageTarget()
+    // spec/app/files/index.md, "An explicit request to open or filter Files may act directly on the same idle Files view"
+    const mayAskFiles = enrolled !== undefined && request === undefined && told && !held.mail && !held.transcript
+      && files.length === 0 && quoted === undefined
+    const lookingAtFiles = viewOf(context.showing) === "files"
+    const requestedFiles = mayAskFiles && lookingAtFiles ? try review.filesContext() : undefined
+    const outsideOrigin = mayAskFiles && !lookingAtFiles ? try review.filesOrigin() : undefined
+    const voicemail = enrolled === undefined ? undefined : try review.voicemailTarget()
+    try ignore(reply.send({ type: "begin", turn: ticket }))
+    board.change({ steps: [] })
+    const transcript = staged?.transcript
+    const attachedPage = sameBinding(board.snapshot().page?.binding, composer.binding) ? board.snapshot().page : undefined
+    const effectiveTold = try ensureOptionalFieldsSupport(told, held.mail || held.transcript || attachedPage !== undefined)
+    const mailReview = try reviewedEmailForSend(held.mail, staged?.mail, effectiveTold)
+    if (!mailReview.ok) return try endRefused(queue, ticket, true)
+    const authority = staged?.authority
+    const observed = files.length === 0 ? undefined : try attachmentAuthority()
+    if (files.length > 0 && (authority === undefined || observed === undefined || !Attachments.sameArchiveAuthority(authority, observed))) {
+      board.change({ attachmentNotice: "Could not verify the owner for these attachments. Try again." })
+      return try endRefused(queue, ticket, true)
+    }
+    // spec/app/assistant/context.md, "A reviewed email or voice-note transcript flag travels in structured turn context, never inside the owner's request text"
+    const { metadata: screen, captured, sms, attachment: openFile } = try screenTold(effectiveTold, context, transcript?.offered, mailReview.email, attachedPage?.offered)
+    const visit = screenVisit(captured, request === undefined ? text : "")
+    const inboxDraft = screen?.screen?.view === "inbox" ? inboxDraftOnScreen() : undefined
+    const selected = screen?.observation?.selectedObject
+    const owns = try ownsSeat(board, seat)
+    const checkedOwner = owns ? seat?.authority : undefined
+    const current = try conversation.get()
+    const currentComposer = try (try Composer.Machine).get()
+    const exactNote = sameStagedTranscript(transcript, staged, board, composer, currentComposer, current, selected)
+    const { exact, carried } = structuredAttachmentsReady(held, exactNote, screen, current.context.sensitive, effectiveTold)
+    const onContact = contact === undefined || (staged === board.staged
+      && board.snapshot().contactDraft === contactDraft && (try contactFileSendCurrent(contact)))
+    if (!owns || !exact || !carried || !onContact || (authority !== undefined && (checkedOwner === undefined || !Attachments.sameArchiveAuthority(authority, checkedOwner))) ||
+      !Conversation.canFinish(current, ticket) || current.turn.stopping || current.context.revision !== context.revision || (try history.get()).chosen !== chats.chosen) {
+      if (!exact && transcript !== undefined) try retireTranscript(transcript)
+      return try endRefused(queue, ticket, true, Conversation.canRefuse(current, ticket))
+    }
+    if (authority !== undefined) try bindArchiveAuthority(board, authority)
+    const pageTicket = (try history.get()).page.ticket
+    const releasePage = board.holdTurnPage(pageTicket)
+    try addFinalizer(() => Effect.map(history.get(), (selected) =>
+      releasePage(selected.chosen === chats.chosen && selected.page.ticket === pageTicket)))
+    // spec/app/assistant/index.md, "An explicit voice mode command can answer on this phone"
+    const mode = request === undefined && !current.context.sensitive && !held.mail && !held.transcript && files.length === 0 && quoted === undefined
+      && Conversation.canFinishCommand(current, ticket) ? voiceModeCommand(text) : undefined
+    const mine: Line = {
+      id: `sent ${ticket}`, mine: true, text,
+      ...(quoted === undefined ? {} : { quote: quoted.text }),
+      ...(files.length === 0 ? {} : { attachments: files }),
+      ...(mode === undefined ? {} : { phoneCommand: true }),
+    }
+    board.append(pageTicket, chats.chosen, mine)
+    board.lastSent = text
+    if (mode !== undefined) {
+      board.change({ reply: "", replyUntold: [], label: "", failure: undefined })
+      board.lastPost = undefined
+      const live = effect {
+        const state = try conversation.get()
+        return Conversation.canFinishCommand(state, ticket) && state.context.revision === context.revision
+          && (try ownsSeat(board, seat)) && (try history.get()).chosen === chats.chosen
+      }
+      const { text: answer } = try executeVoiceModeCommand(mode, live)
+      if (!(try live)) {
+        board.drop(pageTicket, mine)
+        Queue.offerUnsafe(queue, { type: "lose", ticket })
+      } else {
+        board.append(pageTicket, chats.chosen, { id: `phone-command-${ticket}-answer`, mine: false, text: answer, phoneCommand: true })
+        try ignore(reply.send({ type: "done", turn: ticket, units: answer.length }))
+        Queue.offerUnsafe(queue, { type: "finishCommand", ticket })
+      }
+      Queue.endUnsafe(queue)
+      return
+    }
+    const previousStop = controller.stopped
+    if (previousStop !== null) controller.releaseStopped(previousStop.clientMessageId)
+    const post: PostedMessage = { turn: ticket, seat, record: known.record }
+    board.lastPost = post
+    let shown: Promise<void> | undefined
+    const afterShown = (draw: () => void | Promise<void>) => {
+      shown = shown === undefined ? Promise.resolve(draw()) : shown.then(draw)
+    }
+    const show = (event: Reply.Event, draw: (sent: boolean) => void) => {
+      afterShown(() => runPromise(reply.send(event) |> Effect.as(%, true) |> Effect.orElseSucceed(%, () => false))
+        .then((sent) => { if (board.draftSeat === seat) draw(sent) }))
+    }
+    let heard = false
+    let ready = false
+    const views = try Views
+    let announced = context.sensitive ? "" : openingReceipt(text, try views.shown()) ?? ""
+    if (announced !== "") try ignore(reply.send({ type: "acknowledge", turn: ticket, units: announced.length }))
+    board.change({ reply: "", replyUntold: [], label: announced, failure: undefined })
+    const preview = (written: string, provisional: boolean) => {
+      if (board.draftSeat !== seat) return
+      if (!heard) Queue.offerUnsafe(queue, { type: "hear", ticket })
+      heard = true
+      // spec/app/assistant/reply.md, "The planning label shows until the first settled text, and provisional text is neither shown nor spoken": text that may still be taken back keeps the working label.
+      show({ type: "token", turn: ticket, units: written.length, provisional }, (sent) => {
+        if (!provisional && (sent || written === "")) board.change(written === "" ? { reply: "" } : { reply: written, label: "" })
+      })
+    }
+    // spec/app/assistant/reply.md, "The planning label shows until the first settled text, and provisional text is neither shown nor spoken": acknowledgment and step narration take precedence over generic tool and activity labels.
+    const showStatus = (label: string) => {
+      if (board.draftSeat === seat && announced === "" && board.snapshot().reply === "") board.change({ label })
+    }
+    const hooks = {
+      onPreview: preview,
+      onAcknowledgment: (said: string) => {
+        if (board.draftSeat !== seat) return
+        show({ type: "acknowledge", turn: ticket, units: said.length }, (sent) => {
+          if (!sent) return
+          announced = said
+          board.change({ reply: "", label: said })
+        })
+      },
+      onNarration: (line: string) => {
+        if (ready) return
+        show({ type: "toolStarts", turn: ticket }, (sent) => {
+          if (!sent || announced === line || board.snapshot().reply !== "") return
+          announced = line
+          board.change({ label: line })
+        })
+      },
+      onStatus: (activity: string) => afterShown(() => showStatus(activity)),
+      onTool: (name: string, label: string | undefined) => {
+        if (board.draftSeat !== seat) return
+        show({ type: "toolStarts", turn: ticket }, (sent) => { if (sent) showStatus(label ?? `Using ${name}`) })
+      },
+      // spec/app/assistant/reply.md, "Each step the agent takes shows in the order it started, running until the agent says it was done, proposed or not done"
+      onSteps: (steps: readonly ShownStep[]) => {
+        if (board.draftSeat !== seat) return
+        show({ type: "showSteps", turn: ticket, told: steps.length }, (sent) => { if (sent) board.change({ steps }) })
+      },
+      // spec/app/assistant/reply.md, "The planning label shows until the first settled text, and provisional text is neither shown nor spoken": the reply the agent stored is settled text, shown at once, so Stop keeps it.
+      // spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined": the stored reply's announcement names its untold steps, drawn at once with its text.
+      onReady: (fullText: string, ran: ReadonlyArray<Ran>) => {
+        ready = true
+        if (board.draftSeat === seat) board.change({ replyUntold: untoldSteps(ran) })
+        if (fullText !== "") preview(fullText, false)
+      },
+    }
+    const pendingBeforeTurn = try prepareTurnReviews(board, chats.chosen, known.record.id, context.revision, context.sensitive, effectiveTold)
+    const asked = try views.begin()
+    // spec/app/assistant/context.md, "A turn asked while Files shows a readable document attaches it for that turn"
+    const openDocument = openFile !== undefined && !files.some((one) => one.id === openFile.id) && Locator.sendsOpenDocument("Typed", {
+      filesShowing: context.showing.tag === "App" && context.showing.view === "Files", readable: openFile.mimeType === "text/plain",
+      sensitive: context.sensitive, currentTurn: Conversation.canFinish(try conversation.get(), ticket),
+    }) ? [openFile] : []
+    const asksDirect = (requestedFiles !== undefined || outsideOrigin !== undefined) && openDocument.length === 0 && selected?.kind !== "document"
+    const images = [...files, ...openDocument].map(({ data, mimeType, name }) => ({ data, mimeType, name }))
+    const marked = request === undefined && currentComposer.away === "Asked" ? draftSlot(board, currentComposer.binding) : undefined
+    const store = try KeyValueStore.KeyValueStore
+    const mark = { revision: currentComposer.draft.base, length: board.outgoing.length }
+    const sent = effect (direct: boolean) => {
+      const metadata = {
+        ...screen,
+        ...(effectiveTold ? delivery(views.clientId, try views.shown(), direct ? "direct-files-v1" : undefined) : {}),
+        ...(pendingBeforeTurn.summaries.length > 0 ? { pendingReviews: pendingBeforeTurn.summaries } : {}),
+        ...(quoted === undefined ? {} : { replyToMessageId: quoted.id }),
+      }
+      const headers = enrolled === undefined ? undefined : try review.turnHeaders(enrolled, false)
+      const stopWaiting = marked === undefined ? undefined : (try Turns).beforePost(text, (id) => Effect.runPromise(keepSendKey(store, marked, { ...mark, id })))
+      const posting = tryPromise(() => controller.send({ text, ...(images.length === 0 ? {} : { images }), ...(Object.keys(metadata).length === 0 ? {} : { metadata }) }, { stream: hooks, ...(headers === undefined ? {} : { headers }) }))
+      const withMaps = currentSurface().mode !== "overlay" && context.showing.tag === "App" && context.showing.view === "Maps" && !context.sensitive
+      const bringing = contained(conversation.send({ type: "bring", ticket, view: "Maps" }), "keeping the turn over the Maps it brings forward")
+      const dispatched = withMaps ? relayingMaps(known.record.id, (try Turns).ask, bringing, posting) : posting
+      const result = dispatched catch () => undefined
+      stopWaiting?.()
+      return result
+    }
+    if (contact !== undefined && (!(try contactFileSendCurrent(contact)) || board.snapshot().contactDraft !== contactDraft)) {
+      board.drop(pageTicket, mine)
+      return try endRefused(queue, ticket, true, Conversation.canRefuse(try conversation.get(), ticket))
+    }
+    const first = try sent(asksDirect)
+    const directFiles = asksDirect && !resendWithoutMode(first, asksDirect)
+    const result = directFiles || !asksDirect ? first : try sent(false)
+    const untold = result?.kind === "Replied" ? try untoldReplied(known.record.id, result.reply, !(try Turns).streamed(result.clientMessageId)) : []
+    if (!(try ownsSeat(board, seat))) {
+      Queue.offerUnsafe(queue, { type: "lose", ticket })
+      Queue.endUnsafe(queue)
+      return
+    }
+    const event = ended(ticket, heard, result)
+    const messageId = result?.kind === "AgentFailed" || result?.kind === "Replied" ? result.reply?.messageId : undefined
+    if (result !== undefined && "clientMessageId" in result) {
+      post.receipt = { clientMessageId: result.clientMessageId, ...(messageId ? { replyId: messageId } : {}) }
+    }
+    if (authority !== undefined && event.type !== "refuse" && result !== undefined && "clientMessageId" in result) {
+      const currentOwner = try attachmentAuthority()
+      if (currentOwner !== undefined && Attachments.sameArchiveAuthority(authority, currentOwner)) {
+        const archive = { authority, conversation: known.record.id, room: known.record.roomId }
+        if (!(try rememberFiles(archive, result.clientMessageId, files))) board.change({ attachmentNotice: "Could not keep the sent attachments on this phone." })
+      } else try bindArchiveAuthority(board, currentOwner)
+    }
+    const ending = replied(ticket, result, untold)
+    const keepStreamed = ending.type === "stop" || (ending.type === "failed" && !Reply.refusedBeforeOutput(ending.kind))
+    show(ending, () => board.change({
+      ...(keepStreamed ? {} : { reply: "", replyUntold: [] }), label: "", steps: [],
+      ...(ending.type === "failed" ? { failure: {
+        kind: ending.kind, fix: fixOf(result), waitMs: waitOf(result), cutOff: cutOffOf(result), ...(messageId === undefined ? {} : { messageId }),
+      } } : {}),
+    }))
+    const pendingShow = shown
+    if (pendingShow !== undefined) try promise(() => pendingShow)
+    // spec/app/assistant/reply.md, "Read again from history, a reply the owner stopped here before any text settled keeps no bubble, any other stopped or dropped one only says it did not finish, and text that settled before a Stop stays"
+    const stoppedAt = try reply.get()
+    if (result?.kind === "StoppedByOwner" && stoppedAt.turn === ticket && stoppedAt.stopped) board.ownerStops.set(result.clientMessageId, !Reply.stoppedBeforeSettled(stoppedAt))
+    if (request !== undefined && (heard || event.type !== "refuse")) {
+      const comms = try Comms.Machine
+      const current = (try comms.get()).requests.find((one) => one.about === request.about)
+      const sameDraft = contactDraft === undefined || board.snapshot().contactDraft === contactDraft
+      if (sameDraft && current?.request === request.text) try contained(comms.send({ type: "requestSent", about: request.about }, From.owner), "clearing the accepted request")
+      if (contactDraft !== undefined && board.snapshot().contactDraft === contactDraft) board.change({ contactDraft: undefined })
+    }
+    const finishing = Conversation.canFinish(try conversation.get(), ticket)
+    if (result?.kind === "Replied" && finishing) {
+      try settleReplied({
+        ticket, told, context, seat, chosen: chats.chosen, conversationId: known.record.id, pageTicket, mine, visit, asked,
+        directFiles, requestedFiles, outsideOrigin, enrolled, messageTarget, voicemail, sms, inboxDraft, transcript, result, untold, pendingBeforeTurn,
+      })
+    } else if (result?.kind === "AgentFailed" && finishing && result.reply?.userMessageId !== undefined && result.reply.userMessageId !== "") {
+      board.messageNumber(result.reply.userMessageId)
+      board.rename(pageTicket, mine, result.reply.userMessageId)
+    }
+    if (event.type === "refuse") board.drop(pageTicket, mine)
+    Queue.offerUnsafe(queue, event)
+    Queue.endUnsafe(queue)
+  }
+}
+
+function posted(ticket: number, told: boolean, context: Conversation.Context): Stream.Stream<Conversation.Event, never, Views | Agent | Device | KeyValueStore.KeyValueStore | Turns | Chats.Machine | Attachments.Machine | Conversation.Machine | Reply.Machine | Composer.Machine | ContactAttachmentScope | MailQuestions | MediaReview | ScreenContext | NoteStore | Time> {
+  const post = postTurn(ticket, told, context)
+  return Stream.callback<Conversation.Event, never, Views | Agent | Device | KeyValueStore.KeyValueStore | Turns | Chats.Machine | Attachments.Machine | Conversation.Machine | Reply.Machine | Composer.Machine | ContactAttachmentScope | MailQuestions | MediaReview | ScreenContext | NoteStore | Time>((queue) => effect {
+    const { board, writer } = try Talk
+    const pending = board.postingRequest
+    const request = pending?.ticket === ticket ? pending.request : undefined
+    if (pending?.ticket === ticket) board.postingRequest = undefined
+    const { controller } = try Turns
+    const posted = try writer.withPermitsIfAvailable(1)(Effect.ensuring(post(queue, request), effect {
+      if (controller.pending) try ignore(tryPromise(() => controller.interrupt()))
+    }))
+    if (Option.isNone(posted)) {
+      Queue.offerUnsafe(queue, { type: "refuse", ticket })
+      Queue.endUnsafe(queue)
+    }
+  })
+}
+
+// spec/app/assistant/index.md, "The agent's answer to the abort starts the one read of the conversation"
+effect function aborted(turn: number): Conversation.Event!!Turns {
+  const { controller } = try Turns
+  const stopped = tryPromise(() => controller.interrupt()) catch () => undefined
+  return { type: "answerAbort", ticket: turn, confirmed: stopped?.kind === "Stopped" }
+}
+
+// spec/app/assistant/index.md, "The read says the reply finished anyway, was stopped for sure, was never recorded, or to look later"
+effect function checked(recheck: number): Conversation.Event!!(Agent | Talk | Turns | Chats.Machine | Conversation.Machine) {
+  const unread = { type: "reconcile", ticket: recheck, found: "Unread" } as const
+  return effect {
+    const { board } = try Talk
+    const post = board.lastPost
+    if (post === undefined || !(try ownsSeat(board, post.seat))) return unread
+    const conversation = try Conversation.Machine
+    const chats = try Chats.Machine
+    const current = effect {
+      const state = try conversation.get()
+      const shown = board.known((try chats.get()).chosen)?.record
+      return board.lastPost === post && board.draftSeat === post.seat && Conversation.canReconcile(state, recheck)
+        && state.turn.send.id === post.turn && shown?.id === post.record.id && shown.roomId === post.record.roomId
+    }
+    if (!(try current)) return unread
+    const { controller } = try Turns
+    const stopped = controller.stopped
+    const stoppingThisPost = stopped?.conversation.id === post.record.id && stopped.conversation.roomId === post.record.roomId
+    const id = post.receipt?.clientMessageId ?? (stoppingThisPost ? stopped.clientMessageId : undefined)
+    if (id === undefined) return unread
+    const { messages, hasMore } = try ask(Agent, HttpClientRequest.get(`/api/conversations/${encodeURIComponent(post.record.id)}/messages`), page())
+    if (!(try ownsSeat(board, post.seat)) || !(try current)) return unread
+    const receipt = post.receipt
+    if (receipt !== undefined && receipt.clientMessageId !== id) return unread
+    const asked = findStoppedUserTurn(messages, id)
+    const exact = receipt?.replyId === undefined ? undefined : messages.find((one) => one.id === receipt.replyId && one.role === "assistant")
+    const following = asked === undefined ? undefined : messages[messages.lastIndexOf(asked) + 1]
+    const history: Conversation.HistoryEvidence = asked === undefined
+      ? { tag: "MissingMessage", complete: hasMore === false && receipt?.replyId === undefined }
+      : { tag: "RecordedMessage", answer: exact !== undefined ? (exact.failureKind === "aborted" ? "MatchedAbort" : "MatchedReply")
+        : receipt?.replyId !== undefined || following?.role === "assistant" ? "UnknownReply" : "MissingReply" }
+    const found = Conversation.observedHistory(history)
+    if (found !== "Unread" && stoppingThisPost && stopped.clientMessageId === id) controller.releaseStopped(id)
+    return { type: "reconcile", ticket: recheck, found }
+  } catch () => unread
+}
+
+// spec/app/assistant/index.md, "Stored attachments are posted with their message, and a message whose attachments could not be stored never left"
+effect function stagedContactFiles(ticket: number, count: number, request: CommsRequest, contact: NonNullable<CommsRequest["contact"]>): Conversation.Event!!(ContactAttachmentScope | Chats.Machine | Agent) {
+  const conversation = try Conversation.Machine
+  const history = try Chats.Machine
+  const { board } = try Talk
+  const rejected: Conversation.Event = { type: "uploaded", ticket, ok: false }
+  const seat = board.draftSeat
+  const chosen = (try history.get()).chosen
+  const draft = contact.draft
+  const authority = try attachmentAuthority()
+  if (seat === undefined || chosen === 0 || draft.files.length !== count || authority === undefined || !Attachments.sameArchiveAuthority(draft.target.authority, authority)
+    || !(try contactFileSendCurrent(contact)) || !Conversation.canUploaded(try conversation.get(), ticket)
+    || board.snapshot().contactDraft !== draft || board.postingRequest?.request !== request) return rejected
+  const key = fresh()
+  if (!(try stageFiles(key, draft.files))) return rejected
+  const pending = try conversation.get()
+  if (!Conversation.canUploaded(pending, ticket) || pending.turn.stopping || board.postingRequest?.request !== request
+    || board.snapshot().contactDraft !== draft || !(try contactFileSendCurrent(contact))
+    || board.draftSeat !== seat || (try history.get()).chosen !== chosen) {
+    try dropFiles(key)
+    return rejected
+  }
+  board.staged = { ticket, hold: 0, binding: { owner: seat.number, conversation: chosen }, key, files: draft.files, authority, contactDraft: draft }
+  return { type: "uploaded", ticket, ok: true }
+}
+
+effect function staged(ticket: number, attachments: number): Conversation.Event!!(ContactAttachmentScope | Chats.Machine | Composer.Machine | MailQuestions | Agent) {
+  const conversation = try Conversation.Machine
+  const composer = try Composer.Machine
+  const before = try composer.get()
+  const turn = (try conversation.get()).turn
+  const { board } = try Talk
+  const request = board.postingRequest?.ticket === ticket ? board.postingRequest.request : undefined
+  if (request?.contact !== undefined) return try stagedContactFiles(ticket, attachments, request, request.contact)
+  const snapshot = board.snapshot()
+  const files = sameBinding(snapshot.filesBinding, before.binding) ? snapshot.files : []
+  const mail = try MailQuestions
+  const item = before.held.mail ? mail.attached() : undefined
+  const transcript = before.held.transcript ? snapshot.transcript : undefined
+  const rejected: Conversation.Event = { type: "uploaded", ticket, ok: false }
+  if (turn.send.id !== ticket || turn.send.outcome !== "Recorded" || turn.hold !== before.hold || before.away !== "Asked") return rejected
+  if (before.held.mail && item === undefined) return rejected
+  if (before.held.transcript && (transcript === undefined || !sameBinding(transcript.binding, before.binding))) {
+    try retireTranscript(transcript)
+    return rejected
+  }
+  if (files.length + Number(item !== undefined) + Number(transcript !== undefined) !== attachments || files.length !== before.held.files) return rejected
+  const authority = files.length === 0 ? undefined : snapshot.filesAuthority
+  if (files.length > 0) {
+    const observed = try attachmentAuthority()
+    if (authority === undefined || observed === undefined || !Attachments.sameArchiveAuthority(authority, observed)) {
+      board.change({ attachmentNotice: "These attachments belong to an earlier Ask Arthur session. Remove them and choose again." })
+      return rejected
+    }
+  }
+  const key = files.length === 0 ? undefined : fresh()
+  if (key !== undefined && !(try stageFiles(key, files))) {
+    board.change({ attachmentNotice: "Could not save the attachments. Try again." })
+    return rejected
+  }
+  const current = try composer.get()
+  const pending = try conversation.get()
+  if (!sameBinding(before.binding, current.binding) || current.hold !== before.hold || !Conversation.canUploaded(pending, ticket) ||
+    (transcript !== undefined && transcript !== board.snapshot().transcript)) {
+    if (key !== undefined) try dropFiles(key)
+    return rejected
+  }
+  board.staged = {
+    ticket, hold: before.hold, binding: before.binding, files,
+    ...(authority === undefined ? {} : { authority }),
+    ...(key === undefined ? {} : { key }), ...(item === undefined ? {} : { mail: item }), ...(transcript === undefined ? {} : { transcript }),
+  }
+  return { type: "uploaded", ticket, ok: true }
+}
+
+effect function settled(hold: number, sent: boolean): void!!(Talk | Composer.Machine | MailQuestions) {
+  const composer = try Composer.Machine
+  const { board } = try Talk
+  const event: Composer.Event = sent ? { type: "commit", hold } : { type: "release", hold }
+  if (!Composer.enabled(try composer.get(), event)) return
+  const staged = board.staged
+  if (sent) board.change({ files: [], filesBinding: undefined, filesAuthority: undefined, transcript: undefined, page: undefined, attachmentNotice: "" })
+  else giveBack(board)
+  try contained(composer.send(event), "settling the composer")
+  if (!sent) {
+    const restored = board.snapshot().typed
+    if (restored.length > Composer.textLimit) {
+      const tooLong: Composer.Event = { type: "edit", blank: restored.trim() === "", long: true }
+      if (Composer.enabled(try composer.get(), tooLong)) try contained(composer.send(tooLong), "marking restored draft length")
+    }
+  }
+  if (!sent && board.snapshot().transcript === undefined && (try composer.get()).editor.transcript) try retireTranscript()
+  if (staged?.hold === hold) {
+    if (board.staged === staged) board.staged = undefined
+    if (sent && staged.mail !== undefined) {
+      const mail = try MailQuestions
+      if (mail.attached() === staged.mail) mail.clear()
+    }
+    if (staged.key !== undefined) try dropFiles(staged.key)
+  }
+}
+
+effect function arrived(recorded: boolean): void!!(Composer.Machine | Talk) {
+  const composer = try Composer.Machine
+  const { board } = try Talk
+  const before = try composer.get()
+  if (!Composer.canArrived(before, recorded)) return
+  const { typed, saved } = board.snapshot()
+  if (!recorded) board.change({ typed: bothTexts(saved, typed), saved: "" })
+  const accepted = try contained(composer.send({ type: "arrived", recorded }), "telling the composer")
+  if (!accepted) {
+    if (!recorded) board.change({ typed, saved })
+    return
+  }
+  if (recorded) board.change({ saved: "" })
+}
+
+/** The saved copy and what the owner typed, kept together: the copy first, then the typed text on a new line, unless one is empty, the same or the start of the other, when the longer is kept alone. */
+function bothTexts(saved: string, typed: string): string {
+  if (typed.startsWith(saved)) return typed
+  if (saved.startsWith(typed)) return saved
+  return `${saved}\n${typed}`
+}
+
+// spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"
+/** The owner says the message under review was sent: only what they typed since stays, and the mark is written away. */
+export effect function itWasSent(): boolean!!(Composer.Machine | Talk) {
+  const composer = try Composer.Machine
+  const { board } = try Talk
+  if (!(try composer.get()).unsettled) return false
+  if (!(try contained(composer.send({ type: "replaceSaved" }), "keeping only the current text"))) return false
+  board.change({ saved: "" })
+  return true
+}
+
+// spec/app/assistant/composer.md, "A conflict keeps the saved copy and the current text together, and saves them"; spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"
+/** Put the saved copy and what the owner typed together in the editor and save them, as a conflict is settled or the owner puts back a message under review. */
+export effect function keepBoth(): boolean!!(Composer.Machine | Talk) {
+  const composer = try Composer.Machine
+  const { board } = try Talk
+  if (!Composer.canRestoreSaved(try composer.get())) return false
+  const { typed, saved } = board.snapshot()
+  const both = bothTexts(saved, typed)
+  board.change({ typed: both, saved: "" })
+  if (!(try contained(composer.send({ type: "restoreSaved" }), "keeping both drafts"))) {
+    board.change({ typed, saved })
+    return false
+  }
+  const tooLong: Composer.Event = { type: "edit", blank: both.trim() === "", long: true }
+  if (both.length > Composer.textLimit && Composer.enabled(try composer.get(), tooLong)) try contained(composer.send(tooLong), "marking the kept draft's length")
+  return true
+}
+
+function giveBack(board: Board) {
+  const { typed } = board.snapshot()
+  board.change({ typed: typed === "" ? board.outgoing : `${board.outgoing}\n${typed}` })
+  board.outgoing = ""
+}
+
+/** An admitted app opening still belongs to the completed reply and its screen. */
+function currentOpening(state: Conversation.Conversation, turn: number): boolean {
+  return state.opening.id === turn && state.opening.outcome === "Sent" && state.turn.send.id === turn
+    && state.turn.reply === "Complete" && !state.turn.stopping && !state.context.sensitive
+    && state.turn.revision === state.context.revision
+}
+
+function carryTurn(fx: Conversation.Effect): Job<Conversation.Event, Views | Agent | KeyValueStore.KeyValueStore | Turns | Talk | Chats.Machine | Attachments.Machine | Composer.Machine | Conversation.Machine | Reply.Machine | ContactAttachmentScope | MailQuestions | MediaReview | ScreenContext | NoteStore, []> {
+  return match (fx) {
+    when { tag: "CheckSupport", let support }: answer("support", supported(support), { type: "supported", ticket: support, ok: false, takes: false });
+    when { tag: "Upload", let ticket, let attachments }: answer("upload", staged(ticket, attachments), { type: "uploaded", ticket, ok: false });
+    when { tag: "Post", let ticket, let told, let context }: stream("post", posted(ticket, told, context), { type: "lose", ticket });
+    when { tag: "Withdraw" }: run("withdraw", effect {
+      const { controller } = try Turns
+      try ignore(tryPromise(() => controller.interrupt()))
+    });
+    when { tag: "Abort", let turn }: answer("abort", aborted(turn), { type: "answerAbort", ticket: turn, confirmed: false });
+    when { tag: "ReadReply", let recheck }: answer("check", checked(recheck), { type: "reconcile", ticket: recheck, found: "Unread" });
+    when { tag: "Settle", let hold, let sent }: run(`settle ${hold}`, settled(hold, sent));
+    when { tag: "Prompted" }: run("prompted", Effect.void);
+    when { tag: "Kept", let messages }: run("kept", effect {
+      const { board } = try Talk
+      try keepUpTo(board, messages)
+    });
+    when { tag: "Reread" }: run("reread", effect { try contained((try Chats.Machine).send({ type: "reread" }), "reading again") });
+    when { tag: "Arrived", let recorded }: run("arrived", arrived(recorded));
+    // spec/app/shell/index.md, "Agent navigation shows an admitted app or Home, lowering Ask Heir only where it would hide it"
+    when { tag: "Navigate", let turn, let view, let inside }: answer("navigate", effect {
+      if (currentSurface().mode === "overlay") {
+        if (view === "Maps" && inside) {
+          const views = try Views
+          const held = try views.take(turn)
+          const current = try (try Conversation.Machine).get()
+          const opened = currentOpening(current, turn) && Option.isSome(held) && "directions" in held.value && held.value.asked === (try views.current())
+            && (try openMapsDirections(held.value.directions, `maps-typed-${views.clientId}-${turn}`))
+          return { type: "navigated", ticket: turn, opened } as Conversation.Event
+        }
+        const opened = try openAppViaOverlay(`heir://${view.toLowerCase()}/`, `nav-${turn}`, JSON.stringify({ view, inside }))
+        return { type: "navigated", ticket: turn, opened } as Conversation.Event
+      }
+      const shell = try Shell
+      const before = try shell.get()
+      const shown = inside
+        ? (showing(before, view) && !canAgentShowInside(before, view)) || (try contained(shell.send({ type: "agentShowInside", view }), "opening the page the agent named"))
+        : (showing(before, view) && !canAgentShowView(before, view)) || (try contained(shell.send({ type: "agentShowView", view }), "opening the view the agent named"))
+      return { type: "navigated", ticket: turn, opened: shown } as Conversation.Event
+    }, { type: "navigated", ticket: turn, opened: false });
+    when { tag: "NavigateHome", let turn }: answer("navigate", effect {
+      if (currentSurface().mode === "overlay") {
+        try dismissOverlayHost()
+        return { type: "navigated", ticket: turn, opened: true } as Conversation.Event
+      }
+      const shell = try Shell
+      const home = !canAgentGoHome(try shell.get()) || (try contained(shell.send({ type: "agentGoHome" }), "going Home as the agent named"))
+      return { type: "navigated", ticket: turn, opened: home } as Conversation.Event
+    }, { type: "navigated", ticket: turn, opened: false });
+    when { tag: "NavigateFiles", let turn, let source, let panel, let route }: answer("navigate", effect {
+      if (currentSurface().mode === "overlay") {
+        const opened = try openAppViaOverlay("heir://files/", `files-${turn}`, JSON.stringify({ view: "Files", route }))
+        return { type: "navigated", ticket: turn, opened } as Conversation.Event
+      }
+      const conversation = try Conversation.Machine
+      const shell = try Shell
+      const current = () => currentOpening(Effect.runSync(conversation.get()), turn)
+      const opened = try contained(shell.send({ type: "agentOpenFilesFrom", source, panel, route, spoken: false }, current), "opening Files for the completed reply")
+      return { type: "navigated", ticket: turn, opened } as Conversation.Event
+    }, { type: "navigated", ticket: turn, opened: false });
+    when { tag: "Navigated" }: run("navigated", Effect.void);
+  }
+}
+
+/** A fix is taken as fresh only well inside the time the locator reuses it, since the answer is stamped again as it lands. */
+const freshMs = Locator.reuseMs - 60000
+
+// spec/app/assistant/context.md, "Rough location is enough: a GPS read happens at most every five minutes, and an empty or failed one waits two minutes"
+/** One rough position from the phone, kept on the board only if the locator accepts its ticket. */
+effect function readFix(ticket: number): void!!(Locator.Machine | Location | Time | Talk) {
+  const locator = try Locator.Machine
+  const { board } = try Talk
+  const found = try (try Location).fix()
+  const now = try (try Time).now()
+  if (Option.isNone(found)) {
+    try contained(locator.send({ type: "fixed", ticket, ok: false, taken: untimed, now: untimed }), "reporting no position")
+    return
+  }
+  const sighting = found.value
+  const taken = Math.min(now, Math.trunc(sighting.taken))
+  const valid = Number.isFinite(sighting.lat) && Number.isFinite(sighting.lng)
+    && Math.abs(sighting.lat) <= 90_000_000 && Math.abs(sighting.lng) <= 180_000_000
+    && taken >= 0 && now - taken <= freshMs
+  if (!valid) {
+    try contained(locator.send({ type: "fixed", ticket, ok: false, taken: untimed, now: untimed }), "reporting no position")
+    return
+  }
+  board.rememberPosition(ticket, sighting)
+  const accepted = try contained(locator.send({ type: "fixed", ticket, ok: true, taken, now: untimed }), "recording the position")
+  if (!accepted || (try locator.get()).gpsAt < 0) board.forgetPosition()
+}
+
+// spec/app/assistant/context.md, "The network is looked up only when GPS has nothing current, and its answer is reused before it is asked again"
+/** The phone's network position, the same answer Maps reads, kept on the board only if the locator accepts its ticket and it still stands. */
+effect function lookedAt(ticket: number): void!!(Locator.Machine | Location | NetworkLocation | Time | Talk) {
+  const locator = try Locator.Machine
+  const { board } = try Talk
+  const found = try roughPosition()
+  const now = try (try Time).now()
+  const taken = Option.isSome(found) ? Math.min(now, Math.trunc(found.value.taken)) : now
+  if (Option.isNone(found) || taken < 0 || now - taken > Locator.networkUnchangedMs) {
+    try contained(locator.send({ type: "looked", ticket, ok: false, taken: untimed, now: untimed }), "reporting no network answer")
+    return
+  }
+  board.rememberNetwork(ticket, found.value)
+  const accepted = try contained(locator.send({ type: "looked", ticket, ok: true, taken, now: untimed }), "recording the network answer")
+  if (!accepted || (try locator.get()).networkAt < 0) board.forgetNetwork()
+}
+
+function carryLocator(fx: Locator.Effect): Job<Locator.Event, Locator.Machine | Location | NetworkLocation | Time | Talk, []> {
+  return match (fx) {
+    when { tag: "ReadFix", let ticket }: run("fix", readFix(ticket));
+    when { tag: "LookUp", let ticket }: run("lookup", lookedAt(ticket));
+  }
+}
+
+// spec/app/assistant/context.md, "Turning Location for Heir off, or Android taking the permission away, forgets every fix and answer, and leaves what was being read behind"; spec/app/settings/preferences.md, "Heir shares the phone's location, the Browser page open, or Telegram or Slack screen context with a chat turn, and changes Gmail or Calendar, only when the phone read that the owner allowed it"
+/** Whether the owner allows Location for Heir, as the phone last read it: a read again of the preferences changes nothing until it answers. */
+const allowing = following(
+  Prefs.Machine,
+  (prefs) => (prefs.document.read.status === "Loading" ? "rereading" : Prefs.allows(prefs, "AgentLocation")),
+  Locator.Machine,
+  (on): Locator.Event | undefined => (on === "rereading" ? undefined : { type: "toggle", on }),
+)
+
+// spec/app/assistant/context.md, "Nothing is kept or read without the owner's leave"
+const forgetting = started(effect {
+  const locator = try Locator.Machine
+  const { board } = try Talk
+  try Stream.runForEach(locator.changes, () => effect {
+    if ((try locator.get()).gpsAt < 0) board.forgetPosition()
+    if ((try locator.get()).networkAt < 0) board.forgetNetwork()
+  })
+}, "forgetting the position")
+
+// spec/app/assistant/chats.md, "The newest list says which conversations there are, and a conversation no longer listed stops showing"; spec/app/assistant/chats.md, "A conversation the list no longer has is forgotten, and the first it lists, the most recently used, shows in its place, or a new chat when there is none"
+/** The agent's conversations in its own order, the most recently used first. */
+effect function listed(ticket: number): Chats.Event!!(Agent | Talk) {
+  return effect {
+    const { board } = try Talk
+    const seat = board.draftSeat
+    if (!(try ownsSeat(board, seat))) return { type: "listed", ticket, ok: false, ids: [] }
+    const { conversations } = try ask(Agent, HttpClientRequest.get("/api/conversations"), listing())
+    if (!(try ownsSeat(board, seat))) return { type: "listed", ticket, ok: false, ids: [] }
+    return { type: "listed", ticket, ok: true, ids: conversations.map((one) => board.numberOf({ id: one.id, roomId: one.roomId } as ConversationRecord, one.title)) }
+  } catch () => ({ type: "listed", ticket, ok: false, ids: [] })
+}
+
+/** The list read after the page `page` of `conversation` answered 404, with whether the turn and the composer are free when it is answered. */
+effect function newest(page: number, conversation: number): Chats.Event!!(Agent | Talk | Chats.Machine | Conversation.Machine | Composer.Machine) {
+  const read = try listed(page)
+  const free = freedom(Conversation.inFlight((try (try Conversation.Machine).get()).turn), holds(try (try Composer.Machine).get()), (try (try Chats.Machine).get()).chosen)
+  return read.type === "listed" ? { type: "latest", page, ok: read.ok, ids: read.ids, conversation, ...free } : read
+}
+
+const historyRadius = 100
+
+/** Prove the edges of a centered window, where a full side alone cannot say anything about the row past it. */
+effect function historyBounds(path: string, pivot: string | undefined, answer: ReturnType<typeof page>["Type"], current: boolean!!(Agent | Chats.Machine)): HistoryBounds!!(Agent | Chats.Machine) {
+  const { messages, hasMore, hasEarlier, hasLater } = answer
+  const first = messages[0]
+  const last = messages.at(-1)
+  if (first === undefined || last === undefined) return {}
+  if (pivot === undefined) return (hasEarlier ?? hasMore) === true ? { earlier: first.id } : {}
+  const center = messages.findIndex((one) => one.id === pivot)
+  if (center < 0) return {}
+  const older = effect {
+    if (hasEarlier !== undefined) return hasEarlier
+    if (center < historyRadius || first.timestamp === undefined || !(try current)) return false
+    const before = String(first.timestamp)
+    const edge = ask(Agent, HttpClientRequest.get(path, { urlParams: { before, beforeId: first.id, limit: "1" } }), pageEdge()) catch () => undefined
+    return edge?.messages.length === 1
+  }
+  const newer = effect {
+    if (hasLater !== undefined) return hasLater
+    if (messages.length - center - 1 < historyRadius || !(try current)) return false
+    const edge = ask(Agent, HttpClientRequest.get(path, { urlParams: { around: last.id } }), pageEdge()) catch () => undefined
+    const at = edge?.messages.findIndex((one) => one.id === last.id) ?? -1
+    return edge !== undefined && at >= 0 && at < edge.messages.length - 1
+  }
+  const [earlier, later] = try Effect.all([older, newer], { concurrency: "unbounded" })
+  return { ...(earlier ? { earlier: first.id } : {}), ...(later ? { later: last.id } : {}) }
+}
+
+// spec/app/assistant/chats.md, "A page of the conversation showing is taken only from the newest asking"; spec/app/assistant/chats.md, "Older or newer messages are read around a message of the conversation showing"; spec/app/assistant/chats.md, "A read of the latest messages answered 404 asks the agent's list whether the conversation is still there"; spec/app/assistant/reply.md, "A failure refused before any output replaces the streamed text; any other failure is added after it"; spec/app/assistant/reply.md, "Out of funds is refused before any output, is never spoken, and offers only Manage plan"
+/** A page of the conversation showing, each message numbered as Heir first saw it: the page counts up to its highest number, which a scroll names. A 404 to a read of the latest messages is told as such, for the agent's list to decide. */
+effect function paged(conversation: number, around: number, ticket: number): Chats.Event!!(Agent | Talk | Chats.Machine | Attachments.Machine | Composer.Machine | Speaker) {
+  return effect {
+    const { board } = try Talk
+    const seat = board.draftSeat
+    const known = board.known(conversation)
+    if (known === undefined || !(try ownsSeat(board, seat))) return { type: "paged", ticket, ok: false, messages: 0 }
+    const composer = try Composer.Machine
+    const owner = (try composer.get()).binding.owner
+    const authority = seat?.authority
+    const pivot = around > 0 ? board.messageId(around) : undefined
+    if (around > 0 && pivot === undefined) return { type: "paged", ticket, ok: false, messages: 0 }
+    const path = `/api/conversations/${encodeURIComponent(known.record.id)}/messages`
+    const answer = try ask(Agent, HttpClientRequest.get(path, { urlParams: pivot === undefined ? {} : { around: pivot } }), page())
+    const { messages } = answer
+    if (pivot !== undefined && !messages.some((one) => one.id === pivot)) return { type: "paged", ticket, ok: false, messages: 0 }
+    const edgeCurrent = effect {
+      const live = try (try Chats.Machine).get()
+      return live.chosen === conversation && live.page.ticket === ticket && (try ownsSeat(board, seat))
+    }
+    const bounds = try historyBounds(path, pivot, answer, edgeCurrent)
+    const redacted = new Set(messages.filter((one) => one.text === privateHistoryNotice).map((one) => one.id))
+    const keys = messages.flatMap((one) => {
+      const key = one.clientMessageId
+      return key !== undefined && Attachments.archiveRowNamesFile(one.role === "user", redacted.has(one.id), key) ? [key] : []
+    })
+    const saved = authority === undefined ? undefined : try readFiles({ authority, conversation: known.record.id, room: known.record.roomId }, keys)
+    const currentOwner = try attachmentAuthority()
+    const current = try (try Chats.Machine).get()
+    if (seat !== board.draftSeat || currentOwner === undefined || seat === undefined ||
+      !Attachments.sameArchiveAuthority(seat.authority, currentOwner) || current.chosen !== conversation ||
+      current.page.ticket !== ticket || owner !== (try composer.get()).binding.owner) return { type: "paged", ticket, ok: false, messages: 0 }
+    try bindArchiveAuthority(board, currentOwner)
+    const reading = try (try Chats.Machine).get()
+    const draft = try composer.get()
+    const speaker = try (try Speaker).get()
+    if (seat !== board.draftSeat || reading.chosen !== conversation || reading.page.ticket !== ticket ||
+      draft.binding.owner !== owner) return { type: "paged", ticket, ok: false, messages: 0 }
+    const readers = [
+      { conversation: draft.binding.conversation, message: draft.editor.quote },
+      { conversation: draft.binding.conversation, message: draft.held.quote },
+      { conversation, message: Chats.making(reading) ? reading.forkAt : 0 },
+      { conversation, message: speaker.text === "Message" && (speaker.stage === "Waiting" || speaker.stage === "Preparing") ? speaker.item : 0 },
+    ].filter(({ conversation, message }) => conversation > 0 && message > 0)
+    const recorded = messages.map((one, at): Line => {
+      // spec/app/assistant/reply.md, "Read again from history, a reply the owner stopped here before any text settled keeps no bubble, any other stopped or dropped one only says it did not finish, and text that settled before a Stop stays"
+      const aborted = one.role === "assistant" && one.failureKind === "aborted"
+      const asked = aborted ? messages.slice(0, at).findLast((row) => row.role === "user")?.clientMessageId : undefined
+      const settledHere = asked === undefined ? undefined : board.ownerStops.get(asked)
+      const line = aborted ? Reply.readAgainAborted(one.abortCause ?? "", settledHere !== undefined, settledHere === true) : "TextAndNotice"
+      if (line === "NoBubble") return { id: one.id, mine: false, text: "" }
+      const key = one.clientMessageId
+      const attachments = key !== undefined && authority !== undefined && currentOwner !== undefined &&
+        Attachments.archiveReadAdmitted(authority, currentOwner, one.role === "user", redacted.has(one.id), key) ? saved?.get(key) : undefined
+      const failure = one.role !== "assistant" || one.failureKind === undefined ? undefined
+        : Reply.readAgain(failures[one.failureKind] ?? "OtherFailure", one.cloudCode !== undefined)
+      return {
+        id: one.id, mine: one.role === "user", text: line === "NoticeOnly" ? "" : one.text,
+        ...(failure === undefined ? {} : { failure }),
+        ...(one.role === "assistant" ? untoldOf(one.untold) : {}),
+        ...(attachments === undefined ? {} : { attachments }),
+      }
+    })
+    const numbers = messages.map((one) => board.messageNumber(one.id))
+    const preview = board.takeHistory(ticket, conversation, recorded, redacted, bounds, readers, noticed)
+    if (preview !== undefined) {
+      const picker = try Attachments.Machine
+      try ignore(picker.send({ type: "closePreview" }, (state) => state.preview === preview && board.snapshot().preview === undefined))
+    }
+    const latestMessages = (try (try Chats.Machine).get()).messages
+    const pageNumbers = board.page(ticket).map((one) => board.numbered(one.id))
+    return { type: "paged", ticket, ok: true, messages: Math.max(0, latestMessages, ...numbers, ...pageNumbers) }
+  } catch (failure) => (around === 0 && failure instanceof Refused && failure.status === 404 ? { type: "notFound", ticket } : { type: "paged", ticket, ok: false, messages: 0 })
+}
+
+/** The system notices the agent stores, by the text it stores each as. */
+const storedNotices: ReadonlyMap<string, StoredNotice> = new Map((["model-unavailable", "runtime-error", "model-and-runtime-error"] as const).map((kind) => [systemNoticeText(kind), kind]))
+
+// spec/app/assistant/reply.md, "At most five reply notices of at most 500 units reach the conversation, and only the latest system notice stays, until a real reply follows it"
+/** A page with each stored system notice known for what it is: only the latest stays, and none once a real reply follows it. */
+function noticed(lines: ReadonlyArray<Line>): ReadonlyArray<Line> {
+  const kinds = lines.map((line) => (line.mine ? undefined : storedNotices.get(line.text.trim())))
+  const latest = kinds.findLastIndex((kind) => kind !== undefined)
+  return lines.flatMap((line, at) => {
+    const kind = kinds[at]
+    if (kind === undefined) return [line]
+    const replyAfter = lines.slice(at + 1).some((later, by) => !later.mine && kinds[at + 1 + by] === undefined)
+    return Reply.systemNoticeShown(at === latest, replyAfter) ? [{ ...line, notice: kind }] : []
+  })
+}
+
+/** A conversation the agent made, under the number Heir gives it, or how its making ended where it was not. */
+effect function making(ticket: number, request: HttpClientRequest.HttpClientRequest): Chats.Event!!(Agent | Talk | Chats.Machine) {
+  const chats = try (try Chats.Machine).get()
+  return effect {
+    const { board } = try Talk
+    const seat = board.draftSeat
+    if (!(try ownsSeat(board, seat))) return { type: "made", ticket, confirmed: false, known: true, conversation: chats.chosen + 1 }
+    const { conversation } = try ask(Agent, request, made())
+    if (!(try ownsSeat(board, seat))) return { type: "made", ticket, confirmed: false, known: false, conversation: chats.chosen + 1 }
+    return { type: "made", ticket, confirmed: true, known: true, conversation: board.numberOf({ id: conversation.id, roomId: conversation.roomId } as ConversationRecord, conversation.title) }
+  } catch (failure) => {
+    const { confirmed, known } = outcomeOf(failure)
+    return { type: "made", ticket, confirmed: false, known: known && !confirmed, conversation: chats.chosen + 1 }
+  }
+}
+
+// spec/app/assistant/chats.md, "A fork is asked for from a message of the conversation showing"
+effect function forked(conversation: number, message: number, ticket: number): Chats.Event!!(Agent | Talk | Attempts | Chats.Machine) {
+  const { board } = try Talk
+  const known = board.known(conversation)
+  const line = board.line(conversation, message)
+  if (known === undefined || line === undefined) return { type: "made", ticket, confirmed: false, known: true, conversation: conversation + 1 }
+  const key = try (try Attempts).key(ticket)
+  return try making(ticket, HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post(`/api/conversations/${encodeURIComponent(known.record.id)}/fork`), { messageId: line.id, requestId: key, expectedText: line.text }))
+}
+
+function carryChats(fx: Chats.Effect): Job<Chats.Event, Agent | Talk | Chats.Machine | Attachments.Machine | Conversation.Machine | Composer.Machine | Voice.Machine | VoiceBridge | Speaker, []> {
+  return match (fx) {
+    when { tag: "ReadList", let ticket }: answer("list", listed(ticket), { type: "listed", ticket, ok: false, ids: [] });
+    when { tag: "ReadLatest", let page, let conversation }: answer("latest", newest(page, conversation), { type: "latest", page, ok: false, ids: [], conversation, replying: false, holding: false });
+    when { tag: "ReadPage", let conversation, let around, let ticket }: answer("page", paged(conversation, around, ticket), { type: "paged", ticket, ok: false, messages: 0 });
+    when { tag: "Create", let ticket }: answer("make", making(ticket, HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post("/api/conversations"), { title: "Ask Arthur" })), { type: "made", ticket, confirmed: false, known: false, conversation: 1 });
+    when { tag: "Fork", let conversation, let message, let ticket }: answer("make", forked(conversation, message, ticket), { type: "made", ticket, confirmed: false, known: false, conversation: conversation + 1 });
+    when { tag: "Speak", let conversation, let message }: run("speak", readMessage(conversation, message));
+  }
+}
+
+type SlotReading = { found: Composer.Found; revision: number; text: string; raw?: string; lastSentId?: string }
+
+function emptySlot(found: Composer.Found): SlotReading {
+  return { found, revision: 0, text: "" }
+}
+
+effect function slotOf(board: Board, slot: DraftSlot | undefined): SlotReading!!(Agent | KeyValueStore.KeyValueStore) {
+  if (slot === undefined) return emptySlot("Nothing")
+  return effect {
+    let raw: string | undefined
+    if (slot.phone === undefined) raw = try (try KeyValueStore.KeyValueStore).get(slot.key)
+    else {
+      if (slot.seat !== board.draftSeat) return emptySlot("Failure")
+      if (board.phoneDrafts?.kind !== "temporary") {
+        const answer = try readPhoneDraft(slot.phone)
+        if (slot.seat !== board.draftSeat) return emptySlot("Failure")
+        if (answer.status === "failure") return emptySlot("Failure")
+        if (answer.status === "read") {
+          board.phoneDrafts ??= { kind: "encrypted" }
+          raw = answer.raw
+        } else {
+          if (!(try ownsSeat(board, slot.seat))) return emptySlot("Failure")
+          board.phoneDrafts ??= { kind: "temporary", values: new Map<string, string>() }
+          if (board.phoneDrafts.kind === "encrypted") return emptySlot("Failure")
+        }
+      }
+      if (board.phoneDrafts?.kind === "temporary") {
+        if (!(try ownsSeat(board, slot.seat))) return emptySlot("Failure")
+        raw = board.phoneDrafts.values.get(slot.key)
+      }
+    }
+    if (raw === undefined) return emptySlot("Nothing")
+    const decoded = Schema.decodeUnknownOption(slotted)(raw)
+    if (Option.isNone(decoded)) return { ...emptySlot("Corrupt"), raw }
+    const saved = decoded.value
+    return {
+      found: saved.sending ? "Sending" as const : "Saved" as const,
+      revision: saved.revision,
+      text: saved.text,
+      raw,
+      ...(saved.lastSentId === undefined ? {} : { lastSentId: saved.lastSentId }),
+    }
+  } catch () => emptySlot("Failure")
+}
+
+effect function putSlot(board: Board, slot: DraftSlot, expected: string | undefined, next: string | undefined): boolean!!(Agent | KeyValueStore.KeyValueStore) {
+  if (slot.phone === undefined) return effect {
+    const store = try KeyValueStore.KeyValueStore
+    if ((try store.get(slot.key)) !== expected) return false
+    if (next === undefined) try store.remove(slot.key)
+    else try store.set(slot.key, next)
+    return true
+  } catch () => false
+  if (slot.seat !== board.draftSeat) return false
+  const backend = board.phoneDrafts
+  if (backend?.kind === "temporary") {
+    if (!(try ownsSeat(board, slot.seat)) || backend.values.get(slot.key) !== expected) return false
+    if (next === undefined) backend.values.delete(slot.key)
+    else backend.values.set(slot.key, next)
+    return true
+  }
+  const landed = try exchangePhoneDraft(slot.phone, expected, next)
+  return landed && slot.seat === board.draftSeat
+}
+
+const sentUnder = Schema.fromJsonString(Schema.Struct({ revision: Schema.Int, length: Schema.Int, id: Schema.NonEmptyString }))
+
+/** Where the send key of the message a slot marks as sending is kept, beside the slot in the app's store; it names no text. */
+function sendKeyOf(slot: DraftSlot): string {
+  return `${slot.key}.sent`
+}
+
+/** Keep beside the slot the send key a marked message leaves under, with the revision and length of its mark; a store that refuses it keeps nothing. */
+effect function keepSendKey(store: KeyValueStore.KeyValueStore, slot: DraftSlot, sent: { revision: number; length: number; id: string }): void!! {
+  return effect { try store.set(sendKeyOf(slot), JSON.stringify(sent)) } catch () => undefined
+}
+
+/** Forget the send key kept beside a slot whose mark was written away. */
+effect function forgetSendKey(slot: DraftSlot): void!!KeyValueStore.KeyValueStore {
+  const store = try KeyValueStore.KeyValueStore
+  return effect { try store.remove(sendKeyOf(slot)) } catch () => undefined
+}
+
+// spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"
+/**
+ * Settle the message under review when history contains its exact send key or the slot has moved past its mark.
+ */
+effect function keptCheck(): boolean!!(Agent | KeyValueStore.KeyValueStore | Talk | Composer.Machine) {
+  const { board } = try Talk
+  const machine = try Composer.Machine
+  return effect {
+    const before = try machine.get()
+    if (!Composer.canArrived(before, true)) return false
+    const slot = draftSlot(board, before.binding)
+    if (slot === undefined) return false
+    const held = try slotOf(board, slot)
+    const writtenOver = (held.found === "Saved" || held.found === "Sending") && held.revision > before.draft.base
+    const kept = held.found === "Sending" && held.revision === before.draft.base
+      ? Option.getOrUndefined(Schema.decodeUnknownOption(sentUnder)(try (try KeyValueStore.KeyValueStore).get(sendKeyOf(slot))))
+      : undefined
+    if (!writtenOver && (kept === undefined || kept.revision !== held.revision || kept.length !== held.text.length)) return false
+    if (!writtenOver && kept !== undefined) {
+      const record = board.known(before.binding.conversation)?.record
+      if (record === undefined) return false
+      const { messages } = try ask(Agent, HttpClientRequest.get(`/api/conversations/${encodeURIComponent(record.id)}/messages`), page())
+      if (findStoppedUserTurn(messages, kept.id as ClientMessageId) === undefined) return false
+    }
+    const now = try machine.get()
+    if (!sameBinding(now.binding, before.binding) || now.draft.base !== before.draft.base || !Composer.canArrived(now, true)) return false
+    try Effect.uninterruptible(arrived(true))
+    return !(try machine.get()).unsettled
+  } catch () => false
+}
+
+const checkForReply = { type: "checkForReply" } as const
+
+// spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"
+/** Check the message under review again: by the send key kept beside its slot, or else by the conversation's one read. */
+export effect function checkAgain(): boolean!!(Agent | KeyValueStore.KeyValueStore | Talk | Composer.Machine | Conversation.Machine) {
+  if (try keptCheck()) return true
+  const conversation = try Conversation.Machine
+  if (!Conversation.enabled(try conversation.get(), checkForReply)) return false
+  return try contained(conversation.send(checkForReply), "checking whether the message arrived")
+}
+
+/** Whether bytes of a damaged slot can be set aside beside it: in the store a slot of a browser build is kept in, never on the phone. */
+export function damagedCopyKept(): boolean {
+  return !native()
+}
+
+/** Copy the bytes of a damaged slot to the first place beside it that holds nothing, never over another copy. */
+effect function setAside(slot: DraftSlot, raw: string): boolean!!KeyValueStore.KeyValueStore {
+  if (slot.phone !== undefined) return false
+  const store = try KeyValueStore.KeyValueStore
+  return effect {
+    for (const at of asides(slot.key)) {
+      if ((try store.get(at)) !== undefined) continue
+      try store.set(at, raw)
+      return true
+    }
+    return false
+  } catch () => false
+}
+
+/** A damaged slot whose bytes still hold a draft's text, written back in their place as that draft; as it was where nothing can be read or the write did not land. */
+effect function repaired(board: Board, slot: DraftSlot, held: SlotReading): SlotReading!!(Agent | KeyValueStore.KeyValueStore) {
+  const draft = held.found === "Corrupt" && held.raw !== undefined ? salvaged(held.raw) : undefined
+  if (draft === undefined) return held
+  const raw = JSON.stringify({ revision: 1, text: draft.text, sending: draft.sending })
+  const landed = try putSlot(board, slot, held.raw, raw)
+  return landed ? { found: draft.sending ? "Sending" : "Saved", revision: 1, text: draft.text, raw } : emptySlot("Failure")
+}
+
+// spec/app/assistant/composer.md, "The slot's answer fills the empty editor with the saved draft, or reports it damaged or unreadable"; spec/app/assistant/composer.md, "A damaged slot is recovered on the owner's word"; spec/app/assistant/composer.md, "A draft the earlier Heir kept for the conversation is taken once into an unused slot, and one it was sending comes back for review"
+effect function slotRead(ticket: number, binding: Composer.Binding, recover: boolean, keep: boolean): Composer.Event!!(Agent | KeyValueStore.KeyValueStore | Talk | Composer.Machine) {
+  const { board, initialDraftOwner } = try Talk
+  try Deferred.await(initialDraftOwner)
+  const machine = try Composer.Machine
+  const slot = draftSlot(board, binding)
+  let held = try slotOf(board, slot)
+  const live = try machine.get()
+  if (!sameBinding(live.binding, binding) || !Composer.canSlotRead(live, ticket, held.revision) || slot?.key !== draftSlot(board, binding)?.key) {
+    return { type: "slotRead", ticket, found: "Failure", revision: 0 }
+  }
+  if (slot !== undefined) held = try repaired(board, slot, held)
+  if (recover && slot !== undefined && held.found === "Corrupt" && held.raw !== undefined) {
+    const kept = !keep || (try setAside(slot, held.raw))
+    const removed = kept && (try putSlot(board, slot, held.raw, undefined))
+    held = removed ? emptySlot("Nothing") : kept ? emptySlot("Failure") : held
+  }
+  if (!recover && slot !== undefined && held.found === "Nothing") {
+    const services = try Effect.context<Agent | KeyValueStore.KeyValueStore>()
+    const into = {
+      read: () => Effect.succeed(Option.none<string>()),
+      write: (value: string) => Effect.flatMap(Effect.provideContext(putSlot(board, slot, undefined, value), services), (landed) => (landed ? Effect.void : Effect.fail("not landed"))),
+      clear: () => Effect.void,
+    }
+    if (try adoptEarlierDraft(binding.conversation === 0 ? null : board.known(binding.conversation)?.record.id ?? null, into)) held = try slotOf(board, slot)
+  }
+  const { found, revision, text } = held
+  const now = try machine.get()
+  if (!sameBinding(now.binding, binding) || !Composer.canSlotRead(now, ticket, revision) || slot?.key !== draftSlot(board, binding)?.key) {
+    return { type: "slotRead", ticket, found: "Failure", revision: 0 }
+  }
+  if (found === "Sending") board.lastSentId = held.lastSentId ?? ""
+  board.change(found === "Saved" ? { typed: text, saved: "" } : found === "Sending" ? { typed: "", saved: text } : { typed: "", saved: "" })
+  return { type: "slotRead", ticket, found, revision }
+}
+
+// spec/app/assistant/composer.md, "A write that lands clears any sending mark, and one that finds another revision stops until both texts are kept or the message it marks is checked"
+effect function wrote(ticket: number, binding: Composer.Binding, sending: boolean): Composer.Event!!(Agent | KeyValueStore.KeyValueStore | Talk | Composer.Machine) {
+  const { board } = try Talk
+  const machine = try Composer.Machine
+  const composer = try machine.get()
+  const base = composer.draft.base
+  const slot = draftSlot(board, binding)
+  const held = try slotOf(board, slot)
+  const live = try machine.get()
+  if (!sameBinding(live.binding, binding) || live.writing !== ticket || slot?.key !== draftSlot(board, binding)?.key) {
+    return { type: "wrote", ticket, result: "Lost", revision: 0 }
+  }
+  const lost = (): Composer.Event => {
+    if (sending) giveBack(board)
+    return { type: "wrote", ticket, result: "Lost", revision: 0 }
+  }
+  if (slot === undefined) {
+    return binding.owner === 0 && !sending
+      ? { type: "wrote", ticket, result: "Landed", revision: base + 1 }
+      : lost()
+  }
+  if (held.found === "Failure" || (slot.phone !== undefined && held.found === "Corrupt")) return lost()
+  if (held.revision > base) {
+    board.change({ saved: held.text })
+    if (sending) giveBack(board)
+    return { type: "wrote", ticket, result: held.found === "Sending" ? "Marked" : "Collided", revision: held.revision }
+  }
+  const text = sending ? board.outgoing : board.snapshot().typed
+  const payload = sending
+    ? { revision: base + 1, text, sending, ...(board.lastSentId === "" ? {} : { lastSentId: board.lastSentId }) }
+    : { revision: base + 1, text, sending }
+  const landed = try putSlot(board, slot, held.raw, JSON.stringify(payload))
+  if (landed && !sending && held.found === "Sending") try forgetSendKey(slot)
+  const then = try machine.get()
+  if (!sameBinding(then.binding, binding) || then.writing !== ticket || slot.key !== draftSlot(board, binding)?.key) {
+    return { type: "wrote", ticket, result: "Lost", revision: 0 }
+  }
+  return landed ? { type: "wrote", ticket, result: "Landed", revision: base + 1 } : lost()
+}
+
+// spec/app/assistant/composer.md, "A message written before its conversation existed moves into the new one, then its old slot is cleared on the exact revision read"
+effect function cleared(attempt: number, binding: Composer.Binding, revision: number): Composer.Event!!(Agent | KeyValueStore.KeyValueStore | Talk) {
+  const { board } = try Talk
+  const slot = draftSlot(board, binding)
+  if (slot === undefined) return { type: "cleared", attempt, ok: false, known: true }
+  const held = try slotOf(board, slot)
+  if (held.found === "Failure") return { type: "cleared", attempt, ok: false, known: false }
+  if (held.found === "Nothing" || held.revision !== revision) return { type: "cleared", attempt, ok: false, known: true }
+  if (slot.key !== draftSlot(board, binding)?.key) return { type: "cleared", attempt, ok: false, known: false }
+  const removed = try putSlot(board, slot, held.raw, undefined)
+  if (removed && held.found === "Sending") try forgetSendKey(slot)
+  return { type: "cleared", attempt, ok: removed, known: removed }
+}
+
+// spec/app/assistant/index.md, "A message is asked when the agent can be reached, the screen may be sent and no turn is in flight"; spec/app/assistant/index.md, "A message that cannot be asked is given back at once: a typed one to the composer, a card's prompt to its card"
+effect function asked(hold: number, attachments: number): void!!(Conversation.Machine | Composer.Machine | Talk) {
+  const conversation = try Conversation.Machine
+  if (try contained(conversation.send({ type: "ask", hold, prompt: 0, attachments }), "asking")) return
+  if (try contained(conversation.send({ type: "decline", hold, prompt: 0 }), "declining")) return
+  giveBack((try Talk).board)
+  try contained((try Composer.Machine).send({ type: "release", hold }), "releasing unasked composer")
+}
+
+function carryComposer(fx: Composer.Effect): Job<Composer.Event, Agent | KeyValueStore.KeyValueStore | Talk | Composer.Machine | Conversation.Machine, []> {
+  return match (fx) {
+    when { tag: "ReadSlot", let ticket, let binding, let recover, let keep }: answer("slot", slotRead(ticket, binding, recover, keep), { type: "slotRead", ticket, found: "Failure", revision: 0 });
+    when { tag: "Write", let ticket, let binding, let sending }: answer(`write ${ticket}`, wrote(ticket, binding, sending), { type: "wrote", ticket, result: "Lost", revision: 0 });
+    when { tag: "Clear", let attempt, let binding, let revision }: answer("clear", cleared(attempt, binding, revision), { type: "cleared", attempt, ok: false, known: false });
+    when { tag: "Ask", let hold, let attachments }: run(`ask ${hold}`, asked(hold, attachments));
+  }
+}
+
+// spec/app/assistant/search.md, "Only the newest asking's hits are shown, a page at a time, after those already shown"; spec/app/assistant/reply.md, "The agent's turn tag is never drawn, copied, quoted, emailed or spoken, and a reply still being written holds back what may become one"
+effect function found(words: string, from: number, ticket: number): Search.Event!!(Agent | Talk | Search.Machine | Shell | Contacts.Machine) {
+  return effect {
+    const { board } = try Talk
+    const seat = board.draftSeat
+    if (!(try ownsSeat(board, seat))) return { type: "found", ticket, ok: false, count: 0, further: false }
+    const { results } = try ask(Agent, HttpClientRequest.get("/api/conversations/messages/search", { urlParams: { q: words, offset: String(from), limit: String(pageSize) } }), hits())
+    if (!(try ownsSeat(board, seat))) return { type: "found", ticket, ok: false, count: 0, further: false }
+    const searching = try (try Search.Machine).get()
+    if (!Search.canFound(searching, ticket, results.length) || searching.origin.tag === "ContactDock" && !(try contactSearchCurrent(searching.origin))) {
+      return { type: "found", ticket, ok: false, count: 0, further: false }
+    }
+    const shown = results.map((one) => ({ conversation: board.numberOf({ id: one.conversationId, roomId: one.roomId } as ConversationRecord), message: board.messageNumber(one.messageId), text: one.role === "assistant" ? withoutTurnTags(one.text) : one.text }))
+    board.change({ hits: [...(from === 0 ? [] : board.snapshot().hits.slice(0, from)), ...shown] })
+    return { type: "found", ticket, ok: true, count: results.length, further: results.length === pageSize }
+  } catch () => ({ type: "found", ticket, ok: false, count: 0, further: false })
+}
+
+// spec/app/assistant/search.md, "Opening a hit closes search and opens its conversation around its message, and another conversation only while the turn and the composer are free"
+effect function opened(conversation: number, message: number, origin: Search.Origin): void!!(Chats.Machine | Conversation.Machine | Composer.Machine | Shell | Contacts.Machine) {
+  const chats = try Chats.Machine
+  const free = freedom(Conversation.inFlight((try (try Conversation.Machine).get()).turn), holds(try (try Composer.Machine).get()), (try chats.get()).chosen)
+  const hit = { type: "openHit", conversation, message, ...free } as const
+  if (!Chats.enabled(try chats.get(), hit)) return
+  if (origin.tag === "ContactDock") {
+    if (!(try contactSearchCurrent(origin))) return
+    const shell = try Shell
+    const raised = shell.send({ type: "raise", detent: "Full" }, (where) => where.route === origin.route && where.assistant === "Bar") catch () => undefined
+    if (raised === undefined || (try shell.get()).route !== raised.route) return
+  }
+  try contained(chats.send(hit), "opening a hit")
+}
+
+// spec/app/platform/index.md, "A tap opens what its notice is about only when the phone showed that notice for the account signed in now"; spec/app/assistant/chats.md, "A hit opens its conversation around its message, and another conversation only while the turn and the composer are free"
+/** Open the newest chat notice around its message as soon as the shell and current chat admit it. */
+const chatNotices = started(effect {
+  const taps = try AgentNoticeTaps
+  const shell = try Shell
+  const chats = try Chats.Machine
+  const composer = try Composer.Machine
+  const talking = try Conversation.Machine
+  const { board } = try Talk
+  const wake = Stream.mergeAll([
+    taps.changed,
+    Stream.as(Stream.changes(Stream.map(shell.changes, (s) => s.textAsk.tag === "NoTextAsk")), undefined),
+    Stream.as(Stream.changes(Stream.map(chats.changes, (s) => s.chosen)), undefined),
+    Stream.as(Stream.changes(Stream.map(Stream.filter(chats.changes, (s) => s.list.status === "Loaded"), (s) => s.list.ticket)), undefined),
+    Stream.as(Stream.changes(Stream.map(chats.changes, Chats.making)), undefined),
+    Stream.as(Stream.changes(Stream.map(composer.changes, holds)), undefined),
+    Stream.as(Stream.changes(Stream.map(talking.changes, (s) => Conversation.inFlight(s.turn))), undefined),
+  ], { concurrency: "unbounded" })
+  try Stream.runForEach(wake, effect () => {
+    const tap = try taps.pending("Ask")
+    if (tap === undefined || (try shell.get()).textAsk.tag !== "NoTextAsk") return
+    const { conversation: named, message } = tap.link
+    if (named !== undefined && !(try chats.get()).ids.includes(board.conversationNamed(named))) {
+      if ((try chats.get()).list.status !== "Loading" && !(try contained(chats.send({ type: "browse" }), "reading the chats a notice names"))) return
+      try Stream.runHead(Stream.filter(chats.changes, (s) => s.list.status !== "Loading"))
+      if ((try chats.get()).list.status !== "Loaded") return
+    }
+    try tap.takeIf(effect {
+      const where = try shell.get()
+      if (where.textAsk.tag !== "NoTextAsk") return false
+      if (canRaise(where, "Full")) shell.send({ type: "raise", detent: "Full" }) catch () => undefined
+      if ((try shell.get()).assistant !== "Full") return false
+      if (named === undefined) return true
+      const state = try chats.get()
+      const conversation = board.conversationNamed(named)
+      if (!state.ids.includes(conversation) || (message === undefined && conversation === state.chosen)) return true
+      const free = freedom(Conversation.inFlight((try talking.get()).turn), holds(try composer.get()), state.chosen)
+      const open: Chats.Event = message === undefined
+        ? { type: "choose", conversation, ...free }
+        : { type: "openHit", conversation, message: board.messageNumber(message), ...free }
+      return Chats.enabled(state, open) && (try contained(chats.send(open), "opening the chat a notice names"))
+    })
+  })
+}, "opening the chat a notice names")
+
+function carrySearch(fx: Search.Effect): Job<Search.Event, Agent | Talk | Search.Machine | Chats.Machine | Conversation.Machine | Composer.Machine | Shell | Contacts.Machine, []> {
+  return match (fx) {
+    when { tag: "Find", let words, let from, let ticket }: answer("find", found(words, from, ticket), { type: "found", ticket, ok: false, count: 0, further: false });
+    when { tag: "Open", let conversation, let message, let origin }: run("open", opened(conversation, message, origin));
+  }
+}
+
+// spec/app/assistant/index.md, "The resident agent says whether it can be reached, and losing it ends the turn in flight honestly"
+const reached = started(effect {
+  const { life } = try Agent
+  const device = try Device
+  const conversation = try Conversation.Machine
+  const refresh = Stream.concat(Stream.succeed(true), Stream.filter(device.visible, (visible) => visible))
+  const talk = try Talk
+  const { board } = talk
+  const composer = try Composer.Machine
+  const chats = try Chats.Machine
+  const attachments = try Attachments.Machine
+  const search = try Search.Machine
+  const mail = try MailQuestions
+  const time = try Time
+  let ownerNumber = (try composer.get()).binding.owner
+  const authorityRetryDelaysMs = [250, 750, 2000] as const
+  const waitForAuthority = (initial: boolean) => effect {
+    for (const delayMs of authorityRetryDelaysMs) {
+      try time.until((try time.now()) + delayMs)
+      const latest = life.status() catch () => undefined
+      if (latest?.available !== true || (latest.state !== "running" && !(initial && latest.state === "starting"))) return undefined
+      if (latest.state === "running") {
+        const retry = try attachmentAuthority()
+        if (retry !== undefined) return retry
+      }
+    }
+    return undefined
+  }
+  const reported = Stream.catch(life.changes, () => Stream.empty)
+  const seen = Stream.merge(Stream.as(refresh, undefined), reported)
+  const status = Stream.switchMap(seen, (said) => Stream.unwrap(effect {
+    const initial = !(try Deferred.isDone(talk.initialDraftOwner))
+    const lookup = effect {
+      const current = said === undefined ? (life.status() catch () => undefined) : said
+      const next = current?.available === true && current.state === "running" ? try attachmentAuthority() : undefined
+      const retry = current?.available === true && (current.state === "running" || (initial && current.state === "starting"))
+      return { next, settled: next !== undefined || !retry }
+    }
+    const observed = initial ? (timeout(lookup, patience) catch () => ({ next: undefined, settled: false })) : try lookup
+    const first = Stream.succeed(observed)
+    if (observed.settled) return first
+    return Stream.concat(first, Stream.fromEffect(effect {
+      const retry = waitForAuthority(initial)
+      const next = initial ? (timeout(retry, patience) catch () => undefined) : try retry
+      return { next, settled: true }
+    }))
+  }))
+  const reach = (ready: boolean) => contained(conversation.send({ type: "reach", ready }, (state) => Conversation.enabled(state, { type: "reach", ready })), "telling Ask Arthur whether the agent is ready")
+  try Stream.runForEach(status, effect ({ next, settled }) => {
+    const before = board.draftSeat?.authority
+    const same = before !== undefined && next !== undefined && Attachments.sameArchiveAuthority(before, next)
+    if (!same && (before !== undefined || next !== undefined || (try composer.get()).binding.owner !== 0)) {
+      const staged = board.staged
+      board.staged = undefined
+      try talk.seat(undefined)
+      try ignore(reach(false))
+      if (staged?.key !== undefined) try dropFiles(staged.key)
+      try bindArchiveAuthority(board, undefined)
+      mail.clear()
+      const picker = try attachments.get()
+      if (Attachments.canCancel(picker)) try ignore(attachments.send({ type: "cancel" }))
+      if (Attachments.canClosePreview(try attachments.get())) try ignore(attachments.send({ type: "closePreview" }))
+      try ignore(search.send({ type: "switchSession" }))
+      if ((try composer.get()).binding.owner !== 0) try ignore(composer.send({ type: "switchOwner", owner: 0 }))
+      if (next !== undefined) {
+        ownerNumber += 1
+        const known = try talk.seat({ number: ownerNumber, authority: next })
+        if (!known) {
+          if (!(try talk.markSeat(false)) || !(try contained(chats.send({ type: "switchSession" }), "retiring the old chat session"))) {
+            try talk.seat(undefined)
+            try Deferred.succeed(talk.initialDraftOwner, undefined)
+            return
+          }
+          try talk.markSeat(true)
+          try ignore(chats.send({ type: "browse" }))
+        } else try ignore(chats.send({ type: "restart" }))
+        try ignore(composer.send({ type: "switchOwner", owner: ownerNumber }))
+      }
+    }
+    if (settled) try Deferred.succeed(talk.initialDraftOwner, undefined)
+    try ignore(reach(next !== undefined))
+  })
+}, "following Ask Arthur's agent")
+
+// spec/app/assistant/index.md, "A screen that changed takes a new revision and stops the turn in flight, unless the turn's own request brought it forward; an unchanged one is ignored"; spec/app/assistant/index.md, "A sensitive screen says only that it is sensitive: no selection and no day"; spec/app/assistant/composer.md, "What a view offered is dropped when another view shows before Send"
+const looked = started(effect {
+  const shell = try Shell
+  const layers = try Layers
+  const settings = try Pages.Machine
+  const bridge = try MessagingBridge
+  const prefs = try Prefs.Machine
+  const conversation = try Conversation.Machine
+  const composer = try Composer.Machine
+  const contacts = try Contacts.Machine
+  const mail = try MailQuestions
+  const overlayScreen = try OverlayScreen
+  const { board } = try Talk
+  const inOverlay = currentSurface().mode === "overlay"
+  let taken: string | undefined
+  let previousView: string | undefined
+  let subject = { note: 0, owner: 0, revision: 0, opened: 0 }
+  let calendar = subjectNow()
+  if (inOverlay) {
+    const initial = try getActiveForegroundContext()
+    if (Option.isSome(initial)) overlayScreen.publish(parseActiveForegroundContext(initial.value))
+  }
+  const tell = effect {
+    const shown = try shell.get()
+    const layerState = try layers.get()
+    const pages = try settings.get()
+    const msgSnap = bridge.snapshot()
+    const prefState = try prefs.get()
+    const contact = try contacts.get()
+    const remote = inOverlay ? overlayScreen.snapshot() : undefined
+    const view = (inOverlay ? parseView(remote?.view) : undefined) ?? shown.trail.at(-1)
+    const viewKey = view ?? ""
+    const offer = board.snapshot().transcript
+    const transcript = offer?.offered
+    if (transcript !== undefined && (view !== "Notes" || transcript.owner !== subject.owner ||
+      transcript.number !== subject.note || transcript.opened !== subject.opened || transcript.record.revision !== String(subject.revision - 1))) try retireTranscript(offer)
+    const section: Pages.Page = view === "Settings" ? pages.page : "Top"
+    const platform = messagingPlatformOf(view)
+    const msgCtx = platform === undefined ? undefined : msgSnap.contexts[platform]
+    const shareAllowed = platform !== undefined && Prefs.allows(prefState, shareOf(platform))
+    const msgSensitive = platform !== undefined && (msgCtx?.sensitive === true || msgCtx?.pane === "auth")
+    // spec/app/assistant/context.md, "An open Account panel reports its fixed section and tab name, and never while signing in"
+    const accountOpen = (view === "Settings" || view === "Inbox") && layerListed(layerState, accountLayerId)
+    const account = accountOpen ? accountSectionNow() : undefined
+    const accountSensitive = accountOpen && account?.signingIn === true
+    const accountId = Locator.accountSelection(accountOpen, accountSensitive, accountTabOf(account?.tab))
+    const sensitive = (inOverlay && remote?.sensitive === true) || (view === "Settings" && Pages.sensitive(pages)) || msgSensitive || accountSensitive
+    const { note } = subject
+    const currentZone = zone()
+    const onCalendar = view === "Calendar" && !sensitive
+    const msgSelected = !sensitive && platform !== undefined && shareAllowed && msgCtx !== undefined && msgCtx.authenticated && msgCtx.conversation !== undefined
+    const contactSelected = view === "Contacts" && contact.front && Contacts.shown(contact) && contact.form === "Shut" && !contact.confirming
+    const remoteSelected = inOverlay && !sensitive && (remote?.snapshot?.selectedObject !== undefined || remote?.webUri !== undefined)
+    const accountSelected = !sensitive && accountId !== ""
+    const selected = (view === "Notes" && !sensitive && note > 0) || (onCalendar && calendar.event !== undefined) || msgSelected || contactSelected || remoteSelected || accountSelected
+    const day = onCalendar && calendar.event === undefined ? calendar.day : 0
+    const selectionKey = remoteSelected
+      ? `${remote?.packageName ?? ""} ${remote?.webUri ?? ""} ${JSON.stringify(remote?.snapshot?.selectedObject ?? "")}`
+      : accountSelected ? accountId : contactSelected ? `${contact.contact} ${contact.card.ticket}` : view === "Notes" ? note : onCalendar ? calendar.event?.id ?? "" : msgCtx?.conversation?.id ?? "msg"
+    const seen = `${viewKey} ${section} ${sensitive} ${currentZone} ${selected ? selectionKey : ""} ${day}`
+    if (seen !== taken) {
+      const event: Conversation.Event = { type: "look", showing: view === undefined ? { tag: "Home" } : { tag: "App", view }, zone: currentZone, day, selected, sensitive, section }
+      if (!Conversation.enabled(try conversation.get(), event) || (try contained(conversation.send(event), "telling the screen"))) taken = seen
+    }
+    if (previousView !== undefined && viewKey !== previousView) {
+      const comp = try composer.get()
+      if (comp.editor.mail || comp.editor.transcript) {
+        const nextRev = Math.max(comp.offeredAt + 1, (try conversation.get()).context.revision + 1)
+        if (Composer.canMoveOn(comp, nextRev)) {
+          if (try contained(composer.send({ type: "moveOn", revision: nextRev }), "dropping view offers on view change")) {
+            if (comp.editor.mail) mail.clear()
+            if (comp.editor.transcript) board.change({ transcript: undefined })
+          }
+        }
+      }
+    }
+    previousView = viewKey
+  }
+  try tell
+  const overlayContextStream = inOverlay
+    ? Stream.callback<void>((queue) => effect {
+      const stop = attachOverlayEvents({
+        onShow: (detail) => {
+          if (detail.activeContext !== undefined) {
+            overlayScreen.publish(parseActiveForegroundContext(detail.activeContext))
+            Queue.offerUnsafe(queue, undefined)
+          }
+        },
+        onAssistContext: (detail) => {
+          const parsed = parseActiveForegroundContext(detail)
+          if (parsed !== undefined) {
+            overlayScreen.publish(parsed)
+            Queue.offerUnsafe(queue, undefined)
+          }
+        },
+      })
+      try addFinalizer(() => sync(stop))
+    })
+    : Stream.empty
+  const sources = [
+    Stream.as(shell.changes, undefined),
+    Stream.as(layers.changes, undefined),
+    Stream.as(settings.changes, undefined),
+    Stream.as(bridge.changes, undefined),
+    Stream.as(prefs.changes, undefined),
+    Stream.as(contacts.changes, undefined),
+    Stream.tap(noteSubjects, (next) => sync(() => { subject = next })) |> Stream.as(%, undefined),
+    Stream.tap(calendarSubjects, (next) => sync(() => { calendar = next })) |> Stream.as(%, undefined),
+    Stream.as(accountSections, undefined),
+    Stream.as(conversation.changes, undefined),
+    overlayContextStream,
+  ]
+  try Stream.runForEach(Stream.mergeAll(sources, { concurrency: "unbounded" }), () => tell)
+}, "telling the screen")
+
+// spec/app/assistant/composer.md, "The slot is opened when the composer is shown, and opened again after it could not be read"
+const opening = following(Composer.Machine, (composer) => (composer.slot === "Closed" && composer.read.status !== "Loading" ? composer.binding : undefined), Composer.Machine, (binding): Composer.Event | undefined => (binding === undefined ? undefined : { type: "open" }))
+
+// spec/app/assistant/composer.md, "Edits are saved while no send is in hand and storage has not failed"
+const saving = following(Composer.Machine, (composer) => (Composer.canSave(composer) ? composer.draft.edits : undefined), Composer.Machine, (edits): Composer.Event | undefined => (edits === undefined ? undefined : { type: "save" }))
+
+// spec/app/assistant/composer.md, "A conflict keeps the saved copy and the current text together, and saves them"
+const merging = started(effect {
+  const composer = try Composer.Machine
+  try Stream.runForEach(composer.changes, effect (writing) => {
+    if (!writing.unsettled && Composer.canRestoreSaved(writing)) try keepBoth()
+  })
+}, "keeping both drafts")
+
+/** How long Heir waits before each try it makes by itself; once they are spent, the conversation tells the owner. */
+const mendingMs: Readonly<Record<Mending, readonly number[]>> = { Unkept: [1000, 5000, 30000], Unread: [1000, 5000, 30000], Unchecked: [0, 1000, 5000, 30000] }
+const mendings = ["Unkept", "Unread", "Unchecked"] as const
+
+/** What Heir is still settling about the draft by itself: a save that failed, a slot that could not be read, a message that may already have been sent. */
+function mendingOf(writing: Composer.Composer): Mending | undefined {
+  if (writing.slot === "Unreadable") return "Unread"
+  if (writing.slot === "Open" && writing.failing) return "Unkept"
+  return writing.unsettled ? "Unchecked" : undefined
+}
+
+/** Whether what Heir was settling is settled: a save that landed, a slot that opened, a message no longer under review. */
+function mended(kind: Mending, writing: Composer.Composer): boolean {
+  if (kind === "Unkept") return !writing.failing && writing.draft.sync !== "Saving"
+  if (kind === "Unread") return writing.slot !== "Unreadable" && !Composer.opening(writing)
+  return !writing.unsettled
+}
+
+/** The one card the conversation shows about the draft: a damaged slot at once, and what Heir `gaveUp` settling by itself while it still holds. */
+export function draftCardOf(writing: Pick<Composer.Composer, "slot" | "unsettled" | "failing">, gaveUp: Mending | undefined): "Damaged" | Mending | undefined {
+  if (writing.slot === "Damaged") return "Damaged"
+  if (gaveUp === "Unchecked" && writing.unsettled) return "Unchecked"
+  if (gaveUp === "Unkept" && writing.failing) return "Unkept"
+  if (gaveUp === "Unread" && writing.slot === "Unreadable") return "Unread"
+  return undefined
+}
+
+/** Whether Ask Arthur is over an app whose own bar stands in for it, where the conversation draws no card about the draft. */
+function overBarApp(at: Placed): boolean {
+  const view = at.trail.at(-1)
+  return view !== undefined && barApp(view)
+}
+
+// spec/app/assistant/composer.md, "Story: Keep what I am writing"
+/** Raise Ask Arthur to a sheet where it rests at the bar or is typed in, so the card the conversation shows is seen; never over an app whose own bar stands in for it. Whether the card is now in sight: on a sheet or the full screen. */
+effect function raisedToTell(): boolean!!Shell {
+  const shell = try Shell
+  const at = try shell.get()
+  if (overBarApp(at)) return false
+  if (at.assistant === "Bar" || at.assistant === "Typing") try contained(shell.send({ type: "raise", detent: "Sheet" }), "showing the draft's card")
+  const now = try shell.get()
+  return !overBarApp(now) && (now.assistant === "Sheet" || now.assistant === "Full")
+}
+
+/** The try that settles `kind`, where the rules allow it now. */
+function mendingTry(kind: Mending, writing: Composer.Composer, talking: Conversation.Conversation): { to: "composer"; event: Composer.Event } | { to: "conversation"; event: Conversation.Event } | undefined {
+  if (mendingOf(writing) !== kind) return undefined
+  if (kind === "Unkept") return Composer.canRetry(writing) ? { to: "composer", event: { type: "retry" } } : undefined
+  if (kind === "Unread") return Composer.canOpen(writing) ? { to: "composer", event: { type: "open" } } : undefined
+  return Conversation.enabled(talking, checkForReply) ? { to: "conversation", event: checkForReply } : undefined
+}
+
+// spec/app/assistant/composer.md, "Retry writes the draft again after storage failed"; spec/app/assistant/composer.md, "The slot is opened when the composer is shown, and opened again after it could not be read"; spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"
+const mending = started(effect {
+  const composer = try Composer.Machine
+  const conversation = try Conversation.Machine
+  const time = try Time
+  const device = try Device
+  const shell = try Shell
+  const { board } = try Talk
+  const tries: Record<Mending, number> = { Unkept: 0, Unread: 0, Unchecked: 0 }
+  let typedAt: number | undefined
+  let binding: Composer.Binding | undefined
+  const mend = effect (kind: Mending | undefined) => {
+    const next = kind === undefined ? undefined : mendingTry(kind, try composer.get(), try conversation.get())
+    if (next === undefined) return false
+    if (next.to === "composer") return try contained(composer.send(next.event), "trying the draft again")
+    return try contained(conversation.send(next.event), "checking whether the message arrived")
+  }
+  const settledByKey = effect (kind: Mending | undefined) => kind === "Unchecked" && (try keptCheck())
+  let told: ReturnType<typeof draftCardOf>
+  const due = Stream.zipLatest(Stream.zipLatest(composer.changes, conversation.changes), Stream.as(shell.changes, undefined)) |> Stream.mapEffect(%, effect ([[writing, talking]]) => {
+    const sameBinding = binding !== undefined && binding.owner === writing.binding.owner && binding.conversation === writing.binding.conversation
+    if (!sameBinding) {
+      for (const kind of mendings) tries[kind] = 0
+      typedAt = undefined
+      binding = writing.binding
+    }
+    for (const kind of mendings) if (mended(kind, writing)) tries[kind] = 0
+    const kind = mendingOf(writing)
+    if (kind === "Unkept" && typedAt !== undefined && writing.draft.edits !== typedAt) try mend(kind)
+    if (kind === "Unkept") typedAt = writing.draft.edits
+    else if (mended("Unkept", writing)) typedAt = undefined
+    const stuck = kind !== undefined && tries[kind] >= mendingMs[kind].length ? kind : undefined
+    if (board.snapshot().mending !== stuck) board.change({ mending: stuck })
+    const card = draftCardOf(writing, stuck)
+    if (card === undefined) told = undefined
+    else if (card !== told && (try raisedToTell())) told = card
+    return kind === undefined || stuck !== undefined || mendingTry(kind, writing, talking) === undefined
+      ? undefined : `${kind} ${writing.binding.owner} ${writing.binding.conversation} ${writing.writing} ${writing.read.ticket} ${talking.recheck.ticket}`
+  }) |> Stream.changes(%)
+  const timed = Stream.switchMap(due, (at) => at === undefined ? Stream.empty : Stream.fromEffect(effect {
+    const kind = mendingOf(try composer.get())
+    if (kind === undefined) return
+    try time.until((try time.now()) + (mendingMs[kind][tries[kind]] ?? 0))
+    if (try settledByKey(kind)) return
+    try Effect.uninterruptible(effect {
+      if (try mend(kind)) tries[kind] += 1
+    })
+  }))
+  const shown = Stream.filter(device.visible, (visible) => visible) |> Stream.mapEffect(%, () => effect {
+    const kind = mendingOf(try composer.get())
+    if (!(try settledByKey(kind))) try mend(kind)
+  })
+  try Stream.runDrain(Stream.merge(timed, shown))
+}, "settling the draft by itself")
+
+// spec/app/assistant/index.md, "When another conversation is shown, the last turn stays behind with its own"; spec/app/assistant/composer.md, "Another conversation showing closes the slot and opens that conversation's, once nothing waits in this one"; spec/app/assistant/composer.md, "A message written before its conversation existed moves into the new one, then its old slot is cleared on the exact revision read"; spec/app/assistant/composer.md, "A typed draft in a conversation that vanished moves into the new chat"
+/**
+ * The composer kept on the conversation showing. A change of the list, the composer or the conversation wakes it, and
+ * it decides on the three as they are then, never on a change another has since overtaken: a list read at a restart
+ * would otherwise bind the composer back to a conversation that is gone.
+ */
+const bound = started(effect {
+  const chats = try Chats.Machine
+  const composer = try Composer.Machine
+  const conversation = try Conversation.Machine
+  const { board } = try Talk
+  let leftAt: number | undefined
+  try Stream.runForEach(Stream.zipLatest(Stream.zipLatest(chats.changes, composer.changes), conversation.changes), effect () => {
+    const shown = try chats.get()
+    if (shown.chosen !== leftAt) {
+      if (!(try contained(conversation.send({ type: "leave" }), "leaving the previous conversation"))) return
+      leftAt = shown.chosen
+    }
+    const live = try chats.get()
+    const writing = try composer.get()
+    const talking = try conversation.get()
+    const turn = talking.turn
+    const stagedContact = board.staged
+    if (stagedContact?.contactDraft !== undefined && (stagedContact.ticket !== turn.send.id || !Conversation.inFlight(turn))) {
+      board.staged = undefined
+      if (stagedContact.key !== undefined) try dropFiles(stagedContact.key)
+    }
+    const posting = board.postingRequest
+    if (posting?.request.contact !== undefined && (turn.send.id > posting.ticket
+      || (turn.send.id === posting.ticket && !Conversation.inFlight(turn)))) board.postingRequest = undefined
+    if (board.sendWhenMade > 0 && ((!Chats.making(live) && live.chosen === 0 && live.make.id >= board.sendWhenMade) || writing.unsettled)) board.sendWhenMade = 0
+    const request = board.waitingRequest
+    if (request !== undefined && !Chats.making(live) && ((live.chosen === 0 && live.make.id >= request.ticket) || (live.chosen !== 0 && live.chosen === leftAt))) {
+      board.waitingRequest = undefined
+      if (live.chosen !== 0) try postRequest(request)
+    }
+    if (board.draftSeat === undefined || writing.binding.owner !== board.draftSeat.number) return
+    const offered = board.snapshot().transcript
+    if (offered !== undefined && offered.binding.owner !== writing.binding.owner) board.change({ transcript: undefined })
+    const offeredPage = board.snapshot().page
+    if (offeredPage !== undefined && offeredPage.binding.owner !== writing.binding.owner) board.change({ page: undefined })
+    const staged = board.staged
+    if (staged !== undefined && staged.binding.owner !== writing.binding.owner) {
+      board.staged = undefined
+      if (staged.key !== undefined) try dropFiles(staged.key)
+    }
+    const here = writing.binding.conversation
+    if (shown.chosen !== here) {
+      board.change({ reply: "", replyUntold: [], label: "", failure: undefined })
+      const moving = here === 0 && shown.chosen > 0 && (Composer.content(writing.editor) || Composer.attached(writing.editor) || writing.draft.sync !== "Kept")
+      const carrying = here > 0 && shown.chosen === 0 && !shown.ids.includes(here) && Composer.canCarry(writing)
+      const event: Composer.Event = moving ? { type: "adopt", conversation: shown.chosen }
+        : carrying ? { type: "carry" }
+        : { type: "bind", conversation: shown.chosen }
+      const bound = try contained(composer.send(event), "binding the composer")
+      if (bound && sameBinding(board.snapshot().filesBinding, writing.binding)) {
+        board.change(moving ? { filesBinding: { owner: writing.binding.owner, conversation: shown.chosen } } : { files: [], filesBinding: undefined, filesAuthority: undefined, attachmentNotice: "" })
+      }
+      const transcript = board.snapshot().transcript
+      if (bound && transcript !== undefined && sameBinding(transcript.binding, writing.binding)) {
+        board.change({ transcript: moving ? { ...transcript, binding: { owner: writing.binding.owner, conversation: shown.chosen } } : undefined })
+      }
+      const page = board.snapshot().page
+      if (bound && page !== undefined && sameBinding(page.binding, writing.binding)) {
+        board.change({ page: moving ? { ...page, binding: { owner: writing.binding.owner, conversation: shown.chosen } } : undefined })
+      }
+      return
+    }
+    if (board.sendWhenMade > 0 && here > 0 && writing.source === 0 && writing.clear.outcome !== "Sent") {
+      if (writing.slot !== "Open" || writing.draft.sync === "Saving") return
+      board.sendWhenMade = 0
+      const event: Composer.Event = { type: "hold", askable: Conversation.askable(talking) }
+      if (Composer.enabled(writing, event)) board.outgoing = board.snapshot().typed
+      if (try contained(composer.send(event), "sending what waited for its conversation")) board.change({ typed: "" })
+      else board.outgoing = ""
+    }
+  })
+}, "binding the composer")
+
+// spec/app/phone/comms.md, "Each subject keeps one request to Heir, separate from its draft"
+effect function postRequest(request: CommsRequest): void!!ContactAttachmentScope {
+  const comms = try (try Comms.Machine).get()
+  const text = comms.requests.find((one) => one.about === request.about)?.request ?? ""
+  if (comms.key !== request.about || text !== request.text) return
+  const conversation = try Conversation.Machine
+  const where = try conversation.get()
+  const ticket = where.turn.send.id + 1
+  const contact = request.contact
+  const { board } = try Talk
+  if (contact !== undefined && (board.snapshot().contactDraft !== contact.draft || !(try contactFileSendCurrent(contact)))) return
+  const event: Conversation.Event = contact === undefined
+    ? { type: "ask", hold: 0, prompt: ticket, attachments: 0 }
+    : { type: "askContactFiles", prompt: ticket, attachments: contact.draft.files.length }
+  if (!Conversation.enabled(where, event)) return
+  const offered = { ticket, request }
+  board.postingRequest = offered
+  if (!(try contained(conversation.send(event), "asking about the subject")) && board.postingRequest === offered) board.postingRequest = undefined
+}
+
+// spec/app/assistant/index.md, "A message is asked when the agent can be reached, the screen may be sent and no turn is in flight"
+export effect function askComms(request: CommsRequest): void!!(Chats.Machine | Composer.Machine | ContactAttachmentScope) {
+  const { board } = try Talk
+  const conversation = try (try Conversation.Machine).get()
+  if (request.text.length > Composer.textLimit || !Conversation.askable(conversation) || board.postingRequest !== undefined || board.waitingRequest !== undefined || board.sendWhenMade > 0) return
+  const contact = request.contact
+  if (contact === undefined && request.text.trim() === "") return
+  if (contact !== undefined && (board.snapshot().contactDraft !== contact.draft || contact.draft.target.about !== request.about
+    || !(try contactFileSendCurrent(contact)))) return
+  const chats = try Chats.Machine
+  if ((try chats.get()).chosen !== 0) {
+    try postRequest(request)
+    return
+  }
+  const ticket = (try chats.get()).make.id + 1
+  const free = freedom(Conversation.inFlight(conversation.turn), holds(try (try Composer.Machine).get()), 0)
+  board.waitingRequest = { ...request, ticket }
+  if (!(try contained(chats.send({ type: "start", ...free }), "opening a conversation for the request")) && board.waitingRequest?.ticket === ticket) {
+    board.waitingRequest = undefined
+  }
+}
+
+export effect function startAndSend(start: Chats.Event): void!!(Chats.Machine | Talk) {
+  const chats = try Chats.Machine
+  const { board } = try Talk
+  const ticket = (try chats.get()).make.id + 1
+  board.queueSend(ticket)
+  if (!(try contained(chats.send(start), "starting a conversation to send")) && board.sendWhenMade === ticket) {
+    board.sendWhenMade = 0
+  }
+}
+
+// spec/app/assistant/composer.md, "A send holds the message: the composer clears, and the slot is marked as sending before anything is asked"
+/**
+ * Send what the owner wrote: once the save on its way is answered, so a save in flight never turns Send away and the
+ * mark never races it. A second press while the first waits, which Send still offered, sends nothing more: it would
+ * otherwise take the field the first had just cleared as its message, and write that empty text over the first's.
+ */
+export effect function holdAndSend(): void!!(Composer.Machine | Conversation.Machine | Talk) {
+  const composer = try Composer.Machine
+  const conversation = try Conversation.Machine
+  const { board } = try Talk
+  if (board.snapshot().waitingToSend !== undefined) return
+  const starting = (try composer.get()).binding
+  const waiting = { binding: starting, text: board.snapshot().typed }
+  board.change({ waitingToSend: waiting })
+  try Effect.ensuring(effect {
+    try Stream.runHead(Stream.filter(composer.changes, (writing) => writing.draft.sync !== "Saving"))
+    const current = try composer.get()
+    if (board.snapshot().waitingToSend !== waiting || !sameBinding(current.binding, starting)) return
+    const hold: Composer.Event = { type: "hold", askable: Conversation.askable(try conversation.get()) }
+    if (!Composer.enabled(current, hold)) return
+    const text = board.snapshot().typed
+    board.hold(text)
+    board.type("")
+    if (!(try contained(composer.send(hold), "holding a message to send")) && board.outgoing === text) {
+      const current = board.snapshot().typed
+      board.type(current === "" ? text : `${text}\n${current}`)
+      board.outgoing = ""
+    }
+  }, sync(() => { if (board.snapshot().waitingToSend === waiting) board.change({ waitingToSend: undefined }) }))
+}
+
+// spec/app/files/index.md, "A change the agent proposes while Files is not on screen shows a notice to open Files, and its card is built in Files, for Files as it then shows"
+const reviewedInFiles = started(effect {
+  const conversation = try Conversation.Machine
+  const review = try MediaReview
+  let lookedAt = -1
+  try Stream.runForEach(conversation.changes, effect (talking) => {
+    const { context } = talking
+    if (context.revision === lookedAt || context.showing.tag !== "App" || context.showing.view !== "Files") return
+    lookedAt = context.revision
+    try review.reviewInFiles()
+  })
+}, "building the Files cards that waited for Files to be opened")
+const submitted = started(effect {
+  try Stream.runForEach((try CommsPrompts).submissions, askComms)
+}, "asking what was typed on the communications dock")
+
+// spec/app/assistant/dock.md, "A keyboard closed while typing puts Ask Heir back on the bar": a closed keyboard, a field left for elsewhere, and a downward drag release lower Ask Arthur one at a time, so a second step never leaves the app behind the bar
+const resting = Semaphore.makeUnsafe(1)
+
+// spec/app/assistant/dock.md, "A drag released asks the shell once for where it landed, and keeps a sheet's height"; spec/app/assistant/dock.md, "A gesture asks the shell to raise Ask Heir, to go back a step or two, or nothing; a press that did not move is a tap on its control"; spec/app/assistant/dock.md, "A tap of Heir's mark opens the sheet, and a tap of the open sheet's handle fills the screen"
+function carryDock(fx: Dock.Effect): Job<Dock.Event, Shell, []> {
+  return match (fx) {
+    when { tag: "Raise", let detent }: run("raise", effect { try contained((try Shell).send({ type: "raise", detent }), "raising Ask Arthur") });
+    when { tag: "Lower", let steps }: run("lower", resting.withPermits(1)(effect {
+      const shell = try Shell
+      for (const _ of Array.from({ length: steps })) {
+        if ((try shell.get()).assistant === "Bar") break
+        try contained(shell.send({ type: "goBack" }), "lowering Ask Arthur")
+      }
+    }));
+    when { tag: "Tap" }: run("tap", effect {
+      const shell = try Shell
+      const current = try shell.get()
+      for (const ask of Dock.tapped(current.assistant)) {
+        if (ask.tag === "Raise") try contained(shell.send({ type: "raise", detent: ask.detent }), "raising Ask Arthur")
+      }
+    });
+  }
+}
+
+// spec/app/assistant/dock.md, "Ask Heir put away forgets the height its sheet was left at"
+const rested = started(effect {
+  const shell = try Shell
+  const dock = try Dock.Machine
+  let last = try shell.get()
+  try Stream.runForEach(shell.changes, effect (shown) => {
+    const wasOpen = last.assistant === "Sheet" || last.assistant === "Full"
+    const viewChanged = last.trail.join("/") !== shown.trail.join("/")
+    last = shown
+    if (shown.assistant === "Bar" && (wasOpen || viewChanged)) {
+      try ignore(dock.send({ type: "putAway", now: untimed }))
+    }
+    // spec/app/assistant/dock.md, "A bar or pill a drag left in place changes between them without an entrance until the sheet next opens"
+    if (!wasOpen && (shown.assistant === "Sheet" || shown.assistant === "Full")) {
+      try ignore(dock.send({ type: "opened" }))
+    }
+  })
+}, "resting the Ask Arthur dock")
+
+export const restTyping = resting.withPermits(1)(effect {
+  const shell = try Shell
+  const current = try shell.get()
+  if (Dock.keyboardClosed(current.assistant).length > 0) {
+    try contained(shell.send({ type: "goBack" }, (showing) => Dock.keyboardClosed(showing.assistant).length > 0), "resting Ask Arthur after typing")
+  }
+})
+
+/** Raises Ask Arthur to the conversation sheet under the resting semaphore so sending never races with typing blur or keyboard dismissal. */
+export const openDockSheet = resting.withPermits(1)(effect {
+  const shell = try Shell
+  const current = try shell.get()
+  for (const ask of Dock.sent(current.assistant)) {
+    if (ask.tag === "Raise") try contained(shell.send({ type: "raise", detent: ask.detent }), "opening Ask Arthur to send")
+  }
+})
+
+// spec/app/assistant/dock.md, "A keyboard closed while typing puts Ask Heir back on the bar"
+const keyboardRest = applying(Canvas, (canvas) => canvas.released, effect (releases) => {
+  if (releases === 0) return
+  try restTyping
+})
+
+// spec/app/assistant/index.md, "Back closes a review, then search, then a quote or an edit, one at a time; with none of them open Back is the shell's"; spec/app/shell/layers.md, "A screen says when it has a step of its own to take Back, and when it has none left; its page stays usable"
+const steppingBack = started(effect {
+  const search = try Search.Machine
+  const composer = try Composer.Machine
+  const voice = try Voice.Machine
+  const attachments = try Attachments.Machine
+  const mail = try MailQuestions
+  const comms = try Comms.Machine
+  const shell = try Shell
+  const layers = try Layers
+  let offered = false
+  const mailChanges = Stream.callback<boolean>((queue) => effect {
+    Queue.offerUnsafe(queue, Boolean(mail.snapshot().question))
+    const stop = mail.subscribe(() => { Queue.offerUnsafe(queue, Boolean(mail.snapshot().question)) })
+    try addFinalizer(() => sync(stop))
+  })
+  const composing = Stream.zipLatest(search.changes, composer.changes)
+  const media = Stream.zipLatest(voice.changes, attachments.changes)
+  const overlays = Stream.zipLatest(mailChanges, Stream.zipLatest(comms.changes, shell.changes))
+  try Stream.runForEach(Stream.zipLatest(Stream.zipLatest(composing, media), overlays), effect ([[[finding, writing], [speech, picker]], [hasMail, [stage, shown]]]) => {
+    const previous = stage.stage.at(-1)
+    const hasStage = previous !== undefined && canReturnCommsView(shown, commsViewOf(previous.app))
+    const has = finding.open || writing.editor.quote > 0 || writing.editor.editing > 0 || Voice.canCloseRecorder(speech) || Voice.canStop(speech, false) || Attachments.canClosePreview(picker) || Attachments.canCancel(picker) || hasMail || hasStage
+    if (has === offered) return
+    if (try contained(layers.send({ type: has ? "offerStep" : "withdrawStep", place: "assistant" }), "offering Back")) offered = has
+  })
+}, "offering Back")
+
+// spec/app/assistant/search.md, "Story: Search my conversations"; spec/app/shell/index.md, "Ask Heir rises to typing, a sheet or the full screen"
+export effect function openChatSearch(route: number): void!!(Shell | Search.Machine | Chats.Machine) {
+  const shell = try Shell
+  const search = try Search.Machine
+  const current = try shell.get()
+  if (current.route !== route || !Search.canOpenSearch(try search.get())) return
+  const raised = current.assistant === "Full" ? current
+    : (shell.send({ type: "raise", detent: "Full" }, (showing) => showing.route === route) catch () => undefined)
+  if (raised === undefined || (try shell.get()).route !== raised.route) return
+  if (try contained(search.send({ type: "openSearch" }), "opening chat search")) {
+    try ignore((try Chats.Machine).send({ type: "browse" }))
+  }
+}
+
+type ContactSearch = Extract<Search.Origin, { tag: "ContactDock" }>
+
+effect function contactSearchCurrent(origin: ContactSearch): boolean!!(Shell | Contacts.Machine) {
+  const where = try (try Shell).get()
+  const card = try (try Contacts.Machine).get()
+  return where.route === origin.route && where.assistant === "Bar" && showing(where, "Contacts")
+    && card.front && Contacts.shown(card) && card.contact === origin.person && card.form === "Shut"
+}
+
+// spec/app/assistant/search.md, "Search from a closed Contact remembers the card that opened it"
+export effect function openContactChatSearch(route: number, person: string): void!!(Shell | Contacts.Machine | Search.Machine | Chats.Machine) {
+  const origin = { tag: "ContactDock", route, person } as const
+  if (!(try contactSearchCurrent(origin))) return
+  const search = try Search.Machine
+  if (try contained(search.send({ type: "openContactSearch", route, person }), "opening chat search over the contact")) {
+    if (!(try contactSearchCurrent(origin))) {
+      try contained(search.send({ type: "closeSearch" }, (finding) => finding.open && finding.origin.tag === "ContactDock" && finding.origin.route === route && finding.origin.person === person), "leaving the contact's search")
+      return
+    }
+    try ignore((try Chats.Machine).send({ type: "browse" }))
+  }
+}
+
+const retireContactAttachments = started(effect {
+  const shell = try Shell
+  const contacts = try Contacts.Machine
+  const conversation = try Conversation.Machine
+  const comms = try Comms.Machine
+  const { board } = try Talk
+  const changes = Stream.mergeAll([Stream.as(shell.changes, undefined), Stream.as(contacts.changes, undefined),
+    Stream.as(conversation.changes, undefined), Stream.as(comms.changes, undefined)], { concurrency: "unbounded" })
+  try Stream.runForEach(changes, effect () => {
+    const draft = board.snapshot().contactDraft
+    if (draft !== undefined && !(try contactFileTargetCurrent(draft.target)) && board.snapshot().contactDraft === draft) {
+      board.change({ contactDraft: undefined })
+    }
+  })
+}, "leaving the Contact attachment draft")
+
+const retireContactSearch = started(effect {
+  const shell = try Shell
+  const contacts = try Contacts.Machine
+  const search = try Search.Machine
+  try Stream.runForEach(Stream.zipLatest(shell.changes, contacts.changes), effect () => {
+    const finding = try search.get()
+    if (finding.open && finding.origin.tag === "ContactDock" && !(try contactSearchCurrent(finding.origin))) {
+      try contained(search.send({ type: "closeSearch" }), "leaving the contact's search")
+    }
+  })
+}, "retiring search after leaving its contact")
+
+// spec/app/contacts/index.md, "Returning to a contact on the Ask Heir stage reads that exact card again"; spec/app/messages/index.md, "Returning from Phone restores the conversation the Ask Heir stage held"
+effect function stageRestoration(previous: Comms.StageEntry): (((current: () => boolean) => void!!) | undefined)!!(Contacts.Machine | Messages.Machine | Conversations) {
+  if (previous.app === "ContactsApp" && previous.subject === "ContactSubject") {
+    const contacts = try Contacts.Machine
+    const before = try contacts.get()
+    const event = { type: "restoreStageContact", contact: before.contact, ticket: before.list.ticket } as const
+    if (previous.key !== `contacts:contact:${event.contact}` || !Contacts.canRestoreStageContact(before, event.contact, event.ticket)) return undefined
+    return effect (current: () => boolean) => {
+      try contained(contacts.send(event, current), "reading the earlier Contacts card")
+    }
+  }
+  if (previous.app === "MessagesApp" && previous.subject === "ThreadSubject") {
+    const thread = Number(/^messages:thread:([1-9]\d*)$/.exec(previous.key)?.[1])
+    if (!Number.isSafeInteger(thread) || Option.isNone(try (try Conversations).get(thread))) return undefined
+    const messages = try Messages.Machine
+    const before = try messages.get()
+    const event = { type: "restoreStageThread", thread, ticket: before.list.ticket } as const
+    if (!Messages.canRestoreStageThread(before, event.thread, event.ticket)) return undefined
+    return effect (current: () => boolean) => {
+      try contained(messages.send(event, current), "reading the earlier Messages conversation")
+    }
+  }
+  return undefined
+}
+
+// spec/app/assistant/index.md, "Back closes a review, then search, then a quote or an edit, one at a time; with none of them open Back is the shell's"
+export const assistantBack = effect {
+  const summary = (try Talk).board.snapshot().recordingSummary
+  if (summary !== undefined && (try summary.machine.get()).reviewing) {
+    return try contained(summary.machine.send({ type: "dismissSummary" }), "closing the recording summary review")
+  }
+  const attachments = try Attachments.Machine
+  if (Attachments.canCancel(try attachments.get())) return try contained(attachments.send({ type: "cancel" }), "closing attachments")
+  if (Attachments.canClosePreview(try attachments.get())) return try contained(attachments.send({ type: "closePreview" }), "closing the attachment preview")
+  const voice = try Voice.Machine
+  const speech = try voice.get()
+  if (Voice.canCloseRecorder(speech)) return try contained(voice.send({ type: "closeRecorder" }), "closing dictation")
+  if (Voice.canStop(speech, false)) return try contained(voice.send({ type: "stop", keyboard: false }), "stopping Talk")
+  const mail = try MailQuestions
+  if (mail.snapshot().question) {
+    mail.show({})
+    return true
+  }
+  const search = try Search.Machine
+  const composer = try Composer.Machine
+  if ((try search.get()).open) return try contained(search.send({ type: "closeSearch" }), "back")
+  const { editor } = try composer.get()
+  if (editor.quote > 0) return try contained(composer.send({ type: "unquote" }), "back")
+  if (editor.editing > 0) return try contained(composer.send({ type: "stopEditing" }), "back")
+  const comms = try Comms.Machine
+  const previous = (try comms.get()).stage.at(-1)
+  if (previous !== undefined) {
+    const shell = try Shell
+    const view = commsViewOf(previous.app)
+    const where = try shell.get()
+    if (where.assistant === "Sheet" && canReturnCommsView(where, view)) {
+      const fromSameRoute = () => Effect.runSync(shell.get()).route === where.route
+      const returned = try contained(comms.send({ type: "stageReturned" }, From.owner, (state) => {
+        const entry = state.stage.at(-1)
+        return fromSameRoute() && entry?.app === previous.app && entry.subject === previous.subject && entry.key === previous.key
+      }), "returning to the earlier communications stage")
+      if (!returned) return true
+      const restoration = try stageRestoration(previous)
+      const opened = try contained(shell.send({ type: "returnCommsView", previous: view }, (state) => state.route === where.route), "returning to the earlier communications app")
+      if (opened && restoration !== undefined) {
+        const device = try Device
+        const exactVisit = () => {
+          const current = Effect.runSync(shell.get())
+          return current.route === where.route + 1 && showing(current, view) && current.assistant === "Sheet" && Effect.runSync(device.showing())
+        }
+        if (exactVisit()) try restoration(exactVisit)
+      }
+      return true
+    }
+  }
+  return false
+}
+
+// spec/app/platform/index.md, "A state kept in a shape an earlier build wrote is read in today's shape, with what the owner kept in it"
+/** Settings pages an earlier build had and this one does not: Apps and the pages of the apps it listed. */
+const removedSections: ReadonlyArray<unknown> = ["Apps", "WorkflowsApp", "CameraApp", "PhotosApp", "MapsApp", "NotesApp"]
+
+/** A conversation kept before its context named the section shown, its turn named brings, or while it named a Settings page since removed: read in today's shape. */
+function storedConversation(key: string, start = Conversation.initial) {
+  const { section } = Conversation.initial.context
+  const { brings } = Conversation.initial.turn
+  const current = (context: unknown) => removedSections.includes(fieldsOf(context)?.section) ? withoutFields(context, ["section"]) : context
+  return Layer.provide(Conversation.stored(key, start), filledStore(key, (kept) => ({
+    ...kept,
+    turn: withFields(kept.turn, { brings }),
+    context: withFields(current(kept.context), { section }),
+  }), Conversation.parseState))
+}
+
+// spec/app/platform/index.md, "A state kept in a shape an earlier build wrote is read in today's shape, with what the owner kept in it"
+/** Chats kept before a fresh chat, the map cards that opened Maps and the questions answered were remembered: read as none. */
+function storedChats(key: string, start = Chats.initial) {
+  return Layer.provide(Chats.stored(key, start), filledStore(key, (kept) => ({ fresh: Chats.initial.fresh, mapped: Chats.initial.mapped, answered: Chats.initial.answered, ...kept }), Chats.parseState))
+}
+
+// spec/app/assistant/composer.md, "A restart or an app update keeps only what the slot holds, and the hold numbers"
+/** A composer kept while its editor and what it held could carry a question: read without the question. */
+function storedComposer(key: string, start = Composer.initial) {
+  return Layer.provide(Composer.stored(key, start), filledStore(key, (kept) => ({ ...kept, editor: withoutFields(kept.editor, ["question"]), held: withoutFields(kept.held, ["question"]) }), Composer.parseState))
+}
+
+export const assisting = Layer.provideMerge(
+  together(
+    mediaReview,
+    reacting({ ...Conversation, stored: storedConversation }, { keep: 1, open: [{ type: "restart" }], carry: carryTurn }),
+    reacting({ ...Chats, stored: storedChats }, { keep: 1, open: [{ type: "restart" }], carry: carryChats }),
+    reacting({ ...Composer, stored: storedComposer }, { keep: 1, open: [{ type: "reopen" }], carry: carryComposer }),
+    reacting(Search, { carry: carrySearch }),
+    reacting(Reply, {}),
+    reacting(Dock, { carry: carryDock }),
+    picker,
+    reacting(Locator, { carry: carryLocator }),
+    reached, looked, opening, chatNotices, saving, merging, mending, bound, reviewedInFiles, submitted, allowing, forgetting, rested, keyboardRest, steppingBack, retireContactSearch, retireContactAttachments, carried, carriedAloud, agentWarmUp,
+  ),
+  Layer.mergeAll(Layer.fresh(turns), talk, handoffs, overlayScreenLayer),
+)

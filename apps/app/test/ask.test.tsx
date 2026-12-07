@@ -1,0 +1,44 @@
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it } from "vitest";
+import { Machine as Ask } from "../gen/app__ask.effect.vibe";
+import ask from "../src/ask/index.tsx";
+import { askExample, askExampleLines, button, closeAll, fill, open, press, underAct, until } from "./heir.tsx";
+import { scene } from "./fakes/scene.ts";
+
+underAct();
+afterEach(closeAll);
+
+describe.each([["a browser", false], ["a phone", true]])("in %s", (_where, phone) => {
+  // spec/app/ask/index.md, "Story: Talk to my agent"
+  it("Talk to my agent (spec/app/ask/index.md, \"Story: Talk to my agent\")", async () => {
+    const world = { ...scene(), phone };
+    world.ask.down = true;
+    const { heir } = await open(world, askExample);
+    const asking = ask.runtime(heir);
+
+    // spec/app/ask/index.md, "The conversation is the one the agent names in answer to that opening, or none when it does not"
+    // spec/kit/attempt.md, "A sent attempt ends as its own answer says, or as unknown when no answer can be trusted": an agent that answers 503 may have opened one.
+    await until(heir, asking, Ask, (s) => s.opening.outcome === "Unknown");
+    expect([Boolean(button("Send")), world.ask.opened]).toEqual([false, 0]);
+    world.ask.down = false;
+    await press("Try again");
+    await until(heir, asking, Ask, (s) => s.conversation === "c1");
+
+    // spec/app/ask/index.md, "The owner says something only in a conversation, one turn at a time, and it is sent once"
+    await fill("Ask Arthur", "Hello");
+    await press("Send");
+    // spec/app/ask/index.md, "Only the turn under way is heard: its reply so far, then the whole reply, or that it did not finish"
+    await until(heir, asking, Ask, (s) => s.turn.outcome === "Confirmed");
+    expect([askExampleLines(), world.ask.said]).toEqual([["Hello", "You said: Hello"], ["Hello"]]);
+
+    // spec/app/ask/index.md, "The owner stops the reply under way once, and the agent is asked to stop that conversation's turn"
+    world.ask.stalled = true;
+    await fill("Ask Arthur", "Wait");
+    await press("Send");
+    await until(heir, asking, Ask, (s) => s.reply === "Thinking");
+    expect([Boolean(button("Send")), world.ask.turns.size]).toEqual([false, 1]);
+    await press("Stop");
+    await until(heir, asking, Ask, (s) => s.turn.outcome === "Refused");
+    expect([askExampleLines(), world.ask.turns.size, document.querySelector("section[aria-label='Ask Arthur'] [role=alert]")?.textContent]).toEqual([["Hello", "You said: Hello", "Wait", "Thinking"], 0, "The reply stopped"]);
+  });
+});

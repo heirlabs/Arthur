@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "description": "Private canonical Heir signing input for retained installations. Use the existing signer, package and update channel. No HEIR custody proof yet.",
+  "signerSha256": "a976168a80fc1f163d3986fbbcdc93117713061700675773313f4eb7f805cdfa",
+  "custodyProof": "no HEIR custody proof yet"
+}

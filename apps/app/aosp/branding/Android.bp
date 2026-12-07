@@ -1,0 +1,48 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+runtime_resource_overlay {
+    name: "HeirFrameworkOverlay",
+    manifest: "manifests/HeirFrameworkOverlay.xml",
+    resource_dirs: ["overlay/frameworks/base/core/res/res"],
+    product_specific: true,
+    certificate: "platform",
+    sdk_version: "current",
+}
+
+runtime_resource_overlay {
+    name: "HeirSystemUIOverlay",
+    manifest: "manifests/HeirSystemUIOverlay.xml",
+    resource_dirs: ["overlay/frameworks/base/packages/SystemUI/res"],
+    product_specific: true,
+    certificate: "platform",
+    sdk_version: "current",
+}
+
+runtime_resource_overlay {
+    name: "HeirSettingsOverlay",
+    manifest: "manifests/HeirSettingsOverlay.xml",
+    resource_dirs: ["overlay/packages/apps/Settings/res"],
+    product_specific: true,
+    certificate: "platform",
+    sdk_version: "current",
+}
+
+runtime_resource_overlay {
+    name: "HeirSettingsProviderOverlay",
+    manifest: "manifests/HeirSettingsProviderOverlay.xml",
+    resource_dirs: ["overlay/frameworks/base/packages/SettingsProvider/res"],
+    product_specific: true,
+    certificate: "platform",
+    sdk_version: "current",
+}
+
+runtime_resource_overlay {
+    name: "HeirNavigationOverlay",
+    manifest: "manifests/HeirNavigationOverlay.xml",
+    resource_dirs: ["overlay/packages/apps/Launcher3/res"],
+    product_specific: true,
+    certificate: "platform",
+    sdk_version: "current",
+}

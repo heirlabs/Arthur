@@ -1,0 +1,556 @@
+// spec/app/account/session.md, "Story: Hold the account signed in"; spec/app/account/session.md, "Signed in to an account whose plan allows AI, a language model or voice the owner never chose runs on Heir Cloud, and one the owner chose stays where they put it"; spec/app/account/signIn.md, "Story: Choose how to sign in"; spec/app/account/provider.md, "Story: Use my own key"; spec/app/account/billing.md, "Story: Pay in the browser"; spec/app/account/google.md, "Story: See my Google accounts"
+import type { BillingSnapshot, PlanChangeReview, PlanOffer, Referral, SubscriptionView } from "@elizaos/cloud"
+
+/** One billing invoice row returned by `GET /api/v1/billing/invoices`. */
+export interface InvoiceEntry {
+  readonly id: string
+  readonly number: string | null
+  readonly date: number
+  readonly status: "open" | "paid" | "uncollectible" | "void"
+  readonly amountDueCents: number
+  readonly amountPaidCents: number
+  readonly currency: string
+  readonly hostedInvoiceUrl: string | null
+}
+
+/** One page of billing invoices returned by Heir Cloud. */
+export interface InvoicePage {
+  readonly invoices: ReadonlyArray<InvoiceEntry>
+  readonly nextCursor: string | null
+}
+import type { EnvironmentName, SignInAccount, SignInAttempt, SignInClient, SignInReceipt, SignInReadiness, SignInStatus } from "@elizaos/os-bridges"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import type * as ProviderGen from "../../gen/app__account__provider.ts"
+import * as Session from "../../gen/app__account__session.effect.vibe"
+import type * as SessionGen from "../../gen/app__account__session.ts"
+import type * as SignInGen from "../../gen/app__account__signIn.ts"
+import {
+  AI_MODE_KEY,
+  type AiMode,
+  Agent,
+  Cloud,
+  DEFAULT_LOCAL_MODEL_ID,
+  LLM_MODE_CHOSEN_KEY,
+  LLM_MODE_KEY,
+  LOCAL_MODEL_KEY,
+  VOICE_MODE_CHOSEN_KEY,
+  VOICE_MODE_KEY,
+  type VoiceMode,
+  WiFi,
+  cloudPlugin,
+  parseAiMode,
+  parseVoiceMode,
+  readModeChosen,
+  readStoredVoiceMode,
+  registered,
+  setLocalLlmMode,
+  setVoiceMode,
+  signInAccounts,
+  subscribeSharedPreferences,
+  writeModeChosen,
+} from "../platform/index.vibe"
+import { accountIdNumber, toMillis } from "./clock.vibe"
+import { canWriteSharedAccountPreferences } from "../surface.ts"
+
+module nativeBridge {
+  /** Opens a URL in a browser window when running outside the native Android shell. @throws {never} */
+  export function openBrowserWindow(url: string): boolean {
+    if (typeof window === "undefined") return false
+    try {
+      window.open(url, "_blank", "noopener,noreferrer")
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** Returns browser online status when Android WiFi connectivity is absent. @throws {never} */
+  export function browserOnline(): boolean {
+    return typeof navigator === "undefined" ? true : navigator.onLine !== false
+  }
+}
+import { browserOnline, openBrowserWindow } from nativeBridge
+const nativeCloud = cloudPlugin
+const nativeSignIn = signInAccounts
+
+/** Default Heir Cloud environment name for sign-in operations. */
+export const productionEnvironment = "production" as EnvironmentName
+
+/** Display details for the currently signed-in account. */
+export interface AccountIdentity {
+  readonly id: number
+  readonly userId: string
+  readonly organizationId: string
+  readonly credentialId: string
+  readonly email: string
+  readonly phone: string
+  readonly name: string
+  readonly endsAt: number
+}
+
+/** Pending verified sign-in held in memory until Session stores or drops it. */
+export interface PendingSignIn {
+  readonly account: number
+  readonly userId: string
+  readonly organizationId: string
+  readonly credentialId: string
+  readonly email: string
+  readonly phone: string
+  readonly name: string
+  readonly method: SessionGen.Method
+  readonly created: boolean
+  readonly endsAt: number
+}
+
+/** Display record for one connected Google account. */
+export interface ConnectedGoogleAccount {
+  readonly id: number
+  readonly grantId: string
+  readonly email: string
+  readonly linkedAt: string
+  readonly read: boolean
+  readonly modify: boolean
+  readonly send: boolean
+}
+
+/** Active plan change quote details retained for the review confirmation dialog. */
+export interface ActiveQuote {
+  readonly number: number
+  readonly quoteId: string
+  readonly kind: "upgrade" | "downgrade"
+  readonly review: PlanChangeReview["review"]
+}
+
+/** Snapshot of non-machine display metadata rendered alongside generated machines. */
+export interface AccountDetailsSnapshot {
+  readonly identity: AccountIdentity | undefined
+  readonly snapshot: BillingSnapshot | undefined
+  readonly subscription: SubscriptionView | undefined
+  readonly offers: ReadonlyArray<PlanOffer>
+  readonly invoices: InvoicePage["invoices"]
+  readonly quote: ActiveQuote | undefined
+  readonly referral: Referral | undefined
+  readonly googleAccounts: ReadonlyArray<ConnectedGoogleAccount>
+  readonly pausedSyncAccounts: ReadonlyArray<number>
+  readonly forgottenMailAccounts: ReadonlyArray<number>
+  readonly billingAuthorized: boolean
+  readonly verifyOwnerRequested: boolean
+  readonly lastExternalUrl: string | undefined
+  readonly online: boolean
+  readonly aiMode: AiMode
+  readonly voiceMode: VoiceMode
+  readonly localModel: string
+  readonly providerMode: ProviderGen.Mode
+  readonly hasTextKey: boolean
+  readonly hasVoiceKey: boolean
+  readonly providerRevision: number
+}
+
+/** Initial display metadata snapshot used before AccountShelf hydrates. */
+export const emptyAccountDetailsSnapshot: AccountDetailsSnapshot = {
+  identity: undefined,
+  snapshot: undefined,
+  subscription: undefined,
+  offers: [],
+  invoices: [],
+  quote: undefined,
+  referral: undefined,
+  googleAccounts: [],
+  pausedSyncAccounts: [],
+  forgottenMailAccounts: [],
+  billingAuthorized: true,
+  verifyOwnerRequested: false,
+  lastExternalUrl: undefined,
+  online: true,
+  aiMode: "cloud",
+  voiceMode: "cloud",
+  localModel: DEFAULT_LOCAL_MODEL_ID,
+  providerMode: "Undecided",
+  hasTextKey: false,
+  hasVoiceKey: false,
+  providerRevision: 0,
+}
+
+const emptySnapshot: AccountDetailsSnapshot = emptyAccountDetailsSnapshot
+
+const crossAreaShelfListeners = new Set<(snapshot: AccountDetailsSnapshot) => void>()
+let activeCrossAreaShelf: AccountDetailsSnapshot = emptySnapshot
+
+/** Subscribe to AccountShelf snapshot changes across areas (including when Account mounts after Calendar or Inbox). */
+function subscribeAccountShelf(listener: (snapshot: AccountDetailsSnapshot) => void): () => void {
+  crossAreaShelfListeners.add(listener)
+  return () => { crossAreaShelfListeners.delete(listener) }
+}
+
+/** Latest AccountShelf snapshot across areas. */
+export function accountShelfSnapshot(): AccountDetailsSnapshot {
+  return activeCrossAreaShelf
+}
+
+/** Reactive stream of AccountShelf snapshots across areas. */
+export const accountShelfUpdates: Stream.Stream<AccountDetailsSnapshot> = Stream.callback<AccountDetailsSnapshot>((queue) =>
+  acquireRelease(sync(() => subscribeAccountShelf((snap) => { Queue.offerUnsafe(queue, snap) })), (off) => sync(off)),
+)
+
+/** Internal provider record stored without putting secret key values into machine state. */
+export interface StoredProvider {
+  readonly mode: ProviderGen.Mode
+  readonly text: boolean
+  readonly voice: boolean
+  readonly revision: number
+}
+
+const providerStorageKey = "heir/account/provider-meta@1"
+
+/** Shared custody and display metadata shelf for all account machines and React screens. */
+export service AccountShelf {
+  snapshot(): AccountDetailsSnapshot
+  subscribe(listener: () => void): () => void
+  update(fn: (current: AccountDetailsSnapshot) => AccountDetailsSnapshot): void!!
+  pendingSignIn(): (PendingSignIn | undefined)!!
+  setPendingSignIn(value: PendingSignIn | undefined): void!!
+  nativeAttempt(attempt: number): (SignInAttempt | undefined)!!
+  setNativeAttempt(attempt: number, nativeId: SignInAttempt): void!!
+  clearNativeAttempt(attempt: number): void!!
+  latestNativeAttempt(): (SignInAttempt | undefined)!!
+  setLatestNativeAttempt(nativeId: SignInAttempt | undefined): void!!
+  invoiceUrl(): (string | undefined)!!
+  setInvoiceUrl(url: string | undefined): void!!
+  nextQuoteNumber(): number!!
+  recordsToken(): (string | undefined)!!
+  setRecordsToken(token: string | undefined): void!!
+  readProviderMeta(): StoredProvider!!
+  writeProviderMeta(meta: StoredProvider): boolean!!
+  setAiMode(mode: AiMode, localModel?: string): boolean!!
+  setVoiceMode(mode: VoiceMode): boolean!!
+  followAccount(open: boolean): void!!
+  signInEvent(): Stream.Stream<SignInReceipt>
+  emitSignInSettled(receipt: SignInReceipt): void!!
+  online(): boolean!!
+  setOnline(value: boolean): void!!
+  openExternal(url: string): boolean!!
+}
+
+schema StoredProviderSchema {
+  readonly mode: "Undecided" | "CloudAi" | "OwnKey"
+  readonly text: boolean
+  readonly voice: boolean
+  readonly revision: Schema.Int
+}
+
+const defaultProviderMeta: StoredProvider = { mode: "Undecided", text: false, voice: false, revision: 0 }
+
+function placeOf(mode: AiMode | undefined): SessionGen.AiPlace {
+  if (mode === "local") return "OnPhone"
+  return mode === "own-key" ? "WithKey" : "InCloud"
+}
+
+/** Live layer for AccountShelf backed by in-memory custody and KeyValueStore for non-secret metadata. */
+export const accountShelfLive = Layer.effect(AccountShelf, effect {
+  const store = try KeyValueStore.KeyValueStore
+  const wifi = try WiFi
+  const agent = try Agent
+  const rawLlmMode = parseAiMode(store.get(LLM_MODE_KEY) catch () => undefined)
+  const rawLegacyMode = parseAiMode(store.get(AI_MODE_KEY) catch () => undefined)
+  const initialMode = rawLlmMode ?? rawLegacyMode ?? "cloud"
+  const rawVoiceMode = parseVoiceMode(store.get(VOICE_MODE_KEY) catch () => undefined)
+  const initialVoiceMode: VoiceMode = rawVoiceMode ?? (rawLegacyMode === "local" ? "local" : "cloud")
+  const initialModelRaw = store.get(LOCAL_MODEL_KEY) catch () => undefined
+  const initialModel = initialModelRaw !== undefined && initialModelRaw.trim() !== ""
+    ? initialModelRaw.trim()
+    : DEFAULT_LOCAL_MODEL_ID
+  let current: AccountDetailsSnapshot = { ...emptySnapshot, aiMode: initialMode, voiceMode: initialVoiceMode, localModel: initialModel }
+  activeCrossAreaShelf = current
+  const listeners = new Set<() => void>()
+  let pending: PendingSignIn | undefined
+  const attempts = new Map<number, SignInAttempt>()
+  let latestAttempt: SignInAttempt | undefined
+  let paymentUrl: string | undefined
+  let quoteCounter = 0
+  let recoveryToken: string | undefined
+  let onlineOverride: boolean | undefined
+  const receiptListeners = new Set<(receipt: SignInReceipt) => void>()
+
+  function notify(): void {
+    activeCrossAreaShelf = current
+    for (const listener of listeners) listener()
+    for (const listener of crossAreaShelfListeners) listener(current)
+  }
+
+  function mutate(fn: (now: AccountDetailsSnapshot) => AccountDetailsSnapshot): void {
+    current = fn(current)
+    notify()
+  }
+
+  const stopSharedPrefs = subscribeSharedPreferences((change) => {
+    if (change.key === LLM_MODE_KEY || change.key === AI_MODE_KEY) {
+      const nextMode = parseAiMode(change.value)
+      if (nextMode !== undefined) mutate((now) => ({ ...now, aiMode: nextMode }))
+    } else if (change.key === VOICE_MODE_KEY) {
+      const nextVoice = parseVoiceMode(change.value)
+      if (nextVoice !== undefined) mutate((now) => ({ ...now, voiceMode: nextVoice }))
+    } else if (change.key === LOCAL_MODEL_KEY && change.value !== null && change.value.trim() !== "") {
+      const nextModel = change.value.trim()
+      mutate((now) => ({ ...now, localModel: nextModel }))
+    }
+  })
+  try addFinalizer(() => sync(() => {
+    stopSharedPrefs()
+    activeCrossAreaShelf = emptySnapshot
+  }))
+
+  effect function readProviderMeta(): StoredProvider!! {
+    const storedLlm = parseAiMode(store.get(LLM_MODE_KEY) catch () => undefined)
+    const storedLegacy = parseAiMode(store.get(AI_MODE_KEY) catch () => undefined)
+    const storedMode = storedLlm ?? storedLegacy
+    const storedVoice = parseVoiceMode(store.get(VOICE_MODE_KEY) catch () => undefined)
+      ?? (storedLegacy === "local" ? "local" : undefined)
+    const storedModel = store.get(LOCAL_MODEL_KEY) catch () => undefined
+    if (storedMode !== undefined || storedVoice !== undefined || (storedModel !== undefined && storedModel.trim() !== "")) {
+      mutate((now) => ({
+        ...now,
+        ...(storedMode !== undefined ? { aiMode: storedMode } : {}),
+        ...(storedVoice !== undefined ? { voiceMode: storedVoice } : {}),
+        ...(storedModel !== undefined && storedModel.trim() !== "" ? { localModel: storedModel.trim() } : {}),
+      }))
+    }
+    const raw = store.get(providerStorageKey) catch () => undefined
+    if (raw === undefined) return defaultProviderMeta
+    const decoded = Schema.decodeUnknownOption(Schema.fromJsonString(StoredProviderSchema))(raw)
+    if (Option.isNone(decoded)) return defaultProviderMeta
+    const meta = decoded.value
+    return { ...meta, mode: meta.mode === "OwnKey" ? "Undecided" : meta.mode, text: false, voice: false }
+  }
+
+  /** Records once whether a phone kept from an earlier build had a mode under `modeKey`, which Account's AI settings wrote and a tool preparing the phone never did, writing `heir.aiMode` alone. */
+  effect function keepEarlierChoice(chosenKey: string, modeKey: string): void!! {
+    if (!canWriteSharedAccountPreferences()) return
+    if ((store.get(chosenKey) catch () => undefined) !== undefined) return
+    const pickedEarlier = (store.get(modeKey) catch () => undefined) !== undefined
+    provide KeyValueStore.KeyValueStore = store {
+      try ignore(writeModeChosen(chosenKey, pickedEarlier))
+    }
+  }
+
+  try keepEarlierChoice(LLM_MODE_CHOSEN_KEY, LLM_MODE_KEY)
+  try keepEarlierChoice(VOICE_MODE_CHOSEN_KEY, VOICE_MODE_KEY)
+
+  effect function setAiMode(mode: AiMode, localModel?: string): boolean!! {
+    const selectedModel = localModel !== undefined && localModel.trim() !== "" ? localModel.trim() : current.localModel
+    provide KeyValueStore.KeyValueStore = store, Agent = agent {
+      if (!(try writeModeChosen(LLM_MODE_CHOSEN_KEY, true))) return false
+      const ok = try setLocalLlmMode(mode, selectedModel)
+      if (ok) {
+        mutate((now) => ({ ...now, aiMode: mode, localModel: selectedModel }))
+      }
+      return ok
+    }
+  }
+
+  effect function setVoicePreference(mode: VoiceMode): boolean!! {
+    provide KeyValueStore.KeyValueStore = store {
+      if (!(try writeModeChosen(VOICE_MODE_CHOSEN_KEY, true))) return false
+      const ok = try setVoiceMode(mode)
+      if (ok) {
+        mutate((now) => ({ ...now, voiceMode: mode }))
+      }
+      return ok
+    }
+  }
+
+  /** Moves a language model or voice the owner never chose from the phone to Heir Cloud while `open`, writing nothing when neither moves. */
+  effect function followAccount(open: boolean): void!! {
+    if (!canWriteSharedAccountPreferences()) return
+    provide KeyValueStore.KeyValueStore = store, Agent = agent {
+      const llmChosen = try readModeChosen(LLM_MODE_CHOSEN_KEY)
+      const voiceChosen = try readModeChosen(VOICE_MODE_CHOSEN_KEY)
+      const llm = placeOf(parseAiMode(store.get(LLM_MODE_KEY) catch () => undefined) ?? parseAiMode(store.get(AI_MODE_KEY) catch () => undefined))
+      const voice = placeOf(try readStoredVoiceMode())
+      const llmMoves = Session.followsAccount(llm, llmChosen, open) !== llm
+      const voiceMoves = Session.followsAccount(voice, voiceChosen, open) !== voice
+      if (llmMoves && (try setLocalLlmMode("cloud", current.localModel))) mutate((now) => ({ ...now, aiMode: "cloud" }))
+      if (voiceMoves && (try setVoiceMode("cloud"))) mutate((now) => ({ ...now, voiceMode: "cloud" }))
+    }
+  }
+
+  effect function writeProviderMeta(meta: StoredProvider): boolean!! {
+    const ok = effect {
+      try store.set(providerStorageKey, JSON.stringify(meta))
+      return true
+    } catch () => false
+    if (ok) {
+      const nextAiMode: AiMode = meta.mode === "OwnKey"
+        ? "own-key"
+        : meta.mode === "CloudAi"
+          ? "cloud"
+          : current.aiMode === "local"
+            ? "local"
+            : "cloud"
+      provide KeyValueStore.KeyValueStore = store, Agent = agent {
+        try ignore(setLocalLlmMode(nextAiMode, current.localModel))
+      }
+      mutate((now) => ({
+        ...now,
+        aiMode: nextAiMode,
+        providerMode: meta.mode,
+        hasTextKey: meta.text,
+        hasVoiceKey: meta.voice,
+        providerRevision: meta.revision,
+      }))
+    }
+    return ok
+  }
+
+  effect function checkOnline(): boolean!! {
+    if (onlineOverride !== undefined) return onlineOverride
+    const net = try wifi.connectivity()
+    if (Option.isSome(net)) return net.value.online
+    return browserOnline()
+  }
+
+  const signInEvents = Stream.callback<SignInReceipt>((queue) => effect {
+    const listener = (receipt: SignInReceipt) => { Queue.offerUnsafe(queue, receipt) }
+    receiptListeners.add(listener)
+    let nativeHandle: { remove(): Promise<void> } | undefined
+    if (registered("ElizaSignIn")) {
+      nativeHandle = tryPromise(() => nativeSignIn().addListener("signInSettled", listener)) catch () => undefined
+    }
+    try addFinalizer(() => effect {
+      receiptListeners.delete(listener)
+      if (nativeHandle !== undefined) try ignore(tryPromise(() => nativeHandle.remove()))
+    })
+  })
+
+  return {
+    snapshot: () => current,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    update: (fn) => sync(() => mutate(fn)),
+    pendingSignIn: () => sync(() => pending),
+    setPendingSignIn: (value) => sync(() => { pending = value }),
+    nativeAttempt: (attempt: number) => sync(() => attempts.get(attempt)),
+    setNativeAttempt: (attempt: number, nativeId: SignInAttempt) => sync(() => {
+      attempts.set(attempt, nativeId)
+      latestAttempt = nativeId
+    }),
+    clearNativeAttempt: (attempt: number) => sync(() => { attempts.delete(attempt) }),
+    latestNativeAttempt: () => sync(() => latestAttempt),
+    setLatestNativeAttempt: (nativeId: SignInAttempt | undefined) => sync(() => { latestAttempt = nativeId }),
+    invoiceUrl: () => sync(() => paymentUrl),
+    setInvoiceUrl: (url: string | undefined) => sync(() => { paymentUrl = url }),
+    nextQuoteNumber: () => sync(() => { quoteCounter += 1; return quoteCounter }),
+    recordsToken: () => sync(() => recoveryToken),
+    setRecordsToken: (token: string | undefined) => sync(() => { recoveryToken = token }),
+    readProviderMeta,
+    writeProviderMeta,
+    setAiMode,
+    setVoiceMode: setVoicePreference,
+    followAccount,
+    signInEvent: () => signInEvents,
+    emitSignInSettled: (receipt: SignInReceipt) => sync(() => {
+      for (const listener of receiptListeners) listener(receipt)
+    }),
+    online: checkOnline,
+    setOnline: (value: boolean) => sync(() => {
+      onlineOverride = value
+      mutate((now) => ({ ...now, online: value }))
+    }),
+    effect openExternal(url: string): boolean!! {
+      mutate((now) => ({ ...now, lastExternalUrl: url }))
+      if (registered("ElizaCloud")) {
+        return effect {
+          try tryPromise(() => nativeCloud().openExternal({ url, environment: productionEnvironment }))
+          return true
+        } catch () => false
+      }
+      return openBrowserWindow(url)
+    },
+  }
+})
+
+/** Reads sign-in status from native ElizaSignIn when available, falling back to Cloud account read in browser mode. */
+export effect function readSignInStatus(): Option.Option<SignInStatus>!!Cloud {
+  if (registered("ElizaSignIn")) {
+    return try Effect.option(timeout(tryPromise(() => nativeSignIn().status({ environment: productionEnvironment })), "8 seconds"))
+  }
+  const cloud = try Cloud
+  return effect {
+    const acct = try timeout(tryPromise(() => cloud.client.account()), "8 seconds")
+    const status: SignInStatus = {
+      readiness: { environment: productionEnvironment, methodsKnown: true, email: true, sms: true, google: true, googleMode: "Browser" },
+      account: {
+        kind: "signedIn",
+        userId: acct.id,
+        organizationId: acct.organization_id,
+        credentialId: `browser-${acct.id}` as SignInAccount & { kind: "signedIn" } extends { credentialId: infer C } ? C : never,
+        keyExpiresAt: 4_102_444_800_000,
+      },
+    }
+    return Option.some(status)
+  } catch () => Option.some<SignInStatus>({
+    readiness: { environment: productionEnvironment, methodsKnown: true, email: true, sms: true, google: true, googleMode: "Browser" },
+    account: { kind: "signedOut" },
+  })
+}
+
+/** Reads which sign-in methods the phone's ElizaSignIn offers; a browser has no sign-in of its own, so it has no answer. */
+export effect function readSignInReadiness(): Option.Option<SignInReadiness>!! {
+  if (!registered("ElizaSignIn")) return Option.none()
+  return try Effect.option(timeout(tryPromise(() => nativeSignIn().readiness({ environment: productionEnvironment, retry: true })), "8 seconds"))
+}
+
+/** Exposes native sign-in client operations when running on the phone. */
+export function signInBridge(): SignInClient | undefined {
+  return registered("ElizaSignIn") ? nativeSignIn() : undefined
+}
+
+/** Maps a native SignInAccount to a stable positive integer account ID and display identity. */
+export function identityFromSignInAccount(account: SignInAccount): AccountIdentity | undefined {
+  if (account.kind !== "signedIn") return undefined
+  const key = `${account.organizationId}:${account.userId}`
+  return {
+    id: accountIdNumber(key),
+    userId: account.userId,
+    organizationId: account.organizationId,
+    credentialId: String(account.credentialId),
+    email: "",
+    phone: "",
+    name: "",
+    endsAt: toMillis(account.keyExpiresAt),
+  }
+}
+
+/** What the SignIn machine reads of a native verdict: a pass names the account the phone holds, as `account` and its `identity`. */
+export interface NativeVerdict {
+  readonly verdict: SignInGen.Verdict
+  readonly account: number
+  readonly factor: SignInGen.Factor
+  readonly identity: AccountIdentity | undefined
+}
+
+/**
+ * Maps a native SignInVerdict into the generated SignIn machine verdict and second factor. A pass is the account the
+ * phone holds once it settled, read back from its sign-in plugin, so it has the number a later read of the phone's
+ * store gives it; a pass whose account cannot be read is unanswered.
+ */
+export effect function verdictFromNative(bridge: SignInClient, verdict: SignInReceipt["verdict"]): NativeVerdict!! {
+  if (verdict.kind === "SignedInAs" || verdict.kind === "AccountConfirmed") {
+    const status = try Effect.option(timeout(tryPromise(() => bridge.status({ environment: productionEnvironment })), "8 seconds"))
+    const identity = Option.isSome(status) ? identityFromSignInAccount(status.value.account) : undefined
+    if (identity === undefined) return { verdict: "Unreachable", account: 0, factor: "Totp", identity }
+    return { verdict: "Passed", account: identity.id, factor: "Totp", identity }
+  }
+  if (verdict.kind === "FactorAsked") {
+    return { verdict: "NeedsSecond", account: 0, factor: verdict.factors[0] === "sms" ? "Sms" : "Totp", identity: undefined }
+  }
+  if (verdict.kind === "TryAgain") {
+    const retry = verdict.retry
+    if (retry === "WrongCode") return { verdict: "Wrong", account: 0, factor: "Totp", identity: undefined }
+    if (retry === "Expired") return { verdict: "Lapsed", account: 0, factor: "Totp", identity: undefined }
+    if (retry === "Unavailable") return { verdict: "Unreachable", account: 0, factor: "Totp", identity: undefined }
+    return { verdict: "Refused", account: 0, factor: "Totp", identity: undefined }
+  }
+  return { verdict: "Refused", account: 0, factor: "Totp", identity: undefined }
+}

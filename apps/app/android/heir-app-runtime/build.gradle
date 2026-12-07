@@ -1,0 +1,31 @@
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'es.heir.phone.runtime'
+    compileSdk rootProject.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 36
+
+    defaultConfig {
+        minSdk rootProject.hasProperty('minSdkVersion') ? rootProject.ext.minSdkVersion : 29
+        targetSdk rootProject.hasProperty('targetSdkVersion') ? rootProject.ext.targetSdkVersion : 36
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+
+    sourceSets {
+        main.java.srcDir '../app/src/main/java/es/heir/phone/callstate'
+    }
+}
+
+dependencies {
+    api project(':heir-ipc')
+    implementation project(':capacitor-android')
+    implementation "androidx.appcompat:appcompat:${rootProject.hasProperty('androidxAppCompatVersion') ? rootProject.ext.androidxAppCompatVersion : '1.7.1'}"
+    implementation "androidx.core:core-splashscreen:${rootProject.hasProperty('coreSplashScreenVersion') ? rootProject.ext.coreSplashScreenVersion : '1.2.0'}"
+    implementation "androidx.webkit:webkit:${rootProject.hasProperty('androidxWebkitVersion') ? rootProject.ext.androidxWebkitVersion : '1.17.1'}"
+    testImplementation "junit:junit:${rootProject.hasProperty('junitVersion') ? rootProject.ext.junitVersion : '4.13.2'}"
+    testImplementation 'org.json:json:20250517'
+}

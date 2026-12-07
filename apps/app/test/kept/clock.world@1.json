@@ -1,0 +1,18 @@
+{
+  "key": "heir/app/clock/world@1",
+  "spec": "spec/app/clock/world.md",
+  "shape": "377b88c715d641cd",
+  "sealed": {
+    "shape": "377b88c715d641cd",
+    "state": "d225cfd732654816"
+  },
+  "state": {
+    "cities": [
+      3,
+      7
+    ]
+  },
+  "kept": [
+    "cities"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "key": "heir/app/startup/journal@1",
+  "spec": "spec/app/startup/journal.md",
+  "shape": "c0648eeca62ecc11",
+  "sealed": {
+    "shape": "c0648eeca62ecc11",
+    "state": "a58e32bb4a8a7ca9"
+  },
+  "state": {
+    "entries": [
+      {
+        "at": 1794913600000,
+        "kind": "Crashed"
+      },
+      {
+        "at": 1794996400000,
+        "kind": "StoppedAnswering"
+      }
+    ],
+    "seen": 1,
+    "dropped": 0
+  }
+}

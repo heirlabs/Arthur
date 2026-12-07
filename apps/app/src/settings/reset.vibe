@@ -1,0 +1,55 @@
+// spec/app/settings/reset.md, "Story: Erase all data"
+import * as Reset from "../../gen/app__settings__reset.effect.vibe"
+import type { Effect as Out, Event, Sender } from "../../gen/app__settings__reset.effect.vibe"
+import { type Job, type SentBy, From, answer, due, fieldsOf, filledStore, reacting, untimed, withoutFields } from "../runtime/index.vibe"
+
+module held {
+  import { resetPlugin, reviewDataReset } from "@elizaos/os-bridges"
+  import type { ReviewNotice } from "@elizaos/os-bridges"
+
+  /** Android's own review of erasing all data, through eliza's client of the `ElizaReset` plugin: what it says when nothing was reset. A confirmed reset never answers: the phone erases and stops Heir. */
+  export async function reviewed(): Promise<ReviewNotice> {
+    return (await reviewDataReset(resetPlugin())).notice
+  }
+}
+import { reviewed } from held
+
+// spec/app/settings/reset.md, "Only the phone's answer to the latest review counts; a cancelled review needs no word, and an unavailable reset is told as unavailable"
+effect function reviewOf(ticket: number): Event!! {
+  const reply = tryPromise(reviewed) catch () => "ShellUnavailable" as const
+  return { type: "reviewed", review: ticket, reply }
+}
+
+function carry(fx: Out): Job<Event, never, SentBy<Sender>> {
+  return match (fx) {
+    when { tag: "ReviewReset", let review }: answer("review", reviewOf(review), { type: "giveUpOnReview", now: untimed }, From.phone);
+  }
+}
+
+// spec/app/settings/reset.md, "Every review ends"
+function timers(state: Reset.Reset) {
+  return state.review.read.status === "Loading"
+    ? [due<Event, SentBy<Sender>>("review", state.review.due, { type: "giveUpOnReview", now: untimed }, From.phone)]
+    : []
+}
+
+// spec/app/settings/reset.md, "Heir starting again retires any review left in flight"
+const launch: Event = { type: "launch" }
+const launching = succeed([launch, From.phone] as const)
+
+// spec/app/settings/reset.md, "A reset holds the phone's review in flight and what Heir said when nothing was reset"
+/** What a reset kept before it held only its review and what was said. */
+const dropped = ["recording", "pending", "mayBeRecorded", "tries", "made", "launchTry", "stopping", "revoking", "revokedIn", "clear", "clearDue", "checking"]
+/** The words a reset said then that Heir no longer says. */
+const unsaid: ReadonlyArray<unknown> = ["NotConfirmedItsYou", "ReviewExpired", "ReviewAlreadyOpen", "SetAScreenLock", "NoDeviceAuth", "MayStillGoAhead", "NotErased", "CouldNotTell", "Erased"]
+
+/** A reset an earlier build kept: read with only its review and what was said, a word no longer said read as a fresh machine has it. */
+function stored(key: string, start = Reset.initial) {
+  return Layer.provide(Reset.stored(key, start), filledStore(key, (kept) => {
+    const { said, ...rest } = fieldsOf(withoutFields(kept, dropped)) ?? {}
+    return { ...rest, said: unsaid.includes(said) ? Reset.initial.said : said }
+  }, Reset.parseState))
+}
+
+/** Erasing all data, handed over to Android's native `ElizaReset` plugin. */
+export const resetting = reacting({ ...Reset, stored }, { keep: 1, open: launching, carry, timers })

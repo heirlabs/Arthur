@@ -1,0 +1,228 @@
+// @vitest-environment happy-dom
+import { Effect, Layer } from "effect";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as Ask from "../gen/app__ask.effect.vibe";
+import * as Sample from "../gen/app__sample.effect.vibe";
+import * as Size from "../gen/app__sample__size.effect.vibe";
+import { Machine as Shell } from "../gen/app__shell.effect.vibe";
+import { at, mounts } from "../src/areas.ts";
+import { area } from "../src/runtime/area.tsx";
+import { type Job, type SentBy, answer, due, reacting, stop, tell, untimed } from "../src/runtime/reactor.vibe";
+import { asleep, button, closeAll, hardware, later, only, open, press, seen, underAct, until } from "./heir.tsx";
+import { push } from "./fakes/sample.ts";
+import { scene } from "./fakes/scene.ts";
+import sample from "./sample/index.tsx";
+import size from "./sample/size.tsx";
+import * as From from "../src/runtime/senders.auth.vibe";
+
+underAct();
+afterEach(closeAll);
+
+const Reminders = Sample.Machine;
+
+/** A screen two steps deep: it takes Back once, and then leaves it to the shell. */
+let depth = 0;
+const deep = area(Layer.empty, () => <p>Files</p>, { back: Effect.sync(() => depth-- > 0) });
+/** Heir with the sample area at the Notes view, and that screen at Files, which only this journey mounts. */
+const withSample = [...mounts.filter((m) => m.at !== "view:Notes" && m.at !== "view:Files"), at("view:Notes", () => import("./sample/index.tsx")), at("view:Files", () => Promise.resolve({ default: deep }))];
+const kept = "heir/app/sample/index@1";
+const shown = () => [...document.querySelectorAll("section[aria-label=Reminders] li span")].map((title) => title.textContent);
+const told = () => document.querySelector("section[aria-label=Reminders] [role=alert]")?.textContent;
+const shellKept = "heir/app/shell/index@6";
+/** The key the store takes no write under, once: the phone's storage is full for a moment. */
+let refusing = "";
+vi.stubGlobal("localStorage", new Proxy(localStorage, {
+  get(storage, name) {
+    if (name === "setItem") {
+      return (key: string, value: string) => {
+        if (key !== refusing) return storage.setItem(key, value);
+        refusing = "";
+        throw new DOMException("full", "QuotaExceededError");
+      };
+    }
+    const found: unknown = Reflect.get(storage, name);
+    return typeof found === "function" ? (found as (...given: unknown[]) => unknown).bind(storage) : found;
+  },
+}));
+
+describe.each([["a browser", false], ["a phone", true]])("in %s", (_where, phone) => {
+  // spec/app/sample/index.md, "Story: See and dismiss reminders"
+  it("See and dismiss reminders (spec/app/sample/index.md, \"Story: See and dismiss reminders\")", async () => {
+    const world = { ...scene(), phone };
+    const first = await open(world, withSample);
+    const { heir } = first;
+    const reminders = sample.runtime(heir);
+
+    // spec/app/sample/index.md, "Shown, the list is read and its feed opened under the next tickets; hidden, the feed is closed"
+    await press("Notes");
+    await until(heir, reminders, Reminders, (s) => s.list.status === "Loaded" && s.feed.open);
+    expect([shown(), world.sample.feeds.size]).toEqual([["Water the plants", "Call the bank"], 1]);
+
+    // spec/app/sample/index.md, "Only the open feed's pushes are taken, until it drops"
+    push(world.sample, ["Water the plants", "Call the bank", "Buy bread"]);
+    await until(heir, reminders, Reminders, (s) => s.titles.length === 3);
+    expect(shown()).toEqual(["Water the plants", "Call the bank", "Buy bread"]);
+
+    // spec/app/sample/index.md, "Undo within the five seconds puts the reminder back"
+    await press("Dismiss Water the plants");
+    expect([shown(), document.activeElement?.textContent]).toEqual([["Call the bank", "Buy bread"], "Undo dismissing “Water the plants”"]);
+    await later(heir, 4_000);
+    await press("Undo dismissing “Water the plants”");
+    await until(heir, reminders, Reminders, (s) => s.undo.holding === "Undone");
+    expect([shown(), world.sample.asked]).toEqual([["Call the bank", "Buy bread", "Water the plants"], []]);
+
+    // spec/app/sample/index.md, "Once the five seconds are over the deletion is recorded as sent, and only then asked of the agent"
+    await press("Dismiss Water the plants");
+    await later(heir, 5_000);
+    await until(heir, reminders, Reminders, (s) => s.deletion.attempt.outcome === "Confirmed");
+    expect([world.sample.deleted, Boolean(button("Undo dismissing “Water the plants”"))]).toEqual([["Water the plants"], false]);
+
+    // spec/app/sample/index.md, "Only the newest asking's answer is taken: the titles, or a failure that keeps the titles last read": when the store rejects a write (QuotaExceededError), the machine retains the stepped state in memory without dying, and Refresh keeps working.
+    let answer = () => {};
+    world.sample.gate = new Promise<void>((done) => { answer = done; });
+    await press("Refresh");
+    await until(heir, reminders, Reminders, (s) => s.list.status === "Loading");
+    refusing = kept;
+    answer();
+    await until(heir, reminders, Reminders, (s) => s.list.status === "Loaded");
+    expect([refusing, Boolean(button("Refresh"))]).toEqual(["", true]);
+    await press("Refresh");
+    await until(heir, reminders, Reminders, (s) => s.list.status === "Loaded");
+
+    // spec/app/shell/index.md, "Back closes one layer: Ask Heir by a step, then the app on top": when the store rejects a write, the shell retains the Back transition in memory and neither the buttons nor what follows the shell stop for it.
+    refusing = shellKept;
+    await hardware("back");
+    await until(heir, reminders, Reminders, (s) => !s.showing);
+    await until(heir, heir.runtime, Shell, (s) => s.trail.length === 0);
+    expect([refusing, world.sample.feeds.size]).toEqual(["", 0]);
+
+    depth = 1;
+    await press("Files");
+    await until(heir, heir.runtime, Shell, (s) => s.trail.at(-1) === "Files");
+    await hardware("back");
+    expect([depth, (await heir.runtime.runPromise(Shell.use((shell) => shell.get()))).trail]).toEqual([0, ["Files"]]);
+    await hardware("back");
+    await until(heir, heir.runtime, Shell, (s) => s.trail.length === 0);
+
+    // spec/app/sample/index.md, "When Heir opens again, a read and a hold under way are taken up again, the feed is closed, and a deletion sent is unknown"
+    await press("Notes");
+    await until(heir, reminders, Reminders, (s) => s.list.status === "Loaded");
+    world.sample.stalled = true;
+    await press("Dismiss Call the bank");
+    await later(heir, 5_000);
+    await until(heir, reminders, Reminders, (s) => s.deletion.attempt.outcome === "Sent");
+    await vi.waitFor(() => expect(world.sample.asked).toEqual(["Water the plants", "Call the bank"]));
+    await first.close();
+
+    world.sample.stalled = false;
+    const second = await open(world, withSample);
+    const reopened = sample.runtime(second.heir);
+    await until(second.heir, reopened, Reminders, (s) => s.deletion.attempt.outcome === "Unknown" && s.list.status === "Loaded");
+    expect([told(), world.sample.asked]).toEqual(["Heir cannot tell whether the agent deleted “Call the bank”", ["Water the plants", "Call the bank"]]);
+
+    await press("Dismiss Buy bread");
+    await second.close();
+    asleep(world, 60_000);
+    const third = await open(world, withSample);
+    await until(third.heir, sample.runtime(third.heir), Reminders, (s) => s.deletion.attempt.outcome === "Confirmed");
+    expect(world.sample.deleted).toEqual(["Water the plants", "Buy bread"]);
+    await third.close();
+
+    localStorage.setItem(kept, JSON.stringify({ titles: "of another shape" }));
+    const fourth = await open(world, withSample);
+    await until(fourth.heir, sample.runtime(fourth.heir), Reminders, (s) => s.list.status === "Loaded");
+    // spec/app/sample/index.md, "When Heir opens again, a read and a hold under way are taken up again, the feed is closed, and a deletion sent is unknown": the Notes view draws its own header, so the sample mounted there shows no title of the shell's; the shell is still at Notes.
+    expect([
+      localStorage.getItem(`${kept}.unreadable`),
+      Boolean(document.querySelector("section[aria-label=Reminders]")),
+      (await fourth.heir.runtime.runPromise(Shell.use((shell) => shell.get()))).trail.at(-1),
+    ]).toEqual([JSON.stringify({ titles: "of another shape" }), true, "Notes"]);
+
+    // spec/kit/attempt.md, "A sent attempt ends as its own answer says, or as unknown when no answer can be trusted": an agent that takes a deletion and never answers is waited on for ten seconds, and the deletion is then unknown, never refused.
+    const last = sample.runtime(fourth.heir);
+    world.sample.stalled = true;
+    await press("Dismiss Call the bank");
+    await later(fourth.heir, 5_000);
+    await until(fourth.heir, last, Reminders, (s) => s.deletion.attempt.outcome === "Sent");
+    await vi.waitFor(() => expect(world.sample.asked).toEqual(["Water the plants", "Call the bank", "Buy bread", "Call the bank"]));
+    await later(fourth.heir, 10_000);
+    await until(fourth.heir, last, Reminders, (s) => s.deletion.attempt.outcome === "Unknown");
+    expect(told()).toBe("Heir cannot tell whether the agent deleted “Call the bank”");
+  });
+});
+
+describe.each([["a browser", false], ["a phone", true]])("in %s", (_where, phone) => {
+  // spec/app/sample/size.md, "Story: Read Heir at my size"
+  it("Read Heir at my size (spec/app/sample/size.md, \"Story: Read Heir at my size\")", async () => {
+    const world = { ...scene(), phone };
+    const withSize = [...only("home"), at("overlay", () => import("./sample/size.tsx"))];
+    const page = document.documentElement;
+    const shown = () => [page.style.fontSize, page.hasAttribute("data-heir-large-text"), localStorage.getItem("heir.textScale")];
+    const told = () => document.querySelector("section[aria-label='Text size'] [role=alert]")?.textContent;
+
+    // spec/app/sample/size.md, "When Heir opens, the phone says the size it kept, once, and a size it does not offer counts as none": the opening asks the phone first, and the page has the kept size before its first paint.
+    localStorage.setItem("heir.textScale", "unreadable");
+    const first = await open(world, withSize);
+    await until(first.heir, size.runtime(first.heir), Size.Machine, (s) => s.started && s.percent === 100);
+    await vi.waitFor(() => expect(button("Text at 130%")).toBeDefined());
+    await first.close();
+    localStorage.setItem("heir.textScale", "130");
+    const { heir } = await open(world, withSize);
+    const sizing = size.runtime(heir);
+    await until(heir, sizing, Size.Machine, (s) => s.started && s.percent === 130);
+    expect(shown()).toEqual(["130%", true, "130"]);
+
+    // spec/app/sample/size.md, "The owner chooses another offered size once Heir has started, one change at a time": the owner is the sender of the choice and the phone of its answer: the size the owner has is not offered.
+    await vi.waitFor(() => {
+      expect(button("Text at 100%")).toBeDefined();
+      expect(button("Text at 130%")).toBeUndefined();
+    });
+    await press("Text at 100%");
+    await until(heir, sizing, Size.Machine, (s) => s.percent === 100 && s.setting.status === "Loaded");
+    expect(shown()).toEqual(["100%", false, "100"]);
+
+    // spec/app/sample/size.md, "The phone answers the newest asking: the size is the one wanted, or it stays and the owner is told"
+    refusing = "heir.textScale";
+    await press("Text at 150%");
+    await until(heir, sizing, Size.Machine, (s) => s.unkept);
+    expect([shown(), told()]).toEqual([["100%", false, "100"], "The phone did not keep that size"]);
+
+    // spec/app/sample/size.md, "Once the owner has left the page, a size that was not kept is no longer told"
+    await seen(false);
+    await until(heir, sizing, Size.Machine, (s) => !s.unkept);
+    await seen(true);
+    expect(told()).toBeUndefined();
+
+    // spec/app/sample/size.md, "An asking the phone has not answered after ten seconds is given up, and the size stays": a phone that never answers: the deadline is the state's, counted from the time the reactor gave the choice.
+    const silent = heir.over(reacting(Size, {
+      open: [{ type: "start", was: 115 }, From.phone],
+      carry: (fx): Job<Size.Event, never, SentBy<Size.Sender>> => answer("apply", Effect.never, { type: "applied", ticket: fx.ticket, kept: false }, From.phone),
+      timers: (state) => (state.setting.status === "Loading" ? [due<Size.Event, SentBy<Size.Sender>>("apply", state.due, { type: "giveUp", now: untimed }, From.phone)] : []),
+    }));
+    await silent.runPromise(Size.Machine.use((machine) => machine.send({ type: "choose", percent: 150, at: untimed }, From.owner)));
+    await later(heir, 9_999);
+    expect((await silent.runPromise(Size.Machine.use((machine) => machine.get()))).setting.status).toBe("Loading");
+    await later(heir, 1);
+    await until(heir, silent, Size.Machine, (s) => s.unkept && s.percent === 115);
+  });
+});
+
+// spec/kit/attempt.md, "A sent attempt ends as its own answer says, or as unknown when no answer can be trusted"
+it("Two machines that tell each other are built in any order, and each hears how its telling went (spec/kit/read.md, \"Only the newest ticket's answer is taken, once\")", async () => {
+  const { heir } = await open(scene(), []);
+  const asking = reacting(Ask, {
+    open: [{ type: "begin" }],
+    carry: (fx): Job<Ask.Event, Sample.Machine, []> => fx.tag === "Open"
+      ? tell("open", Sample.Machine, [{ type: "refresh" }], { taken: { type: "opened", id: fx.id, conversation: "c", room: "r" }, refused: { type: "unopened", id: fx.id, known: true } })
+      : stop("other"),
+  });
+  const reading = reacting(Sample, {
+    carry: (fx): Job<Sample.Event, Ask.Machine, []> => fx.tag === "Fetch"
+      ? tell("fetch", Ask.Machine, [{ type: "stopReply" }], { taken: { type: "loaded", ticket: fx.ticket, titles: [] }, refused: { type: "failed", ticket: fx.ticket } })
+      : stop("other"),
+  });
+  const both = heir.over(Layer.mergeAll(asking, reading));
+  await until(heir, both, Ask.Machine, (s) => s.conversation === "c");
+  await until(heir, both, Sample.Machine, (s) => s.list.status === "Failed");
+  expect((await both.runPromise(Ask.Machine.use((machine) => machine.get()))).opening.outcome).toBe("Confirmed");
+});

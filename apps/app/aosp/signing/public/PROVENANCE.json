@@ -1,0 +1,11 @@
+{
+  "workflowRun": null,
+  "workflowCommit": null,
+  "artifactId": null,
+  "artifactSHA256": null,
+  "keyPairsVerified": 0,
+  "fingerprintsSHA256": "5ff29ec61606095e7984c9c77af026e4938e9110f20ff84fd2377c35b0bbedf3",
+  "signedImageProduced": false,
+  "deviceQualified": false,
+  "custodyProof": "no HEIR custody proof yet"
+}

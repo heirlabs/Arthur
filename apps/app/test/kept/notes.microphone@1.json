@@ -1,0 +1,38 @@
+{
+  "key": "heir/app/notes/microphone@1",
+  "spec": "spec/app/notes/microphone.md",
+  "shape": "1fd7b0a2cbd497df",
+  "sealed": {
+    "shape": "1fd7b0a2cbd497df",
+    "state": "9c1c8669c1dfe1e6"
+  },
+  "state": {
+    "owner": 0,
+    "mic": {
+      "grant": "Unasked",
+      "asked": false
+    },
+    "asking": false,
+    "queued": false,
+    "folder": 0,
+    "started": false,
+    "browserDenied": false
+  },
+  "earlier": [
+    {
+      "from": "299b554681",
+      "until": "031ee58372",
+      "state": {
+        "owner": 0,
+        "mic": {
+          "grant": "Unasked",
+          "asked": false
+        },
+        "asking": false,
+        "queued": false,
+        "folder": 0,
+        "started": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+// spec/cloud/index.md, "Story: Reach my account's services from the app"; spec/cloud/index.md, "Story: Register Heir's app with the cloud"; spec/cloud/index.md, "Story: Operate Heir's own cloud"
+export { elizaCloudRoutes, tableProblems } from "./routes.vibe"
+export { assetLinks, entryOf, hostedDeployments, profileNamed, profiles, registrationAt } from "./heir.vibe"
+export { hostedClouds, hostedProfileProblems } from "./hosted.vibe"

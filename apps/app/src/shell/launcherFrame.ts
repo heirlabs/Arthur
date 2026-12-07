@@ -1,0 +1,21 @@
+// spec/app/shell/index.md, "On the launcher the first page of Settings and of Workflows draws no Back, and Android's Back still leaves it"
+
+/**
+ * An app screen starts under the phone's top status bar inset (`--heir-safe-top`), and on the launcher
+ * (`data-heir-launcher`) at least 44px down when the inset is smaller, as Sunday's v119 drew Notes
+ * (`template.html:2508`, `.notes-layout` padding-top 44px) and Files and Photos (`template.html:1913,3019`,
+ * the main header's margin-top 44px).
+ */
+export const launcherTop = "pt-[var(--heir-safe-top)] in-data-[heir-launcher]:pt-[max(--spacing(11),var(--heir-safe-top))]";
+
+/** The shell's own header over an app that draws none: as far down as `launcherTop` puts an app's own, by margin. */
+export const launcherHeaderTop = "mt-[var(--heir-safe-top)] shrink-0 in-data-[heir-launcher]:mt-[max(--spacing(11),var(--heir-safe-top))]";
+
+/**
+ * The header of an app's first page on the launcher: 56px high, and with no Back its title starts 20px in, as v119's
+ * main header did (`template.html:2519,3019,1913`: height 56px, padding 0 8px 0 20px).
+ */
+export const launcherFirstHeader = "in-data-[heir-launcher]:min-h-14 in-data-[heir-launcher]:ps-5";
+
+/** The header of a page inside an app on the launcher: 56px high, as v119's detail header (`template.html:2574`). */
+export const launcherInnerHeader = "in-data-[heir-launcher]:min-h-14";

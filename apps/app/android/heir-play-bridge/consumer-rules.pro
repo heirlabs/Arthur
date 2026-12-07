@@ -1,0 +1,2 @@
+-keep class es.heir.phone.playbridge.HeirPlayBridge { *; }
+-keep class es.heir.phone.playbridge.SandboxedPlayPolicy { *; }

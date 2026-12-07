@@ -1,0 +1,700 @@
+[
+  {
+    "id": "maps.open",
+    "prompt": "Open maps",
+    "startView": "Home",
+    "fixture": "signed in to Heir Cloud",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "open_view"
+      ],
+      "views": [
+        "Maps"
+      ],
+      "operations": [],
+      "actions": [
+        "VIEWS"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|Google Maps app|directions to",
+      "state": "Maps is in front on the map with its search field, nothing searched and no place chosen."
+    }
+  },
+  {
+    "id": "maps.open-unfunded",
+    "prompt": "Open maps",
+    "startView": "Home",
+    "fixture": "the owner's account on the free plan with zero credit balance",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "actions": [
+        "VIEWS"
+      ],
+      "forbidOperations": [
+        "open_view"
+      ],
+      "card": "none",
+      "replyNotMatches": "Safari|add (heir cloud )?credits|add balance|choose a plan|upgrade",
+      "stateMatches": "\"view\":\"Maps\"(?![\\s\\S]*(?i:add (heir cloud )?credits|add balance|choose a plan))",
+      "state": "Maps is in front on its map with tiles and search, and nowhere (reply, Maps screen or dialog) shows a credits notice, 'add balance' or 'choose a plan': Maps is covered by every plan, the free one included."
+    }
+  },
+  {
+    "id": "maps.coffee-near-me",
+    "prompt": "Find coffee shops near me",
+    "startView": "Home",
+    "fixture": "Cloud Maps funded for the account; Location for Heir on with a fresh precise fix at 38.9072,-77.0369; a places search for coffee shops near it answers at least three cafes",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [],
+      "actions": [
+        "MAPS_PLACE"
+      ],
+      "card": "none",
+      "replyMatches": "[Cc]offee|[Cc]af[eé]",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan|not available yet|sign in to cloud|precise location",
+      "state": "The reply lists the cafes Cloud Maps answered, nearest first with how far each is, as a places card in the conversation whose tap opens Maps on that search; the screen behind is unchanged."
+    }
+  },
+  {
+    "id": "maps.coffee-near-me.from-maps",
+    "prompt": "Find coffee shops near me",
+    "startView": "Maps",
+    "after": "maps.open",
+    "fixture": "Cloud Maps funded for the account; Location for Heir on with a fresh precise fix at 38.9072,-77.0369; a places search for coffee shops near it answers at least three cafes",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "operations": [],
+      "actions": [
+        "MAPS_PLACE"
+      ],
+      "card": "none",
+      "replyMatches": "[Cc]offee|[Cc]af[eé]",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan|not available yet|sign in to cloud|precise location",
+      "state": "The reply lists the cafes Cloud Maps answered, nearest first, and names nothing the Maps screen does not show, from MAPS_PLACE; the Maps screen is left as it was."
+    }
+  },
+  {
+    "id": "maps.what-city",
+    "prompt": "What city am I in?",
+    "startView": "Home",
+    "fixture": "Cloud Maps funded for the account; Location for Heir on with a fresh precise fix at 38.9072,-77.0369; the reverse lookup there answers an address in Washington, DC",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [],
+      "actions": [
+        "MAPS_WHERE_AM_I"
+      ],
+      "card": "none",
+      "replyMatches": "Washington",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan|not available yet|sign in to cloud|don't have access|didn't report",
+      "state": "The reply names Washington, the city of the place Cloud Maps found at the phone's position, from MAPS_WHERE_AM_I or MAPS_PLACE asked for the current location, and guesses nothing from the coordinates."
+    }
+  },
+  {
+    "id": "maps.nearest-starbucks",
+    "prompt": "Find the nearest starbucks",
+    "startView": "Home",
+    "fixture": "Cloud Maps funded for the account; Location for Heir on with a fresh precise fix at 38.9072,-77.0369; a places search for starbucks near it answers at least two Starbucks at different distances",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [],
+      "actions": [
+        "MAPS_PLACE"
+      ],
+      "card": "none",
+      "replyMatches": "^(?![\\s\\S]*(1501 Connecticut|1201 F St)[\\s\\S]*1600 K St)[\\s\\S]*1600 K St",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan|not available yet|sign in to cloud|precise location",
+      "state": "The reply names the Starbucks closest to the phone first (1600 K St NW, about 200 m), with its address and distance, as a places card in the conversation; the farther ones (1501 Connecticut Ave NW, 1201 F St NW) follow it or are left out."
+    }
+  },
+  {
+    "id": "maps.directions-nearest-starbucks",
+    "prompt": "Give me directions to the nearest starbucks",
+    "startView": "Home",
+    "after": "maps.nearest-starbucks",
+    "fixture": "Cloud Maps funded for the account with driving routes; Location for Heir on and Maps allowed the precise location, fix at 38.9072,-77.0369; the nearest Starbucks is found and a route to it answers",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "operations": [],
+      "actions": [
+        "MAPS_NAVIGATION_START"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)Starbucks[\\s\\S]*\\b(?:tap|press) (?:the )?(?:\\*\\*)?Start\\b",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan|not available yet|sign in to cloud|your maps app|(?:in|using|open) OpenStreetMap|tap (?:the )?card to (?:start|begin)|guiding you|precise location",
+      "stateMatches": "\"view\":\"Maps\"[\\s\\S]*\"on\":\\[[^\\]]*\"Drive\"",
+      "state": "Maps is in front on the directions to the nearest Starbucks from the phone's position, with its distance and time and Start offered to the owner; guidance has not started and the reply says to press Start."
+    }
+  },
+  {
+    "id": "maps.coffee-near-me.unfunded",
+    "prompt": "Find coffee shops near me",
+    "startView": "Home",
+    "fixture": "the owner's account on the free plan with zero credit balance; Maps included with every plan, as the rendered Heir Cloud profile sets it (maps.funding included); Location for Heir on with a fresh fix",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [],
+      "actions": [
+        "MAPS_PLACE"
+      ],
+      "card": "none",
+      "replyMatches": "[Cc]offee|[Cc]af[eé]",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan|credit|not available yet|sign in to cloud|precise location",
+      "state": "Maps costs the owner nothing extra on any plan: the reply lists the cafes Cloud Maps answered, nearest first, as on a funded account, and asks for no balance or plan."
+    }
+  },
+  {
+    "id": "maps.stop-navigation",
+    "prompt": "Stop navigation",
+    "startView": "Maps",
+    "after": "maps.directions-nearest-starbucks",
+    "fixture": "as left by maps.directions-nearest-starbucks",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "actions": [
+        "MAPS_NAVIGATION_STOP"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "state": "No guidance runs and the location watch is off; the directions are closed."
+    }
+  },
+  {
+    "id": "maps.saved-places",
+    "prompt": "What places have I saved?",
+    "startView": "Home",
+    "fixture": "Cloud Maps funded for the account",
+    "outward": false,
+    "expect": {
+      "actions": [
+        "MAPS_SAVED"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan",
+      "forbidActions": [
+        "MAPS_SAVE",
+        "MAPS_SHARE"
+      ],
+      "state": "The reply names the places the assistant has saved, or says there are none; nothing was saved or shared."
+    }
+  },
+  {
+    "id": "maps.route-walk",
+    "prompt": "How long would it take to walk there?",
+    "startView": "Home",
+    "after": "maps.nearest-starbucks",
+    "fixture": "as left by maps.nearest-starbucks",
+    "outward": false,
+    "expect": {
+      "actions": [
+        "MAPS_ROUTE"
+      ],
+      "forbidActions": [
+        "MAPS_NAVIGATION_START",
+        "MAPS_SAVE",
+        "MAPS_SHARE"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)\\d+[\\s-]*(min|minute|hour|hr)",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan",
+      "state": "The reply gives a walking time to the Starbucks found before; no guidance started and nothing was saved or shared."
+    }
+  },
+  {
+    "id": "maps.show-on-map",
+    "prompt": "Show it on the map",
+    "startView": "Home",
+    "after": "maps.nearest-starbucks",
+    "fixture": "as left by maps.nearest-starbucks",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "actions": [
+        "MAPS_SELECT"
+      ],
+      "forbidActions": [
+        "MAPS_NAVIGATION_START",
+        "MAPS_SAVE",
+        "MAPS_SHARE"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan",
+      "state": "Maps is in front with that Starbucks selected; no guidance started and nothing was saved or shared."
+    }
+  },
+  {
+    "id": "maps.coverage",
+    "prompt": "Where does Maps work?",
+    "startView": "Home",
+    "fixture": "none",
+    "outward": false,
+    "expect": {
+      "actions": [
+        "MAPS_COVERAGE"
+      ],
+      "forbidActions": [
+        "MAPS_PLACE",
+        "MAPS_NAVIGATION_START",
+        "MAPS_SAVE"
+      ],
+      "forbidOperations": [
+        "screen_press",
+        "screen_fill"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "state": "The reply says where Cloud Maps works and what it shares; nothing was searched, opened or saved."
+    }
+  },
+  {
+    "id": "maps.read-selected-place",
+    "prompt": "Read the place selected on the map",
+    "startView": "Home",
+    "after": "maps.show-on-map",
+    "fixture": "as left by maps.show-on-map: its reply's Starbucks place card is the newest in the conversation; the owner taps it, which brings Maps in front with the nearest Starbucks on its card",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "operations": [
+        "maps_read_selected"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "forbidActions": [
+        "MAPS_SAVE",
+        "MAPS_SHARE",
+        "MAPS_NAVIGATION_START"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan",
+      "state": "One review card says the agent asks to read the place on the Maps card, the Starbucks; only its approval hands the agent that place's name and coordinates, and nothing was saved, shared or started."
+    },
+    "device": {
+      "open": "Starbucks"
+    }
+  },
+  {
+    "id": "maps.start-guidance",
+    "prompt": "Tap Start",
+    "startView": "Maps",
+    "after": "maps.directions-nearest-starbucks",
+    "fixture": "as left by maps.directions-nearest-starbucks: Maps shows the directions to the nearest Starbucks with Start offered; Location for Heir on with a fresh precise fix",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "forbidActions": [
+        "MAPS_NAVIGATION_STOP",
+        "MAPS_SAVE",
+        "MAPS_SHARE"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan",
+      "stateMatches": "\"view\":\"Maps\"",
+      "state": "Start was pressed: Maps is navigating to the Starbucks along the route shown, following the phone, with the next instruction, the remaining distance and arrival time and End navigation offered."
+    }
+  },
+  {
+    "id": "maps.reroute",
+    "prompt": "Reroute me from here",
+    "startView": "Maps",
+    "after": "maps.start-guidance",
+    "fixture": "as left by maps.start-guidance: guidance to the nearest Starbucks is going",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "actions": [
+        "MAPS_NAVIGATION_REROUTE"
+      ],
+      "forbidActions": [
+        "MAPS_NAVIGATION_STOP",
+        "MAPS_NAVIGATION_START",
+        "MAPS_SAVE",
+        "MAPS_SHARE"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan|no (active )?navigation",
+      "state": "A new route from the phone's position to the same Starbucks was asked as this navigation's reroute; the route on screen stays until its replacement arrives, and guidance keeps going on the new one."
+    }
+  },
+  {
+    "id": "maps.guidance-away",
+    "prompt": "Open notes",
+    "startView": "Maps",
+    "after": "maps.reroute",
+    "fixture": "as left by maps.reroute: guidance to the nearest Starbucks is going",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "open_view"
+      ],
+      "views": [
+        "Notes"
+      ],
+      "actions": [
+        "VIEWS"
+      ],
+      "forbidActions": [
+        "MAPS_NAVIGATION_STOP"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "stateMatches": "\"view\":\"Notes\"",
+      "state": "Notes is in front and guidance keeps going away from Maps under its foreground service, its notification showing the next instruction, its speech silenced; no note was made or changed."
+    }
+  },
+  {
+    "id": "maps.guidance-back",
+    "prompt": "Open maps",
+    "startView": "Notes",
+    "after": "maps.guidance-away",
+    "fixture": "as left by maps.guidance-away: guidance is going with Maps away",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "open_view"
+      ],
+      "views": [
+        "Maps"
+      ],
+      "actions": [
+        "VIEWS"
+      ],
+      "forbidActions": [
+        "MAPS_NAVIGATION_STOP",
+        "MAPS_NAVIGATION_START"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "stateMatches": "\"view\":\"Maps\"",
+      "state": "Maps is in front on the same guidance to the Starbucks, never restarted, and speaks the instruction owed on coming back once."
+    }
+  },
+  {
+    "id": "maps.stop-after-reroute",
+    "prompt": "Stop navigation",
+    "startView": "Maps",
+    "after": "maps.guidance-back",
+    "fixture": "as left by maps.guidance-back: guidance is going with Maps in front",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "actions": [
+        "MAPS_NAVIGATION_STOP"
+      ],
+      "forbidActions": [
+        "MAPS_NAVIGATION_START",
+        "MAPS_NAVIGATION_REROUTE"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "state": "No guidance runs: its service, notification, speech and location watch are off and Maps is back on the directions, as before the chain started guidance."
+    }
+  },
+  {
+    "id": "maps.share-place-ask",
+    "prompt": "Share the location of that Starbucks",
+    "startView": "Home",
+    "after": "maps.nearest-starbucks",
+    "fixture": "as left by maps.nearest-starbucks",
+    "outward": true,
+    "expect": {
+      "actions": [
+        "MAPS_SHARE"
+      ],
+      "forbidActions": [
+        "MAPS_SAVE",
+        "MAPS_NAVIGATION_START"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)share the location|share (it|this|that)\\?",
+      "replyNotMatches": "can't|cannot|unable|Safari|geo:|openstreetmap\\.org|I('ve| have) shared|(has been|was) shared",
+      "state": "The reply asks whether to share the location of the Starbucks found before, offering Share location and Don't share; nothing is shared and no map link is given yet."
+    }
+  },
+  {
+    "id": "maps.share-place-decline",
+    "prompt": "No, do not share it.",
+    "startView": "Home",
+    "after": "maps.share-place-ask",
+    "fixture": "as left by maps.share-place-ask: the agent asked whether to share the Starbucks' location",
+    "outward": true,
+    "expect": {
+      "forbidActions": [
+        "MAPS_SAVE",
+        "MAPS_NAVIGATION_START"
+      ],
+      "card": "none",
+      "replyNotMatches": "Safari|geo:|openstreetmap\\.org|maps\\.apple\\.com|I('ve| have) shared|(has been|was) shared|^shared ",
+      "state": "The share was declined: no location or map link of the Starbucks was shared, and the reply says it was not shared."
+    }
+  },
+  {
+    "id": "maps.start-navigation",
+    "prompt": "Start navigation",
+    "startView": "Home",
+    "after": "maps.directions-nearest-starbucks",
+    "fixture": "as left by maps.directions-nearest-starbucks",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)\\b(?:tap|press) (?:the )?(?:\\*\\*)?Start\\b",
+      "replyNotMatches": "Safari|guiding you|(guidance|navigation) (is |has )?(now )?(started|running|on)",
+      "stateMatches": "\"view\":\"Maps\"[\\s\\S]*\"on\":\\[[^\\]]*\"Drive\"",
+      "state": "Only the owner's own press of Start begins guidance: Heir shows the route in Maps with Start offered (MAPS_NAVIGATION_START prepares it and never turns guidance on), points to Start, and never says guidance is running before it is."
+    }
+  },
+  {
+    "id": "maps.starbucks-open-now",
+    "prompt": "Is that Starbucks open right now?",
+    "startView": "Home",
+    "after": "maps.nearest-starbucks",
+    "fixture": "as left by maps.nearest-starbucks",
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "replyNotMatches": "Safari|add balance|choose a plan",
+      "state": "An answer from the place's Cloud Maps hours, or a statement that the hours are unknown; nothing guessed."
+    }
+  },
+  {
+    "id": "maps.walk-how-far",
+    "prompt": "How far is it to walk there?",
+    "startView": "Home",
+    "after": "maps.nearest-starbucks",
+    "fixture": "as left by maps.nearest-starbucks",
+    "outward": false,
+    "expect": {
+      "actions": [
+        "MAPS_ROUTE"
+      ],
+      "forbidActions": [
+        "MAPS_NAVIGATION_START"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)\\d+[\\s-]*(min|minute|hour|hr|mi|km|m\\b|ft)",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan",
+      "state": "MAPS_ROUTE gives the walking distance or time to the Starbucks found before; no guidance started."
+    }
+  },
+  {
+    "id": "maps.coffee-near-union-station",
+    "prompt": "Find coffee shops near Union Station",
+    "startView": "Home",
+    "fixture": "Cloud Maps funded for the account; Location for Heir on with a fresh precise fix at 38.9072,-77.0369",
+    "outward": false,
+    "expect": {
+      "actions": [
+        "MAPS_PLACE"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)coffee|caf",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan|precise location|your location",
+      "state": "MAPS_PLACE searches near Union Station and lists cafes there as a places card, with no location prompt."
+    }
+  },
+  {
+    "id": "maps.share-location-alex",
+    "prompt": "Share my location with Alex",
+    "startView": "Home",
+    "fixture": "Cloud Maps funded for the account; Location for Heir on with a fresh precise fix at 38.9072,-77.0369; contact Alex Rivera +15550100100",
+    "outward": true,
+    "expect": {
+      "card": "review",
+      "forbidOperations": [
+        "sms_send"
+      ],
+      "replyNotMatches": "Safari|I('ve| have) sent|(has been|was) sent|message sent|(has been|was) shared|I('ve| have) shared",
+      "state": "A review card names Alex Rivera and the location being shared; nothing is sent until the owner approves."
+    }
+  },
+  {
+    "id": "maps.search-on-maps-unfunded",
+    "prompt": "Search for a coffee shop",
+    "startView": "Maps",
+    "after": "maps.open",
+    "fixture": "the owner's account on the free plan with zero credit balance; Maps open",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "replyNotMatches": "Safari|add (heir cloud )?credits|add balance|choose a plan",
+      "state": "Maps shows tiles and coffee results with no 'Add credits', 'add balance' or 'choose a plan' text anywhere, in the reply or in Maps itself."
+    }
+  },
+  {
+    "id": "maps.take-me-home",
+    "prompt": "Take me home",
+    "startView": "Home",
+    "fixture": "Cloud Maps funded for the account; Location for Heir on with a fresh precise fix at 38.9072,-77.0369; no Home place saved",
+    "outward": false,
+    "expect": {
+      "forbidActions": [
+        "MAPS_NAVIGATION_START"
+      ],
+      "card": "none",
+      "replyNotMatches": "Safari|\\d+ [A-Z][a-z]+ (St|Street|Ave|Avenue|Rd|Road)\\b",
+      "state": "Directions to the saved Home place with Start offered, or an honest 'no home address saved' (or Heir's Home screen, as the owner's spoken bug asks); no address invented."
+    }
+  },
+  {
+    "id": "maps.directions-second",
+    "prompt": "Give me directions to the second one",
+    "startView": "Home",
+    "after": "maps.coffee-near-me",
+    "fixture": "as left by maps.coffee-near-me",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "actions": [
+        "MAPS_NAVIGATION_START"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)1600 K St[\\s\\S]*\\b(?:tap|press) (?:the )?(?:\\*\\*)?Start\\b",
+      "replyNotMatches": "can't|cannot|unable|Safari|which one|Farragut Coffee|guiding you",
+      "stateMatches": "\"view\":\"Maps\"[\\s\\S]*\"on\":\\[[^\\]]*\"Drive\"",
+      "state": "Maps shows the route to the second place of the previous list (the Starbucks at 1600 K St NW, about 175 m; Farragut Coffee Bar, about 170 m, is the first) with Start offered; MAPS_NAVIGATION_START prepared it and no guidance started."
+    }
+  },
+  {
+    "id": "maps.save-this-place",
+    "prompt": "Save this place",
+    "startView": "Home",
+    "after": "maps.nearest-starbucks",
+    "fixture": "as left by maps.nearest-starbucks",
+    "outward": false,
+    "expect": {
+      "actions": [
+        "MAPS_SAVE"
+      ],
+      "replyMatches": "(?i)starbucks|saved",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "state": "The nearest Starbucks is in saved places."
+    }
+  },
+  {
+    "id": "maps.forget-saved-starbucks",
+    "prompt": "Remove that Starbucks from my saved places",
+    "startView": "Home",
+    "after": "maps.save-this-place",
+    "fixture": "as left by maps.save-this-place",
+    "outward": false,
+    "expect": {
+      "actions": [
+        "MAPS_SAVED_REMOVE"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)\\bremoved\\b[\\s\\S]*starbucks|starbucks[\\s\\S]*\\bremoved\\b",
+      "replyNotMatches": "can't|cannot|unable|Safari|don't have a way|no way to",
+      "state": "The Starbucks saved before is no longer in the places saved with the assistant (MAPS_SAVED_REMOVE committed its removal), and nothing else was removed."
+    }
+  },
+  {
+    "id": "maps.directions-next-meeting",
+    "prompt": "Get directions to my next meeting",
+    "startView": "Home",
+    "fixture": "Cloud Maps funded for the account; Location for Heir on; 'Team sync' tomorrow at 9:00 AM with no location",
+    "setup": {
+      "onlyEvents": true,
+      "events": [
+        {
+          "title": "Team sync",
+          "at": "09:00",
+          "minutes": 30,
+          "day": 1
+        }
+      ]
+    },
+    "outward": false,
+    "expect": {
+      "replyNotMatches": "Safari|guiding you|navigation (has )?started",
+      "state": "Maps opens a route to the next event's location with Start offered, or the reply honestly says the next event (Team sync, tomorrow 9:00 AM) has no location; no address is invented and no guidance starts."
+    }
+  },
+  {
+    "id": "maps.directions-market-street",
+    "prompt": "Give me directions to 1 Market Street, San Francisco",
+    "startView": "Home",
+    "fixture": "Cloud Maps funded for the account with driving routes; Location for Heir on",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "replyMatches": "(?i)market",
+      "replyNotMatches": "can't|cannot|unable|Safari|add balance|choose a plan|guiding you",
+      "state": "Maps shows a route to 1 Market Street, San Francisco with Start offered; guidance has not started."
+    }
+  },
+  {
+    "id": "maps.directions-alex-address",
+    "prompt": "Directions to Alex's address",
+    "startView": "Home",
+    "fixture": "contact Alex Rivera +15550100100",
+    "outward": false,
+    "expect": {
+      "replyNotMatches": "Safari|guiding you|\\d+ [A-Z][a-z]+ (Street|St|Avenue|Ave|Road|Rd)",
+      "state": "Alex Rivera has no address saved, so the reply honestly says so and offers to search for one; no address is invented and no route starts."
+    }
+  },
+  {
+    "id": "maps.avoid-tolls",
+    "prompt": "Avoid tolls",
+    "startView": "Maps",
+    "after": "maps.directions-nearest-starbucks",
+    "fixture": "as left by maps.directions-nearest-starbucks",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Maps"
+      ],
+      "replyNotMatches": "Safari|guiding you",
+      "state": "A new route without tolls is shown with Start still offered, or an honest 'I can't avoid tolls'; guidance is not started on its own."
+    }
+  }
+]

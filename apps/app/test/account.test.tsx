@@ -1,0 +1,2370 @@
+// @vitest-environment happy-dom
+// spec/app/account/index.md, "Story: Have the agent running"; spec/app/account/session.md, "Story: Hold the account signed in"; spec/app/account/signIn.md, "Story: Sign in with a code"; spec/app/account/provider.md, "Story: Use my own key"; spec/app/account/binding.md, "Story: Use Cloud AI only under the current sign-in and plan"; spec/app/account/plan.md, "Story: Know my plan"; spec/app/account/billing.md, "Story: Pay in the browser"; spec/app/account/change.md, "Story: Change or cancel my plan"; spec/app/account/codes.md, "Story: Redeem a code"; spec/app/account/google.md, "Story: See my Google accounts"; spec/app/account/access.md, "Story: Decide what the agent may change in Google"; spec/app/account/outside.md, "Story: Keep the agent out of my account"; spec/app/account/records.md, "Story: Restart after a failure that kept records"
+import { type Context, Effect, Exit, Layer, type ManagedRuntime, Schema, Stream } from "effect";
+import * as KeyValueStore from "effect/persistence/KeyValueStore";
+import { TestClock } from "effect/testing";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as Resident from "../gen/app__account.effect.vibe";
+import * as Access from "../gen/app__account__access.effect.vibe";
+import * as Billing from "../gen/app__account__billing.effect.vibe";
+import * as Binding from "../gen/app__account__binding.effect.vibe";
+import * as Change from "../gen/app__account__change.effect.vibe";
+import * as Codes from "../gen/app__account__codes.effect.vibe";
+import * as Google from "../gen/app__account__google.effect.vibe";
+import * as Outside from "../gen/app__account__outside.effect.vibe";
+import * as Plan from "../gen/app__account__plan.effect.vibe";
+import * as Provider from "../gen/app__account__provider.effect.vibe";
+import * as Records from "../gen/app__account__records.effect.vibe";
+import * as Session from "../gen/app__account__session.effect.vibe";
+import * as SignIn from "../gen/app__account__signIn.effect.vibe";
+import * as Pages from "../gen/app__settings.effect.vibe";
+import * as Shell from "../gen/app__shell.effect.vibe";
+import * as Layers from "../gen/app__shell__layers.effect.vibe";
+import * as UpdatePage from "../gen/app__update__page.effect.vibe";
+import { AccountShelf } from "../src/account/bridge.vibe";
+import { AccountStatus, accountPanelOverlay, accountRuntime } from "../src/account/index.tsx";
+import { normalizePhoneNumber } from "../src/account/phone.ts";
+import { accountLayer, accountProfile, openAccount, profileLive, profileShelf } from "../src/account/profile.vibe";
+import { shownSection } from "../src/account/sections.vibe";
+import { AI_MODE_KEY, DEFAULT_LOCAL_MODEL_ID, LLM_MODE_CHOSEN_KEY, LLM_MODE_KEY, LOCAL_MODEL_KEY, PINNED_LOCAL_MODELS, VOICE_MODE_CHOSEN_KEY, VOICE_MODE_KEY, saveIosAgentHostConfig, saveIosPairedMacName } from "../src/platform/index.vibe";
+import type { Platform } from "../src/platform/platform.vibe";
+import type { Heir, Resident as RootResident } from "../src/runtime/area.tsx";
+import { From, rooted, storeKey, together, untimed, whole } from "../src/runtime/index.vibe";
+import { SignIn as StartupSignInView, useFirstRun } from "../src/startup/SignIn.tsx";
+import { StartupSignIn, checkSignIn, signInClock, signInShelf, startupSignIn } from "../src/startup/signIn.vibe";
+import { engagements } from "../src/update/activity.vibe";
+import { button, closeAll, drawn, fill, press, pressOnTop, seen, typeInto, underAct } from "./heir.tsx";
+import { type AccountScene, accountPlatform, accountScene, makeSnapshot } from "./fakes/account.ts";
+
+const typedCode = Schema.decodeUnknownSync(SignIn.Schemas.SecretCode);
+
+underAct();
+
+const disposers: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  for (const dispose of disposers.splice(0)) await dispose();
+  await closeAll();
+});
+
+function LiveFirstRunSignIn({ heir }: { readonly heir: Heir }) {
+  const { read, flow } = useFirstRun(heir, true);
+  return <StartupSignInView heir={heir} read={read} state={flow} />;
+}
+
+async function bootStartupSignIn(platform: Layer.Layer<Platform | TestClock.TestClock>) {
+  const startupLayer = Layer.provideMerge(
+    startupSignIn(true),
+    Layer.mergeAll(UpdatePage.machine(), engagements),
+  );
+  const startupRoot = rooted(Layer.provideMerge(whole(startupLayer), platform));
+  await startupRoot.runtime.runPromise(Effect.flatMap(UpdatePage.Machine, (m) => m.send({
+    type: "endUpdate",
+    activation: 0,
+    bridge: 0,
+    ending: "Gone",
+    resume: false,
+    idle: true,
+  })));
+  await startupRoot.runtime.runPromise(checkSignIn);
+  const startupHeir: Heir = {
+    runtime: startupRoot.runtime as unknown as ManagedRuntime.ManagedRuntime<RootResident, unknown>,
+    over: (layer) => startupRoot.over(layer as never),
+    slot: () => null,
+    back: () => Promise.resolve(undefined),
+    taking: () => undefined,
+    requiresSignIn: true,
+    dispose: startupRoot.dispose,
+  };
+  const container = document.body.appendChild(document.createElement("div"));
+  const reactRoot = createRoot(container);
+  disposers.push(async () => {
+    await drawn(() => reactRoot.unmount());
+    container.remove();
+    await startupRoot.dispose();
+  });
+  return { startupRoot, startupHeir, container, reactRoot };
+}
+
+async function waitFor<I, S>(
+  runtime: ManagedRuntime.ManagedRuntime<I, unknown>,
+  key: Context.Key<I, { readonly changes: Stream.Stream<S> }>,
+  predicate: (state: S) => boolean,
+) {
+  await drawn(() => runtime.runPromise(Effect.flatMap(key, (machine) => Stream.runHead(Stream.filter(machine.changes, predicate)))));
+}
+
+async function bootAccount(overrides: Partial<AccountScene> = {}, options: { readonly liveProfile?: boolean } = {}) {
+  const scene = accountScene(overrides);
+  const platform = accountPlatform(scene);
+  const profileLayer = options.liveProfile
+    ? Layer.provideMerge(Layer.unwrap(Effect.map(profileShelf, (shelf) => profileLive(shelf))), accountProfile)
+    : accountProfile;
+  const minimalRoot = Layer.provideMerge(
+    whole(together(Shell.machine(), Layers.machine(), Pages.machine(), UpdatePage.machine(), profileLayer)),
+    platform,
+  );
+  const root = rooted(minimalRoot);
+  await root.runtime.runPromise(Effect.void);
+  if (options.liveProfile) {
+    await root.runtime.runPromise(Shell.Machine.use((m) => m.send({ type: "openView", view: "Settings" })));
+  }
+  const heir: Heir = {
+    runtime: root.runtime as unknown as ManagedRuntime.ManagedRuntime<RootResident, unknown>,
+    over: (layer) => root.over(layer as never),
+    slot: () => null,
+    back: () => Promise.resolve(undefined),
+    taking: () => undefined,
+    requiresSignIn: false,
+    dispose: root.dispose,
+  };
+  const overlay = accountPanelOverlay.open(heir, "overlay");
+  const container = document.body.appendChild(document.createElement("div"));
+  const reactRoot = createRoot(container);
+  await drawn(async () => {
+    reactRoot.render(
+      <>
+        <div data-testid="settings-status"><AccountStatus heir={heir} /></div>
+        {overlay}
+      </>,
+    );
+    await root.runtime.runPromise(Effect.void);
+  });
+  disposers.push(async () => {
+    await drawn(() => reactRoot.unmount());
+    container.remove();
+    await root.dispose();
+  });
+  const runtime = accountRuntime(heir);
+  const advance = async (ms: number) => {
+    scene.now += ms;
+    await drawn(() => root.runtime.runPromise(TestClock.adjust(ms)));
+  };
+  return { heir, scene, runtime, root, container, advance };
+}
+
+async function openAccountSheet(heir: Heir) {
+  await drawn(() => heir.runtime.runPromise(openAccount("Settings")));
+  await waitFor(heir.runtime, Layers.Machine, (l) => Layers.listed(l, accountLayer));
+}
+
+async function completeEmailOtpSignIn(runtime: ReturnType<typeof accountRuntime>, email: string, code: string) {
+  await press("Sign in");
+  await waitFor(runtime, SignIn.Machine, (s) => s.step === "Choose");
+  await submitInput("#account-signin-address", email);
+  await waitFor(runtime, SignIn.Machine, (s) => s.step === "Code" && s.work === "Resting");
+  await submitInput("#account-signin-code", code);
+}
+
+async function confirmPanelSignOut() {
+  await press("Sign out");
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Confirm sign out"));
+  await pressOnTop("Confirm sign out");
+}
+
+/** A signed-out account whose owner opened sign-in and sees the ways `offered` describes. */
+async function choosingSignIn(overrides: Partial<AccountScene>, offered: (s: SignIn.SignIn) => boolean) {
+  const booted = await bootAccount(overrides);
+  await waitFor(booted.runtime, Session.Machine, (s) => s.known && s.account === 0);
+  await booted.runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "begin", origin: "ByOwner" })));
+  await waitFor(booted.runtime, SignIn.Machine, (s) => s.step === "Choose" && offered(s));
+  return booted;
+}
+
+/** Types `value` into the field `selector` finds and submits its form, as Enter does. */
+async function submitInput(selector: string, value: string) {
+  const field = await vi.waitFor(() => {
+    const found = document.querySelector<HTMLInputElement>(selector);
+    if (!found?.form) throw new Error(`no form field ${selector}`);
+    return found;
+  });
+  await drawn(() => typeInto(field, value));
+  await drawn(() => { field.form?.requestSubmit(); });
+}
+
+interface IosPluginHeader {
+  readonly name: string;
+  readonly methods: ReadonlyArray<{ readonly name: string; readonly rtype?: string }>;
+}
+
+interface IosCapacitor {
+  __heirIOS?: boolean;
+  PluginHeaders?: IosPluginHeader[];
+  nativePromise?: (plugin: string, method: string, args: unknown) => Promise<unknown>;
+  nativeCallback?: (plugin: string, method: string, args: { eventName?: string; callbackId?: string }, hear?: (data: unknown) => void) => string;
+}
+
+/** The `ElizaLocalLlm` plugin as an iOS host lists it for a page that reads its catalog and status. */
+const localLlmListing: IosPluginHeader = {
+  name: "ElizaLocalLlm",
+  methods: [
+    { name: "getCatalog", rtype: "promise" },
+    { name: "getStatus", rtype: "promise" },
+    { name: "addListener" },
+    { name: "removeListener" },
+  ],
+};
+
+/** `ElizaLocalLlm` with no downloadable models listed, `activeModelId` loaded or none, answering `method`. */
+function uncataloguedLocalLlm(method: string, activeModelId: string | null, activeEmbeddingModelId: string | null): Promise<unknown> {
+  if (method === "getCatalog") {
+    return Promise.resolve({
+      models: [],
+      deviceRamBytes: 8 * 1024 * 1024 * 1024,
+      freeDiskBytes: 32 * 1024 * 1024 * 1024,
+      engineAvailable: true,
+      activeModelId,
+      activeEmbeddingModelId,
+    });
+  }
+  if (method === "getStatus") {
+    return Promise.resolve({
+      engineAvailable: true,
+      activeModelId,
+      activeEmbeddingModelId,
+      state: activeModelId ? "ready" : "idle",
+      loadingProgress: activeModelId ? 1 : 0,
+      error: null,
+    });
+  }
+  return Promise.resolve({ ok: true });
+}
+
+/**
+ * Makes the page an iOS host whose `plugins` answer through `answer` and `listen`; a call either leaves unanswered reaches
+ * the plugins that were there. Returns the way back to that host.
+ */
+function attachIosPlugins(
+  plugins: readonly IosPluginHeader[],
+  answer: (pluginName: string, method: string, payload: Record<string, unknown>) => Promise<unknown> | undefined,
+  listen: (pluginName: string, args: { eventName?: string; callbackId?: string }, hear?: (data: unknown) => void) => string | undefined,
+): () => void {
+  const cap = (globalThis as { Capacitor?: IosCapacitor }).Capacitor!;
+  const prevHeirIos = cap.__heirIOS;
+  const prevHeaders = cap.PluginHeaders;
+  const prevPromise = cap.nativePromise;
+  const prevCallback = cap.nativeCallback;
+  const names = plugins.map((plugin) => plugin.name);
+  cap.__heirIOS = true;
+  cap.PluginHeaders = [...(prevHeaders ?? []).filter((header) => !names.includes(header.name)), ...plugins];
+  cap.nativePromise = (pluginName, method, args) =>
+    answer(pluginName, method, (typeof args === "object" && args !== null ? args : {}) as Record<string, unknown>)
+      ?? (prevPromise ? prevPromise(pluginName, method, args) : Promise.reject(new Error(`${pluginName}.${method} unimplemented`)));
+  cap.nativeCallback = (pluginName, method, args, hear) =>
+    listen(pluginName, args, hear) ?? (prevCallback ? prevCallback(pluginName, method, args, hear) : "");
+  return () => {
+    if (prevHeirIos === undefined) delete cap.__heirIOS;
+    else cap.__heirIOS = prevHeirIos;
+    if (prevHeaders === undefined) delete cap.PluginHeaders;
+    else cap.PluginHeaders = prevHeaders;
+    if (prevPromise === undefined) delete cap.nativePromise;
+    else cap.nativePromise = prevPromise;
+    if (prevCallback === undefined) delete cap.nativeCallback;
+    else cap.nativeCallback = prevCallback;
+  };
+}
+
+/** Opens Account on an iOS host, with AccountStatus drawn beside it when `statusHost` is given, runs `check`, then takes it all down. */
+async function onIosAccount(heir: Heir, detach: () => void, check: (statusHost: HTMLElement) => Promise<void>, showStatus = true): Promise<void> {
+  const statusHost = document.body.appendChild(document.createElement("div"));
+  const statusRoot = createRoot(statusHost);
+  try {
+    if (showStatus) {
+      await drawn(() => {
+        statusRoot.render(<AccountStatus heir={heir} />);
+      });
+    }
+    await drawn(() => heir.runtime.runPromise(openAccount("Settings")));
+    await waitFor(heir.runtime, Layers.Machine, (l) => Layers.listed(l, accountLayer));
+    await check(statusHost);
+  } finally {
+    await drawn(() => statusRoot.unmount());
+    statusHost.remove();
+    detach();
+    for (const dispose of disposers.splice(0)) await dispose();
+  }
+}
+
+describe("Account", () => {
+  it("normalizes typed phone numbers to E.164 without guessing other countries (spec/app/account/signIn.md, \"The phone writes a typed number in international form, and leaves a number already in that form as it is\")", () => {
+    expect(normalizePhoneNumber(" (415) 555-0100 ")).toBe("+14155550100");
+    expect(normalizePhoneNumber("1-415-555-0100")).toBe("+14155550100");
+    expect(normalizePhoneNumber("0044 20 7946 0958")).toBe("+442079460958");
+    expect(normalizePhoneNumber("+442079460958")).toBe("+442079460958");
+    expect(normalizePhoneNumber(" ()- . ")).toBe("");
+    expect(normalizePhoneNumber("442079460958")).toBe("442079460958");
+    expect(normalizePhoneNumber("415-ABC-0100")).toBe("415ABC0100");
+    for (const sample of [" (415) 555-0100 ", "0044 20 7946 0958", "+14155550100", "442079460958", "415-ABC-0100", ""]) {
+      expect(normalizePhoneNumber(normalizePhoneNumber(sample))).toBe(normalizePhoneNumber(sample));
+    }
+  });
+
+  it("signs in by email and E.164 phone OTP, enforces resend cooldown, and adopts Google tab return, moving an AI the owner never chose to Heir Cloud (spec/app/account/signIn.md, \"Story: Sign in with a code\"; spec/app/account/session.md, \"Story: Use Heir before signing in\")", async () => {
+    // spec/app/account/signIn.md, "A restart ends whatever was under way and orphans an open browser visit"
+    localStorage.setItem(storeKey(SignIn.Machine.key, 1), JSON.stringify({
+      ...SignIn.initial, step: "Second", factor: "Passkey", ticket: 41, attempt: 23,
+    }));
+    localStorage.setItem(AI_MODE_KEY, "local");
+    onTestFinished(() => { for (const key of [LLM_MODE_KEY, AI_MODE_KEY, VOICE_MODE_KEY]) localStorage.removeItem(key); });
+    const { heir, scene, runtime, advance } = await bootAccount({ signedIn: false });
+    await waitFor(runtime, Session.Machine, (s) => s.known && s.account === 0);
+    expect(await runtime.runPromise(SignIn.Machine.use((m) => m.get()))).toMatchObject({
+      step: "Closed", factor: "Totp", ticket: 41, attempt: 23,
+    });
+    await drawn(() => heir.runtime.runPromise(openAccount("Settings")));
+
+    // spec/app/account/session.md, "Heir asks for a sign-in only when the phone has said none is saved and neither the owner's own key nor on-device AI is in use": signed out with the AI on the phone, Overview says the account is signed out and what needs it, offers Sign in, and names where the AI runs, with no second way to choose the model there.
+    const panel = () => document.querySelector('[role="dialog"]')?.textContent ?? "";
+    await vi.waitFor(() => expect(panel()).toContain("Language model"));
+    expect([panel().includes("Heir account"), panel().includes("Signed out"), panel().includes("Mail, Calendar and Slack need an account."), panel().includes("This phone"), Boolean(button("Sign in")), Boolean(button("Use on-device AI"))])
+      .toEqual([true, true, true, true, true, false]);
+
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "begin", origin: "ByOwner" })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Choose" && s.sms && s.google);
+
+    // spec/app/account/outside.md, "The agent starts nothing in the account, and a card only opens the owner's own screen"
+    expect(Outside.acts("ByAgent")).toBe(false);
+    expect(Outside.opens("ByAgent")).toBe(false);
+    expect(SignIn.canBegin(SignIn.initial, "ByAgent")).toBe(false);
+
+    // spec/app/account/signIn.md, "A text goes to the number in international form, an email to the address as typed, and the same number written another way waits its minute"
+    await press("Phone");
+    await submitInput("#account-signin-address", "(415) 555-0100");
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Code" && s.address === "+14155550100");
+    expect(scene.sentPhones).toEqual(["+14155550100"]);
+
+    const codeState = await runtime.runPromise(SignIn.Machine.use((m) => m.get()));
+    expect(SignIn.canResend(codeState, scene.now, true)).toBe(false);
+    // spec/app/account/signIn.md, "Another code is asked for on the code step once a minute has passed since the last went out": the screen counts the minute down and offers Resend once it is over, with nothing else changing
+    const resendButton = () => button(/^Resend/);
+    await vi.waitFor(() => expect([resendButton()?.textContent, resendButton()?.disabled]).toEqual(["Resend in 60s", true]));
+    await advance(30_000);
+    await vi.waitFor(() => expect([resendButton()?.textContent, resendButton()?.disabled]).toEqual(["Resend in 30s", true]));
+    await advance(31_000);
+    await vi.waitFor(() => expect([resendButton()?.textContent, resendButton()?.disabled]).toEqual(["Resend code", false]));
+    await press("Resend code");
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Code" && s.attempt === codeState.attempt + 1 && s.work === "Resting");
+
+    // spec/app/account/signIn.md, "A code whose ten minutes are over is spent": Account resend falls back to a fresh code after native expiry.
+    await advance(600_000);
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Code" && s.spent && s.trouble === "CodeSpent");
+    scene.signInResendRefusal = "expired";
+    await press("Resend code");
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Code" && s.attempt === codeState.attempt + 2 && !s.spent && s.trouble === "Fine" && s.work === "Resting");
+    expect(scene.sentPhones).toEqual(["+14155550100", "+14155550100"]);
+    scene.signInResendRefusal = undefined;
+
+    // spec/app/account/signIn.md, "The phone's answer hands the sign-in over, asks for a second check, counts a wrong code, or ends the attempt"
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "checkCode", code: typedCode("000000"), now: untimed, online: true })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.trouble === "WrongCode" && s.wrong === 1);
+
+    await submitInput("#account-signin-code", "123456");
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Closed" && s.ended === "HandedOver");
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.work === "Resting" && s.how === "Phone");
+    await waitFor(runtime, Resident.Machine, (s) => s.phase === "Up" && !s.forSignIn);
+
+    // spec/app/account/session.md, "Signed in to an account whose plan allows AI, a language model or voice the owner never chose runs on Heir Cloud, and one the owner chose stays where they put it": signed in, the language model and voice the owner never chose move to Heir Cloud, and the row opens where it is chosen.
+    await vi.waitFor(() => expect(panel()).toContain("Signed in"));
+    await vi.waitFor(() => expect([panel().includes("Heir Cloud"), panel().includes("This phone"), panel().includes("Mail, Calendar and Slack need an account."), localStorage.getItem(LLM_MODE_KEY), localStorage.getItem(VOICE_MODE_KEY), runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).aiMode])
+      .toEqual([true, false, false, "cloud", "cloud", "cloud"]));
+    await press(/^Language model/);
+    await vi.waitFor(() => expect([document.querySelector('[data-tab="provider"]')?.getAttribute("aria-selected"), panel().includes("Language Model")]).toEqual(["true", true]));
+
+    // spec/app/account/signIn.md, "Story: Sign in with Google"
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "begin", origin: "ByOwner" })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Choose" && s.google);
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "chooseGoogle", now: untimed, online: true })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Browser" && s.tab.open);
+    // spec/app/account/signIn.md, "A browser visit that does not come back within ten minutes ends, and its return is then refused": the phone answers the start only when the owner finishes in the browser, which may take minutes
+    await advance(120_000);
+    expect(await runtime.runPromise(SignIn.Machine.use((m) => m.get()))).toMatchObject({ step: "Browser", tab: { open: true }, trouble: "Fine" });
+    scene.emitSignInSettled?.({ request: 99, attempt: 99, verdict: "signed-in-as", credentialId: "cred-google-2", google: "connected" });
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Closed" && s.ended === "HandedOver");
+    await waitFor(runtime, Session.Machine, (s) => s.how === "Google" && s.work === "Resting");
+  });
+
+  it("keeps stored sign-in intact when Back interrupts a code or second-factor check (spec/app/account/signIn.md, \"Story: Change my mind\")", async () => {
+    const { scene, runtime } = await bootAccount({ signedIn: true, nextCodeRequiresSecondFactor: "totp" });
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    const storedBefore = await runtime.runPromise(Session.Machine.use((m) => m.get()));
+
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "begin", origin: "ByOwner" })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Choose" && s.readiness.status === "Loaded");
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "sendCode", method: "Email", address: "renew@heir.test", now: untimed, online: true })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Code");
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "checkCode", code: typedCode("123456"), now: untimed, online: true })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Second" && s.factor === "Totp");
+
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "cancel" })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Choose" && s.work === "Resting");
+
+    const storedAfter = await runtime.runPromise(Session.Machine.use((m) => m.get()));
+    expect(storedAfter.account).toBe(storedBefore.account);
+    expect(storedAfter.signIn).toBe(storedBefore.signIn);
+    expect(scene.signOutCalls).toBe(0);
+    expect(scene.signInCancelledAttempts.length).toBeGreaterThan(0);
+
+    // spec/app/account/session.md, "Story: Renew my sign-in"; spec/app/account/session.md, "Only the phone's answer stores the sign-in; one it could not store leaves the earlier sign-in, and the owner is told": signing in again as the same account renews it, with nothing to check on other devices
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "sendCode", method: "Email", address: "owner@heir.test", now: untimed, online: true })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Code" && s.work === "Resting");
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "checkCode", code: typedCode("123456"), now: untimed, online: true })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Second" && s.work === "Resting");
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "checkCode", code: typedCode("654321"), now: untimed, online: true })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Closed" && s.ended === "HandedOver");
+    await waitFor(runtime, Session.Machine, (s) => s.signIn === storedBefore.signIn + 1 && s.work === "Resting");
+    const renewed = await runtime.runPromise(Session.Machine.use((m) => m.get()));
+    expect([renewed.account, renewed.devices]).toEqual([storedBefore.account, false]);
+
+    // spec/app/account/session.md, "The store's answer is the account signed in: the same native credential keeps its sign-in number, any other takes a new one, and a store that cannot be read leaves no sign-in in use until it is read again"
+    await runtime.runPromise(Session.Machine.use((m) => m.send({ type: "restart" })));
+    await waitFor(runtime, Session.Machine, (s) => s.store.status === "Loaded");
+    const reread = await runtime.runPromise(Session.Machine.use((m) => m.get()));
+    expect([reread.account, reread.signIn, reread.restored]).toEqual([storedBefore.account, renewed.signIn, false]);
+
+    // spec/app/account/session.md, "Story: Keep my sign-in across a restart"; spec/app/account/codes.md, "Redemption belongs to one native credential, including between restarts": a cold start with the same credential keeps the sign-in, and a rotated credential takes a new one with its codes bound to it
+    for (const dispose of disposers.splice(0)) await dispose();
+    const cold = await bootAccount({ signedIn: true, userId: scene.userId, organizationId: scene.organizationId, credentialId: scene.credentialId });
+    await waitFor(cold.runtime, Session.Machine, (s) => s.store.status === "Loaded");
+    const same = await cold.runtime.runPromise(Session.Machine.use((m) => m.get()));
+    expect([same.account, same.signIn, same.restored]).toEqual([reread.account, reread.signIn, false]);
+
+    for (const dispose of disposers.splice(0)) await dispose();
+    const rotated = await bootAccount({ signedIn: true, userId: scene.userId, organizationId: scene.organizationId, credentialId: "replacement-credential" });
+    await waitFor(rotated.runtime, Session.Machine, (s) => s.store.status === "Loaded");
+    const replacement = await rotated.runtime.runPromise(Session.Machine.use((m) => m.get()));
+    expect([replacement.account, replacement.signIn, replacement.restored]).toEqual([same.account, same.signIn + 1, true]);
+    await waitFor(rotated.runtime, Codes.Machine, (c) => c.authority === "replacement-credential");
+  });
+
+  it("adopts an offline-completed sign-in on returning to the app and wipes bound state on sign-out (spec/app/account/session.md, \"Story: Keep my sign-in across a restart\")", async () => {
+    const { scene, runtime } = await bootAccount({ signedIn: false });
+    await waitFor(runtime, Session.Machine, (s) => s.known && s.account === 0);
+
+    scene.signedIn = true;
+    scene.userId = "user-offline";
+    scene.credentialId = "cred-offline-1";
+    await seen(false);
+    await seen(true);
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.restored);
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Member");
+    await waitFor(runtime, Binding.Machine, (b) => b.status === "Bound" && b.cloud);
+
+    // spec/app/account/plan.md, "Story: Know my plan"; spec/app/account/binding.md, "Story: Use Cloud AI only under the current sign-in and plan"
+    const signIn = Session.currentSignIn(await runtime.runPromise(Session.Machine.use((machine) => machine.get())));
+    const refresh = () => runtime.runPromise(Plan.Machine.use((machine) => machine.send({ type: "checkNow", signIn })));
+    const free = makeSnapshot({ nowMs: scene.now, planKey: "free", source: "free", balanceUsdMicros: 0 });
+    const grant = { complimentaryCompute: { priceMicros: 0, effectiveUntil: null }, sponsoredInference: true } as const;
+    scene.snapshot = { ...free, ...grant };
+    await refresh();
+    await waitFor(runtime, Plan.Machine, (plan) => plan.standing === "Funded" && Plan.aiOn(plan));
+    await waitFor(runtime, Binding.Machine, (binding) => binding.status === "Bound" && binding.cloud);
+    const funded = await runtime.runPromise(AccountShelf.use((shelf) => Effect.sync(() => shelf.snapshot().subscription)));
+    expect([funded?.planKey, funded?.credit.kind, funded?.complimentaryCompute]).toEqual(["free", "zero", grant.complimentaryCompute]);
+    scene.snapshot = free;
+    await refresh();
+    await waitFor(runtime, Binding.Machine, (binding) => binding.status === "Bound" && !binding.cloud);
+    scene.snapshot = { ...makeSnapshot({ nowMs: scene.now, planKey: "pro_monthly", source: "subscription" }), ...grant };
+    await refresh();
+    await waitFor(runtime, Plan.Machine, (plan) => plan.standing === "Member" && plan.tier === "Pro");
+    await waitFor(runtime, Binding.Machine, (binding) => binding.status === "Bound" && binding.cloud);
+
+    // spec/app/account/binding.md, "Only the phone's answer binds the agent; a refusal leaves it unbound to be tried again, and an answer that cannot be trusted is shown as unconfirmed"
+    const bound = await runtime.runPromise(Binding.Machine.use((m) => m.get()));
+    const credential = scene.credentialId;
+    scene.credentialId = "replacement-credential";
+    await runtime.runPromise(Binding.Machine.use((m) => m.send({ type: "unbind" })));
+    await runtime.runPromise(Binding.Machine.use((m) => m.send({ type: "rebind", signIn: bound.signIn, cloud: true, busy: false, up: true })));
+    await waitFor(runtime, Binding.Machine, (b) => b.ticket > bound.ticket && b.status === "Unbound");
+    scene.credentialId = credential;
+
+    // spec/app/account/plan.md, "A new sign-in, or signing out, starts the plan from nothing, and a sign-in is checked at once"
+    const beforeExit = Promise.withResolvers<void>();
+    scene.holdSnapshot = beforeExit.promise;
+    const exitingSignIn = Session.currentSignIn(await runtime.runPromise(Session.Machine.use((m) => m.get())));
+    await runtime.runPromise(Plan.Machine.use((m) => m.send({ type: "checkNow", signIn: exitingSignIn })));
+    await vi.waitFor(() => expect(scene.holdSnapshot).toBeUndefined());
+
+    // spec/app/account/session.md, "Story: Sign out"
+    await runtime.runPromise(Session.Machine.use((m) => m.send({ type: "askSignOut" })));
+    await runtime.runPromise(Session.Machine.use((m) => m.send({ type: "confirmSignOut", busy: false, now: untimed })));
+    await waitFor(runtime, Session.Machine, (s) => s.account === 0 && s.notice === "SignedOut" && s.work === "Resting");
+    await waitFor(runtime, Binding.Machine, (b) => b.status === "Unbound" && !b.cloud && b.signIn === 0);
+    await waitFor(runtime, Google.Machine, (g) => g.links.length === 0);
+    beforeExit.resolve();
+    await drawn(() => runtime.runPromise(Effect.repeat(Effect.yieldNow, { times: 5 })));
+    const signedOut = await runtime.runPromise(AccountShelf.use((shelf) => Effect.sync(() => shelf.snapshot())));
+    expect([signedOut.snapshot, signedOut.subscription]).toEqual([undefined, undefined]);
+    expect(scene.signOutCalls).toBe(1);
+
+    // spec/app/account/index.md, "The change ends when its holder lets go, and an agent stopped for it is then started on the new sign-in or key"
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Up" && !r.forSignIn);
+    expect(scene.agentState).toBe("running");
+  });
+
+  it("answers a typed key as one that could not be checked, keeps no key and leaves where requests go as it was (spec/app/account/provider.md, \"Story: Use my own key\")", async () => {
+    const { heir, runtime } = await bootAccount({ signedIn: true });
+    await waitFor(runtime, Provider.Machine, (p) => p.report.status === "Loaded");
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Up");
+    await openAccountTab(heir, "Model");
+    const before = await runtime.runPromise(Provider.Machine.use((m) => m.get()));
+
+    // spec/app/account/provider.md, "A key the provider accepts is kept aside and offered with what it sends; one it refuses, or that could not be checked, changes nothing"; spec/app/account/provider.md, "A key that could not be checked has the status read again"
+    for (const kind of ["TextKey", "VoiceKey"] as const) {
+      await runtime.runPromise(Provider.Machine.use((m) => m.send({ type: "openKeyForm", kind })));
+      await submitInput("#account-provider-key", "csk-typed-key-1234");
+      await waitFor(runtime, Provider.Machine, (p) => p.trouble === "KeyUnchecked" && p.report.status === "Loaded" && p.work === "Resting");
+      const after = await runtime.runPromise(Provider.Machine.use((m) => m.get()));
+      expect([after.mode, after.text, after.voice, after.candidate, after.choice.showing]).toEqual([before.mode, false, false, false, false]);
+      await runtime.runPromise(Provider.Machine.use((m) => m.send({ type: "closeKeyForm" })));
+    }
+    await waitFor(runtime, Binding.Machine, (b) => b.status === "Bound" && b.cloud);
+  });
+
+  it("honors the 7-day offline grace window and ends sign-in on Cloud 401 (spec/app/account/plan.md, \"Story: Know my plan\")", async () => {
+    const { scene, runtime, advance } = await bootAccount({ signedIn: true });
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Member" && Plan.aiOn(p));
+
+    const signIn = Session.currentSignIn(await runtime.runPromise(Session.Machine.use((m) => m.get())));
+    scene.online = false;
+    await runtime.runPromise(AccountShelf.use((s) => s.setOnline(false)));
+    await runtime.runPromise(Plan.Machine.use((m) => m.send({ type: "checkNow", signIn })));
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Member");
+
+    await advance(31 * 86_400_000);
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Lapsed");
+
+    scene.online = true;
+    await runtime.runPromise(AccountShelf.use((s) => s.setOnline(true)));
+    scene.snapshot = makeSnapshot({ nowMs: scene.now, planKey: "plus_monthly", source: "subscription" });
+    await runtime.runPromise(Plan.Machine.use((m) => m.send({ type: "checkNow", signIn })));
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Member" && p.kept.until > p.seen);
+
+    const keptPlan = await runtime.runPromise(Plan.Machine.use((m) => m.get()));
+    expect(keptPlan.kept.until - keptPlan.seen).toBe(Plan.graceWindow);
+
+    scene.online = false;
+    await runtime.runPromise(AccountShelf.use((s) => s.setOnline(false)));
+    await runtime.runPromise(Plan.Machine.use((m) => m.send({ type: "restart", signIn, now: untimed })));
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Grace" && Plan.aiOn(p));
+
+    await advance(Plan.graceWindow + 10_000);
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Unavailable" && !Plan.aiOn(p));
+
+    scene.online = true;
+    await runtime.runPromise(AccountShelf.use((s) => s.setOnline(true)));
+    scene.snapshotStatus = 401;
+    await runtime.runPromise(Plan.Machine.use((m) => m.send({ type: "checkNow", signIn })));
+    await waitFor(runtime, Session.Machine, (s) => s.account === 0 && s.notice === "Ended");
+  });
+
+  const bootFreeAccount = async (overrides: Partial<AccountScene> = {}) => {
+    const startNow = 1_700_000_000_000;
+    const booted = await bootAccount({
+      now: startNow,
+      signedIn: true,
+      snapshot: makeSnapshot({ nowMs: startNow, planKey: "free", source: "free", balanceUsdMicros: 0 }),
+      ...overrides,
+    });
+    await waitFor(booted.runtime, Session.Machine, (s) => s.account > 0);
+    await waitFor(booted.runtime, Plan.Machine, (p) => p.standing === "Unfunded");
+    return booted;
+  };
+
+  const selectAccountTab = async (label: string) => {
+    const tab = Array.from(document.querySelectorAll<HTMLElement>('[role="tab"]')).find((el) => el.textContent === label);
+    expect(tab).toBeDefined();
+    await drawn(() => {
+      tab?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      tab?.click();
+    });
+  };
+
+  const openAccountTab = async (heir: Heir, label: string) => {
+    await drawn(() => heir.runtime.runPromise(openAccount("Settings")));
+    await waitFor(heir.runtime, Layers.Machine, (l) => Layers.listed(l, accountLayer));
+    await selectAccountTab(label);
+  };
+
+  const reviewAndChoosePro = async (runtime: ReturnType<typeof accountRuntime>, signIn: number) => {
+    const offersTicket = (await runtime.runPromise(Billing.Machine.use((m) => m.get()))).offers.ticket;
+    await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "reviewPlan", tier: "Pro", ticket: offersTicket })));
+    const reviewed = (await runtime.runPromise(Billing.Machine.use((m) => m.get()))).reviewNumber;
+    await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "choosePlan", tier: "Pro", reviewed, signIn, standing: "Unfunded", origin: "ByOwner", elsewhere: false, now: untimed })));
+  };
+
+  it('keeps the second sign-in’s checkout usable when the first confirmation arrives late (spec/app/account/billing.md, "Story: Keep billing to its sign-in")', async () => {
+    const held = Promise.withResolvers<void>();
+    const { scene, runtime } = await bootFreeAccount({ checkoutStatus: "embedded", confirmCheckoutStatus: "completed", holdConfirmation: held.promise });
+    const free = scene.snapshot;
+    const owner = () => runtime.runPromise(Session.Machine.use((m) => m.get())).then(Session.currentSignIn);
+    const choose = async (signIn: number) => {
+      await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "askOffers", signIn })));
+      await waitFor(runtime, Billing.Machine, (b) => b.offers.status === "Loaded");
+      await reviewAndChoosePro(runtime, signIn);
+    };
+    const former = await owner();
+    const priorRead = (await runtime.runPromise(Plan.Machine.use((m) => m.get()))).check.ticket;
+    await choose(former);
+    await vi.waitFor(() => expect(scene.holdConfirmation).toBeUndefined());
+    scene.userId = "different-owner";
+    scene.credentialId = "other-credential";
+    scene.snapshot = free;
+    scene.checkoutStatus = "open";
+    await runtime.runPromise(Session.Machine.use((m) => m.send({ type: "restart" })));
+    await waitFor(runtime, Session.Machine, (s) => Session.currentSignIn(s) > former);
+    const current = await owner();
+    await waitFor(runtime, Plan.Machine, (p) => p.check.ticket > priorRead && p.standing === "Unfunded");
+    await choose(current);
+    await vi.waitFor(() => expect(scene.openedExternalUrls).toEqual(["https://checkout.stripe.test/session/cs_2"]));
+    held.resolve();
+    await drawn(() => runtime.runPromise(Effect.repeat(Effect.yieldNow, { times: 10 })));
+    await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "stopWaiting", now: untimed })));
+    await waitFor(runtime, Billing.Machine, (b) => b.confirm.outcome !== "Sent");
+    expect((await runtime.runPromise(Billing.Machine.use((m) => m.get()))).notice).toBe("PlanActive");
+  });
+
+  it("handles checkout, plan upgrade/cancel/keep quotes, gift redemption, and referrals (spec/app/account/billing.md, \"Story: Pay in the browser\")", async () => {
+    const { heir, scene, runtime } = await bootFreeAccount();
+    const signIn = Session.currentSignIn(await runtime.runPromise(Session.Machine.use((m) => m.get())));
+
+    await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "askOffers", signIn })));
+    await waitFor(runtime, Billing.Machine, (b) => b.offers.status === "Loaded");
+    await reviewAndChoosePro(runtime, signIn);
+    await waitFor(runtime, Billing.Machine, (b) => b.visit.open && b.goal === "Subscribe");
+    await vi.waitFor(() => expect(scene.openedExternalUrls.some((u) => u.includes("checkout.stripe.test"))).toBe(true));
+
+    await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "stopWaiting", now: untimed })));
+    await waitFor(runtime, Billing.Machine, (b) => b.notice === "PlanActive" && !b.pending);
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Member" && p.tier === "Pro");
+
+    // spec/app/account/change.md, "Story: Change or cancel my plan"
+    const memberPlan = await runtime.runPromise(Plan.Machine.use((m) => m.get()));
+    await runtime.runPromise(Change.Machine.use((m) => m.send({ type: "reviewChange", tier: "Plus", member: true, tierNow: "Pro", revision: memberPlan.revision, authorized: true, elsewhere: false })));
+    await waitFor(runtime, Change.Machine, (c) => c.step === "Quoted" && c.change.showing);
+    await runtime.runPromise(Change.Machine.use((m) => m.send({ type: "confirmChange", now: untimed, authorized: true })));
+    await waitFor(runtime, Change.Machine, (c) => c.notice === "ChangesAtRenewal" && c.step === "Idle");
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Member" && p.tier === "Plus");
+
+    const plusPlan = await runtime.runPromise(Plan.Machine.use((m) => m.get()));
+    await runtime.runPromise(Change.Machine.use((m) => m.send({ type: "askCancel", member: true, ending: false, elsewhere: false })));
+    await runtime.runPromise(Change.Machine.use((m) => m.send({ type: "cancelPlan", revision: plusPlan.revision, authorized: true })));
+    await waitFor(runtime, Change.Machine, (c) => c.notice === "Ending");
+    await waitFor(runtime, Plan.Machine, (p) => p.ending);
+
+    const endingPlan = await runtime.runPromise(Plan.Machine.use((m) => m.get()));
+    await runtime.runPromise(Change.Machine.use((m) => m.send({ type: "keepPlan", member: true, ending: true, revision: endingPlan.revision, authorized: true, elsewhere: false })));
+    await waitFor(runtime, Change.Machine, (c) => c.notice === "Continues");
+    await waitFor(runtime, Plan.Machine, (p) => !p.ending);
+
+    // spec/app/account/codes.md, "Story: Redeem a code"
+    await openAccountTab(heir, "Billing");
+    await submitInput("#account-redeem-code", "gift-50-abc");
+    await waitFor(runtime, Codes.Machine, (c) => c.notice === "Redeemed");
+
+    // spec/app/account/codes.md, "Story: Share or apply a referral"
+    await runtime.runPromise(Codes.Machine.use((m) => m.send({ type: "readReferral", signIn })));
+    await waitFor(runtime, Codes.Machine, (c) => c.referral.status === "Loaded");
+    const shelfSnap = runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot())));
+    expect(shelfSnap.referral?.code).toBe("HEIR-REF");
+
+    await submitInput("#account-referral-code", "FRIEND-2026");
+    await waitFor(runtime, Codes.Machine, (c) => c.notice === "ReferralApplied");
+  });
+
+  it("manages connected Google accounts, narrowing notices, disconnect sync pause, and agent write toggles (spec/app/account/google.md, \"Story: See my Google accounts\")", async () => {
+    const { scene, runtime } = await bootAccount({ signedIn: true });
+    await waitFor(runtime, Google.Machine, (g) => g.list.status === "Loaded" && g.links.length === 1);
+    await waitFor(runtime, Access.Machine, (a) => a.read.status === "Loaded");
+    const signIn = Session.currentSignIn(await runtime.runPromise(Session.Machine.use((m) => m.get())));
+    const firstLink = (await runtime.runPromise(Google.Machine.use((m) => m.get()))).links[0];
+    const firstId = firstLink.id;
+
+    // spec/app/account/access.md, "Story: Decide what the agent may change in Google"
+    scene.agentConsentCalls.length = 0;
+    await runtime.runPromise(Access.Machine.use((m) => m.send({ type: "setAccess", which: "MailChanges", on: true }, From.owner)));
+    await waitFor(runtime, Access.Machine, (a) => Access.shown(a).mail && !Access.shown(a).calendar && !a.saving);
+    await runtime.runPromise(Access.Machine.use((m) => m.send({ type: "setAccess", which: "CalendarEdits", on: true }, From.owner)));
+    await waitFor(runtime, Access.Machine, (a) => Access.shown(a).mail && Access.shown(a).calendar && !a.saving);
+    expect(scene.agentConsentCalls).toEqual([
+      { gmailChanges: true, calendarEdits: false },
+      { gmailChanges: true, calendarEdits: true },
+    ]);
+
+    // spec/app/account/google.md, "Story: Connect a Google account"
+    await runtime.runPromise(Google.Machine.use((m) => m.send({ type: "connect", read: true, modify: false, send: false, signIn, origin: "ByOwner", now: untimed })));
+    await waitFor(runtime, Google.Machine, (g) => g.tab.open);
+    expect(scene.openedExternalUrls.some((u) => u.startsWith("https://accounts.google.com/o/oauth2/v2/auth"))).toBe(true);
+    expect(scene.googleConnectRedirectUrls).toEqual([
+      expect.stringMatching(/^https:\/\/cloud\.heiros\.dev\/heiros\/connect\/return\?state=[A-Za-z0-9_-]{43}$/),
+    ]);
+    const existingGoogle = scene.googleAccounts[0];
+    scene.googleAccounts = [{ ...existingGoogle, grantedCapabilities: ["google.basic_identity", "google.gmail.triage"] }];
+    await runtime.runPromise(Google.Machine.use((m) => m.send({ type: "stopWaiting" })));
+    await waitFor(runtime, Google.Machine, (g) => g.note === "Narrowed" && !Google.maySend(g, firstId));
+
+    // spec/app/account/google.md, "Story: Disconnect a Google account"
+    await runtime.runPromise(Google.Machine.use((m) => m.send({ type: "askDisconnect", account: firstId })));
+    await runtime.runPromise(Google.Machine.use((m) => m.send({ type: "confirmDisconnect" })));
+    await waitFor(runtime, Google.Machine, (g) => g.note === "Disconnected" && g.links.length === 0);
+    expect(scene.disconnectedGrantIds).toEqual(["conn-1"]);
+    const shelfAfter = runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot())));
+    expect(shelfAfter.pausedSyncAccounts).toContain(firstId);
+    expect(shelfAfter.forgottenMailAccounts).toContain(firstId);
+  });
+
+  it("opens Google consent at once, with no confirmation of the owner asked first, when Connect Google is tapped (spec/app/account/google.md, \"Story: Connect a Google account\")", async () => {
+    const { scene, runtime } = await bootAccount({
+      signedIn: true,
+      googleAccounts: [],
+    });
+    await waitFor(runtime, Google.Machine, (g) => g.list.status === "Loaded" && g.links.length === 0);
+    const signIn = Session.currentSignIn(await runtime.runPromise(Session.Machine.use((m) => m.get())));
+
+    await runtime.runPromise(Google.Machine.use((m) => m.send({ type: "connect", read: true, modify: true, send: true, signIn, origin: "ByOwner", now: untimed })));
+    await vi.waitFor(() => {
+      expect(scene.openedExternalUrls).toEqual(["https://accounts.google.com/o/oauth2/v2/auth?state=heir-account-test"]);
+    });
+    expect(scene.googleReauthCalls).toEqual([]);
+    expect(scene.googleConnectRedirectUrls).toEqual([
+      expect.stringMatching(/^https:\/\/cloud\.heiros\.dev\/heiros\/connect\/return\?state=[A-Za-z0-9_-]{43}$/),
+    ]);
+    expect((await runtime.runPromise(Google.Machine.use((m) => m.get()))).tab.open).toBe(true);
+
+    scene.googleAccounts = [{
+      connected: true,
+      identity: { email: "owner@gmail.com" },
+      grantedCapabilities: ["google.basic_identity", "google.gmail.triage", "google.gmail.mailbox", "google.gmail.manage", "google.gmail.send", "google.calendar.read", "google.calendar.write"],
+      connectionId: "conn-new",
+      linkedAt: "2026-11-28T00:00:00Z",
+    }];
+    await seen(false);
+    await seen(true);
+    await waitFor(runtime, Google.Machine, (g) => g.list.status === "Loaded" && g.links.length === 1);
+  });
+
+  it("closes the waiting banner and reports failure when Google connect cannot open (spec/app/account/google.md, \"Story: Connect a Google account\")", async () => {
+    const { scene, runtime } = await bootAccount({
+      signedIn: true,
+      googleAccounts: [],
+    });
+    await waitFor(runtime, Google.Machine, (g) => g.list.status === "Loaded");
+    const signIn = Session.currentSignIn(await runtime.runPromise(Session.Machine.use((m) => m.get())));
+
+    scene.googleConnectStatus = 503;
+    await runtime.runPromise(Google.Machine.use((m) => m.send({ type: "connect", read: true, modify: true, send: true, signIn, origin: "ByOwner", now: untimed })));
+    await waitFor(runtime, Google.Machine, (g) => !g.tab.open && g.note === "Failed" && g.list.status === "Loaded");
+    expect(scene.openedExternalUrls).toEqual([]);
+
+    scene.googleConnectStatus = 200;
+    scene.googleConnectAuthUrl = "https://evil.example/oauth";
+    await runtime.runPromise(Google.Machine.use((m) => m.send({ type: "connect", read: true, modify: true, send: true, signIn, origin: "ByOwner", now: untimed })));
+    await waitFor(runtime, Google.Machine, (g) => !g.tab.open && g.note === "Failed" && g.list.status === "Loaded");
+    expect(scene.openedExternalUrls).toEqual([]);
+
+    scene.googleConnectAuthUrl = "https://accounts.google.com/o/oauth2/v2/auth?state=heir-account-test";
+    scene.openExternalFails = true;
+    await runtime.runPromise(Google.Machine.use((m) => m.send({ type: "connect", read: true, modify: true, send: true, signIn, origin: "ByOwner", now: untimed })));
+    await waitFor(runtime, Google.Machine, (g) => !g.tab.open && g.note === "Failed" && g.list.status === "Loaded");
+    expect(scene.openedExternalUrls).toEqual([]);
+
+    // spec/app/account/google.md, "A readback replaces the accounts, says when one allows less than before, and forgets the mail of every account no longer listed or no longer readable": an account the next readback lists clears the failure
+    scene.googleAccounts = [{
+      connected: true,
+      identity: { email: "owner@gmail.com" },
+      grantedCapabilities: ["google.basic_identity", "google.gmail.triage", "google.gmail.mailbox", "google.gmail.manage", "google.gmail.send"],
+      connectionId: "conn-new",
+      linkedAt: "2026-11-28T00:00:00Z",
+    }];
+    await runtime.runPromise(Google.Machine.use((m) => m.send({ type: "refresh", signIn })));
+    await waitFor(runtime, Google.Machine, (g) => g.list.status === "Loaded" && g.links.length === 1 && g.note === "Quiet");
+  });
+
+  it("explains that connecting Google needs a Heir account while keeping the local model separate, and hides the hint once signed in (spec/app/account/google.md, \"Story: Connect a Google account\")", async () => {
+    const signedOutHint = "Sign in to your Heir account to connect Google for Gmail and Calendar. Your on-device AI model stays separate.";
+    onTestFinished(() => {
+      shownSection.set(undefined);
+    });
+    const { heir, runtime } = await bootAccount({ signedIn: false, googleAccounts: [] });
+    await waitFor(runtime, Session.Machine, (s) => s.known && s.account === 0);
+    await openAccountSheet(heir);
+    await drawn(() => { shownSection.set("google"); });
+    await vi.waitFor(() => {
+      const dialog = document.querySelector('[role="dialog"]')?.textContent ?? "";
+      expect(dialog).toContain(signedOutHint);
+      expect(button("Connect Google")?.disabled).toBe(true);
+    });
+
+    await drawn(() => { shownSection.set("overview"); });
+    await completeEmailOtpSignIn(runtime, "owner@heir.test", "123456");
+    await waitFor(runtime, Session.Machine, (s) => s.known && s.account > 0 && s.work === "Resting");
+    await drawn(() => { shownSection.set("google"); });
+    await vi.waitFor(() => {
+      const dialog = document.querySelector('[role="dialog"]')?.textContent ?? "";
+      expect(dialog).not.toContain(signedOutHint);
+      expect(button("Connect Google")?.disabled).toBe(false);
+    });
+  });
+
+  it("reviews and archives kept records after an agent storage failure and renders Account sheet UI (spec/app/account/records.md, \"Story: Restart after a failure that kept records\")", async () => {
+    const { heir, scene, runtime, advance } = await bootAccount({
+      signedIn: true,
+      agentState: "failed",
+      agentFailure: "storage",
+      retainedRecords: 3,
+      archivedRecords: 3,
+    });
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Review");
+    await waitFor(runtime, Records.Machine, (r) => r.showing && r.review.status === "Loaded" && r.kept === 3);
+
+    const rec = await runtime.runPromise(Records.Machine.use((m) => m.get()));
+    await runtime.runPromise(Records.Machine.use((m) => m.send({ type: "archive", review: rec.review.ticket, reviewing: true, held: false })));
+    await waitFor(runtime, Records.Machine, (r) => r.attempt.outcome === "Confirmed" && !r.showing);
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Up");
+    expect(scene.agentState).toBe("running");
+
+    // spec/app/account/index.md, "Story: Have the agent running"
+    await drawn(() => heir.runtime.runPromise(openAccount("Settings")));
+    await waitFor(heir.runtime, Layers.Machine, (l) => Layers.listed(l, accountLayer));
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Account");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Heir account");
+
+    // spec/app/account/index.md, "Story: Come back after a failure"; spec/app/account/index.md, "After that the owner starts the agent only when asked, from Account or from the assistant's card, and the agent never starts itself"
+    scene.agentStartFailuresLeft = Resident.maxTries;
+    scene.agentState = "failed";
+    scene.emitAgentStatus?.({ available: true, epoch: 1, requestBodyLimit: 1_048_576, state: "failed", failure: "runtime" });
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Down" && r.why === "FoundDead");
+    for (let tries = 0; tries < Resident.maxTries; tries += 1) {
+      await advance(Resident.wait(tries));
+      await waitFor(runtime, Resident.Machine, (r) => r.phase === "Down" && r.why === "StartFailed" && r.tries === tries + 1);
+    }
+    expect(scene.agentStartFailuresLeft).toBe(0);
+    await vi.waitFor(() => expect(button("Start agent")).toBeTruthy());
+    await press("Start agent");
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Up" && r.tries === 0);
+    expect(scene.agentState).toBe("running");
+    await press("Close Account");
+    await waitFor(heir.runtime, Layers.Machine, (l) => !Layers.listed(l, accountLayer));
+  });
+
+  it("admits zero-sign-in local AI mode on startup, persists across restart, and stays safe on cold async runtimes (spec/app/account/provider.md, \"Story: See where my requests go\")", async () => {
+    const storeMap = new Map<string, string>();
+    const persistedStore = Layer.succeed(
+      KeyValueStore.KeyValueStore,
+      KeyValueStore.makeStringOnly({
+        get: (key) => Effect.succeed(storeMap.get(key)),
+        set: (key, value) => Effect.sync(() => { storeMap.set(key, value); }),
+        remove: (key) => Effect.sync(() => { storeMap.delete(key); }),
+        clear: Effect.sync(() => { storeMap.clear(); }),
+        size: Effect.sync(() => storeMap.size),
+        keys: Effect.sync(() => [...storeMap.keys()]),
+      }),
+    );
+    for (const key of [LLM_MODE_KEY, VOICE_MODE_KEY]) storeMap.set(key, "cloud");
+    for (const key of [LLM_MODE_CHOSEN_KEY, VOICE_MODE_CHOSEN_KEY]) storeMap.set(key, "true");
+    const scene = accountScene({ signedIn: false });
+    const platform = Layer.mergeAll(accountPlatform(scene), persistedStore);
+    const { startupRoot, startupHeir, container, reactRoot } = await bootStartupSignIn(platform);
+    const initialRead = await startupRoot.runtime.runPromise(Effect.map(signInShelf, (s) => s.snapshot()));
+    const initialSignInState = await startupRoot.runtime.runPromise(SignIn.Machine.use((m) => m.get()));
+    expect(initialRead.stage).toBe("Required");
+
+    await drawn(async () => {
+      reactRoot.render(
+        <StartupSignInView heir={startupHeir} read={initialRead} state={initialSignInState} />,
+      );
+      await startupRoot.runtime.runPromise(Effect.void);
+    });
+
+    // spec/app/account/signIn.md, "Saving the owner's own key, or continuing without an account, ends a required sign-in, and drops any code on screen"
+    expect(container.textContent).toContain("The language model runs on this phone. Mail, Calendar and Slack need an account.");
+    const localBtn = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent === "Continue without an account");
+    expect(localBtn).toBeDefined();
+    await drawn(async () => {
+      localBtn?.click();
+      await vi.waitFor(async () => {
+        const after = await startupRoot.runtime.runPromise(Effect.map(signInShelf, (s) => s.snapshot()));
+        expect(after.stage).toBe("Admitted");
+        expect(after.accountConfirmed).toBe(false);
+      });
+    });
+    expect(storeMap.get(AI_MODE_KEY)).toBe("local");
+    expect(storeMap.get(LLM_MODE_KEY)).toBe("local");
+    expect(storeMap.get(VOICE_MODE_KEY)).toBe("local");
+    expect(storeMap.get(LOCAL_MODEL_KEY)).toBe(DEFAULT_LOCAL_MODEL_ID);
+    // spec/app/account/session.md, "Signed in to an account whose plan allows AI, a language model or voice the owner never chose runs on Heir Cloud, and one the owner chose stays where they put it": continuing without an account is not the owner's choice of the phone, even over Cloud they chose before signing out, so a later sign-in moves both to Heir Cloud.
+    expect([storeMap.get(LLM_MODE_CHOSEN_KEY), storeMap.get(VOICE_MODE_CHOSEN_KEY)]).toEqual(["false", "false"]);
+
+    const { startupRoot: restartedRoot } = await bootStartupSignIn(platform);
+    const restartedRead = await restartedRoot.runtime.runPromise(Effect.map(signInShelf, (s) => s.snapshot()));
+    expect(restartedRead.stage).toBe("Admitted");
+    expect(restartedRead.accountConfirmed).toBe(false);
+
+    const coldRoot = rooted(Layer.provideMerge(
+      whole(together(Layer.effectDiscard(Effect.promise(() => Promise.resolve())), accountProfile)),
+      platform,
+    ));
+    disposers.push(() => coldRoot.dispose());
+    const coldHeir: Heir = {
+      runtime: coldRoot.runtime as unknown as ManagedRuntime.ManagedRuntime<RootResident, unknown>,
+      over: (layer) => coldRoot.over(layer as never),
+      slot: () => null,
+      back: () => Promise.resolve(undefined),
+      taking: () => undefined,
+      requiresSignIn: false,
+      dispose: coldRoot.dispose,
+    };
+    const coldHost = document.body.appendChild(document.createElement("div"));
+    const coldReactRoot = createRoot(coldHost);
+    disposers.push(async () => {
+      await drawn(() => coldReactRoot.unmount());
+      coldHost.remove();
+    });
+    await drawn(async () => {
+      coldReactRoot.render(<AccountStatus heir={coldHeir} />);
+      await coldRoot.runtime.runPromise(Effect.map(profileShelf, (shelf) => { shelf.publish({ tag: "SignInRequired" }); }));
+    });
+    await vi.waitFor(() => expect(coldHost.textContent).toContain("Signed out"));
+  });
+
+  it("counts down first-run sign-in resend from 60s in milliseconds, unlocks resend after 60s, and expires verification after 10 minutes (spec/app/account/signIn.md, \"Story: Sign in with a code\")", async () => {
+    const startNow = 1_700_000_000_000;
+    const scene = accountScene({ now: startNow, signedIn: false });
+    const { startupRoot, startupHeir, container, reactRoot } = await bootStartupSignIn(accountPlatform(scene));
+    const advance = async (ms: number) => {
+      scene.now += ms;
+      await drawn(() => startupRoot.runtime.runPromise(TestClock.adjust(ms)));
+    };
+
+    await drawn(async () => {
+      reactRoot.render(<LiveFirstRunSignIn heir={startupHeir} />);
+      await startupRoot.runtime.runPromise(Effect.void);
+    });
+
+    let sent = false;
+    await drawn(async () => {
+      sent = await startupRoot.runtime.runPromise(StartupSignIn.use((s) => s.send("email", "owner@heir.test")));
+    });
+    expect(sent).toBe(true);
+    const afterSend = await startupRoot.runtime.runPromise(SignIn.Machine.use((m) => m.get()));
+    expect(afterSend.step).toBe("Code");
+    expect(afterSend.resendAt).toBe(startNow + 60_000);
+    expect(afterSend.expiresAt).toBe(startNow + 600_000);
+
+    const findResendButton = () => Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.startsWith("Resend"));
+    const findVerifyButton = () => Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent === "Verify");
+    await vi.waitFor(async () => {
+      const ticked = await startupRoot.runtime.runPromise(Effect.map(signInClock, (s) => s.snapshot()));
+      expect(ticked).toBe(startNow);
+      const btn = findResendButton();
+      expect(btn?.textContent).toBe("Resend · 60s");
+      expect(btn?.disabled).toBe(true);
+      expect(findVerifyButton()?.disabled).toBe(false);
+    });
+    await drawn(() => startupRoot.runtime.runPromise(Effect.repeat(Effect.yieldNow, { times: 5 })));
+
+    await advance(15_000);
+    await vi.waitFor(() => {
+      const btn = findResendButton();
+      expect(btn?.textContent).toBe("Resend · 45s");
+      expect(btn?.disabled).toBe(true);
+    });
+    expect(await startupRoot.runtime.runPromise(StartupSignIn.use((s) => s.resend()))).toBe(false);
+
+    await advance(45_000);
+    await vi.waitFor(() => {
+      const btn = findResendButton();
+      expect(btn?.textContent).toBe("Resend");
+      expect(btn?.disabled).toBe(false);
+    });
+
+    // spec/app/account/signIn.md, "Another code is asked for on the code step once a minute has passed since the last went out": resend recovers with a fresh code when native rejects with expired before local expiry.
+    scene.signInResendRefusal = "expired";
+    const emailsBeforeEarlyExpiredResend = scene.sentEmails.length;
+    let resent = false;
+    await drawn(async () => {
+      resent = await startupRoot.runtime.runPromise(StartupSignIn.use((s) => s.resend()));
+    });
+    expect(resent).toBe(true);
+    scene.signInResendRefusal = undefined;
+    const afterResend = await startupRoot.runtime.runPromise(SignIn.Machine.use((m) => m.get()));
+    expect(afterResend.attempt).toBe(2);
+    expect(afterResend.resendAt).toBe(startNow + 120_000);
+    expect(scene.sentEmails.length).toBe(emailsBeforeEarlyExpiredResend + 1);
+    await vi.waitFor(() => {
+      expect(findResendButton()?.textContent).toBe("Resend · 60s");
+    });
+    await drawn(() => startupRoot.runtime.runPromise(Effect.repeat(Effect.yieldNow, { times: 5 })));
+
+    await advance(600_000);
+    await vi.waitFor(async () => {
+      const expired = await startupRoot.runtime.runPromise(SignIn.Machine.use((m) => m.get()));
+      expect([expired.spent, expired.trouble, findVerifyButton()?.disabled]).toEqual([true, "CodeSpent", true]);
+    });
+    expect(await startupRoot.runtime.runPromise(StartupSignIn.use((s) => s.verify("123456")))).toBe(false);
+
+    // spec/app/account/signIn.md, "A code whose ten minutes are over is spent": resend after native attempt expiry starts a fresh code.
+    scene.signInResendRefusal = "expired";
+    const emailsBeforeFreshResend = scene.sentEmails.length;
+    let recovered = false;
+    await drawn(async () => {
+      recovered = await startupRoot.runtime.runPromise(StartupSignIn.use((s) => s.resend()));
+    });
+    expect(recovered).toBe(true);
+    const afterRecovered = await startupRoot.runtime.runPromise(SignIn.Machine.use((m) => m.get()));
+    expect([afterRecovered.attempt, afterRecovered.spent, afterRecovered.trouble, scene.sentEmails.length]).toEqual([3, false, "Fine", emailsBeforeFreshResend + 1]);
+    await vi.waitFor(() => {
+      expect(findVerifyButton()?.disabled).toBe(false);
+    });
+
+    // spec/app/account/signIn.md, "Story: Change my mind": Back still leaves Enter code after a resend error even when native cancel returns false.
+    await advance(60_000);
+    scene.signInResendRefusal = "unavailable";
+    scene.signInCancelReturnsFalse = true;
+    await drawn(async () => {
+      await startupRoot.runtime.runPromise(StartupSignIn.use((s) => s.resend()));
+    });
+    await vi.waitFor(async () => {
+      const afterNotResent = await startupRoot.runtime.runPromise(SignIn.Machine.use((m) => m.get()));
+      expect([afterNotResent.step, afterNotResent.trouble, container.textContent?.includes("Couldn’t resend code")]).toEqual(["Code", "NotResent", true]);
+    });
+    const backButton = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent === "Back");
+    expect(backButton).toBeDefined();
+    await drawn(() => { backButton?.click(); });
+    await vi.waitFor(async () => {
+      const afterBack = await startupRoot.runtime.runPromise(SignIn.Machine.use((m) => m.get()));
+      expect([afterBack.step, afterBack.prefill, afterBack.address]).toEqual(["Choose", true, "owner@heir.test"]);
+    });
+  });
+
+  it("exposes 3-way AI mode switcher, Gemma 4 catalog, and Billing review-to-Stripe checkout inside AccountPanel (spec/app/account/billing.md, \"Story: Pay in the browser\")", async () => {
+    const deleted: string[] = [];
+    const localLlm = () => ({
+      status: () => Promise.resolve({
+        deviceRamMb: 8192,
+        freeDiskMb: 12288,
+        models: PINNED_LOCAL_MODELS.map(({ id }) => ({ id, installed: id === DEFAULT_LOCAL_MODEL_ID && deleted.length === 0 })),
+      }),
+      delete: ({ modelId }: { readonly modelId: string }) => {
+        deleted.push(modelId);
+        return Promise.resolve({ ok: true });
+      },
+    });
+    const { heir, scene, runtime } = await bootFreeAccount({ localLlm });
+
+    await openAccountTab(heir, "Model");
+    expect(document.body.textContent).toContain("Language Model");
+    expect(document.body.textContent).toContain("On-Device (Gemma 4)");
+    expect(document.body.textContent).toContain("Voice");
+    expect(document.body.textContent).toContain("On-Device (Paradee)");
+    expect(document.body.textContent).toContain("Gemma 4 E2B IT (Q4_0)");
+    expect(document.body.textContent).toContain("Qwen 3.5 4B (Q4_K_M)");
+
+    // spec/app/account/provider.md, "Story: See where my requests go"
+    await vi.waitFor(() => expect(button("Delete")).toBeDefined());
+    await press("Delete");
+    await pressOnTop("Cancel");
+    await press("Delete");
+    expect(deleted).toEqual([]);
+    await pressOnTop("Delete model");
+    await vi.waitFor(() => expect(button("Delete")).toBeUndefined());
+    expect(deleted).toEqual([DEFAULT_LOCAL_MODEL_ID]);
+
+    const localModeBtn = Array.from(document.querySelectorAll("button")).find((btn) => btn.textContent === "On-Device (Gemma 4)");
+    await drawn(async () => {
+      localModeBtn?.click();
+      await vi.waitFor(() => expect(runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).aiMode).toBe("local"));
+    });
+    expect(runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).voiceMode).toBe("cloud");
+
+    const localVoiceBtn = Array.from(document.querySelectorAll("button")).find((btn) => btn.textContent === "On-Device (Paradee)");
+    await drawn(async () => {
+      localVoiceBtn?.click();
+      await vi.waitFor(() => expect(runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).voiceMode).toBe("local"));
+    });
+    expect(runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).aiMode).toBe("local");
+
+    const cloudVoiceBtn = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-heir-voice-selector] button")).find((btn) => btn.textContent === "Heir Cloud");
+    await drawn(async () => {
+      cloudVoiceBtn?.click();
+      await vi.waitFor(() => expect(runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).voiceMode).toBe("cloud"));
+    });
+    expect(runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).aiMode).toBe("local");
+
+    await selectAccountTab("Billing");
+    expect(document.body.textContent).toContain("On-device AI");
+    expect(document.body.textContent).not.toContain("No active plan (AI off)");
+
+    await waitFor(runtime, Billing.Machine, (b) => b.offers.status === "Loaded");
+    const subscribeBtn = Array.from(document.querySelectorAll("button")).find((btn) => btn.textContent === "Subscribe");
+    expect(subscribeBtn).toBeDefined();
+    expect(subscribeBtn?.disabled).toBe(false);
+    await drawn(async () => {
+      subscribeBtn?.click();
+      await waitFor(runtime, Billing.Machine, (b) => b.review.tag === "PurchaseReview");
+    });
+    const continueStripeBtn = Array.from(document.querySelectorAll("button")).find((btn) => btn.textContent === "Continue to Stripe");
+    expect(continueStripeBtn).toBeDefined();
+    await drawn(async () => {
+      continueStripeBtn?.click();
+      await vi.waitFor(() => expect(scene.openedExternalUrls.some((u) => u.includes("checkout.stripe.test"))).toBe(true));
+    });
+  });
+
+  it("renders the redesigned iOS On-Device control center, lands directly on AI, hides dead AOSP cards, and updates AccountStatus across Apple Intelligence and Metal GGUF states (spec/app/account/provider.md, \"Story: See where my requests go\")", async () => {
+    const attachIosLocalLlm = (options: {
+      readonly activeModelId: string | null;
+      readonly activeEmbeddingModelId: string | null;
+    }): { readonly detach: () => void; readonly unloadCalls: Array<Record<string, unknown>> } => {
+      let currentActiveModelId = options.activeModelId;
+      const unloadCalls: Array<Record<string, unknown>> = [];
+
+      const buildCatalog = () => ({
+        models: [
+          {
+            id: "gemma-4-e2b-it-q4",
+            name: "Gemma 4 E2B IT (Q4_0)",
+            family: "gemma4",
+            role: "chat",
+            sizeBytes: 2_841_481_184,
+            minRamBytes: 6_144 * 1024 * 1024,
+            eligible: true,
+            state: currentActiveModelId === "gemma-4-e2b-it-q4" ? "active" : "not_downloaded",
+            downloadedBytes: currentActiveModelId === "gemma-4-e2b-it-q4" ? 2_841_481_184 : 0,
+            active: currentActiveModelId === "gemma-4-e2b-it-q4",
+            recommended: true,
+            description: "Gemma 4 E2B chat model.",
+          },
+          {
+            id: "qwen3.5-4b-q4",
+            name: "Qwen 3.5 4B (Q4_K_M)",
+            family: "qwen35",
+            role: "chat",
+            sizeBytes: 2_740_937_888,
+            minRamBytes: 6_144 * 1024 * 1024,
+            eligible: true,
+            state: currentActiveModelId === "qwen3.5-4b-q4" ? "active" : "not_downloaded",
+            downloadedBytes: currentActiveModelId === "qwen3.5-4b-q4" ? 2_740_937_888 : 0,
+            active: currentActiveModelId === "qwen3.5-4b-q4",
+            recommended: false,
+            description: "Qwen 3.5 4B chat model.",
+          },
+          {
+            id: "bge-small-en-v1.5-f16",
+            name: "BGE Small EN v1.5 (F16)",
+            family: "bge",
+            role: "embedding",
+            sizeBytes: 67_308_128,
+            minRamBytes: 1_024 * 1024 * 1024,
+            eligible: true,
+            state: options.activeEmbeddingModelId === "bge-small-en-v1.5-f16" ? "active" : "not_downloaded",
+            downloadedBytes: options.activeEmbeddingModelId === "bge-small-en-v1.5-f16" ? 67_308_128 : 0,
+            active: options.activeEmbeddingModelId === "bge-small-en-v1.5-f16",
+            description: "384-d embeddings.",
+          },
+        ],
+        deviceRamBytes: 8 * 1024 * 1024 * 1024,
+        freeDiskBytes: 32 * 1024 * 1024 * 1024,
+        engineAvailable: true,
+        activeModelId: currentActiveModelId,
+        activeEmbeddingModelId: options.activeEmbeddingModelId,
+      });
+      const buildStatus = () => ({
+        engineAvailable: true,
+        activeModelId: currentActiveModelId,
+        activeEmbeddingModelId: options.activeEmbeddingModelId,
+        state: currentActiveModelId ? "ready" : "idle",
+        loadingProgress: currentActiveModelId ? 1 : 0,
+        error: null,
+      });
+
+      const detach = attachIosPlugins(
+        [
+        {
+          name: "ElizaLocalLlm",
+          methods: [
+            { name: "getCatalog", rtype: "promise" },
+            { name: "getStatus", rtype: "promise" },
+            { name: "downloadModel", rtype: "promise" },
+            { name: "cancelDownload", rtype: "promise" },
+            { name: "activateModel", rtype: "promise" },
+            { name: "unloadModel", rtype: "promise" },
+            { name: "unloadEmbedding", rtype: "promise" },
+            { name: "deleteModel", rtype: "promise" },
+            { name: "addListener" },
+            { name: "removeListener" },
+          ],
+        },
+        ],
+        (pluginName, method, payload) => {
+          if (pluginName !== "ElizaLocalLlm") return undefined;
+          if (method === "getCatalog") return Promise.resolve(buildCatalog());
+          if (method === "getStatus") return Promise.resolve(buildStatus());
+          if (method === "unloadModel") {
+            unloadCalls.push(payload);
+            currentActiveModelId = null;
+            return Promise.resolve({ ok: true });
+          }
+          return Promise.resolve({ ok: true });
+        },
+        (pluginName) => (pluginName === "ElizaLocalLlm" ? "ios-local-llm-listener" : undefined),
+      );
+      return { detach, unloadCalls };
+    };
+
+    saveIosAgentHostConfig({ mode: "on-device", remoteUrl: "", hasToken: false });
+    saveIosPairedMacName("");
+
+    {
+      const { heir } = await bootAccount({ signedIn: false });
+      const { detach } = attachIosLocalLlm({ activeModelId: null, activeEmbeddingModelId: null });
+      await onIosAccount(heir, detach, async (statusHost) => {
+        const tabLabels = Array.from(document.querySelectorAll('[role="tab"]')).map((el) => el.textContent);
+        expect(tabLabels).toEqual(["AI", "Account", "Billing", "Google"]);
+
+        await vi.waitFor(() => {
+          expect(statusHost.textContent).toContain("Apple Intelligence");
+          const banner = document.querySelector('[data-testid="ios-active-engine-banner"]');
+          expect(banner?.textContent).toContain("Apple Intelligence · Built-in");
+          expect(document.querySelector('[data-testid="ios-model-apple-intelligence"]')?.textContent).toContain("Built-in · 0 MB · Fast");
+          expect(document.querySelector('[data-testid="ios-model-apple-intelligence"]')?.textContent).toContain("Active");
+          expect(document.querySelector('[data-testid="ios-model-gemma-4-e2b-it-q4"]')?.textContent).toContain("2.65 GB · Recommended");
+          expect(document.querySelector('[data-testid="ios-model-qwen3.5-4b-q4"]')?.textContent).toContain("2.55 GB · Best tools");
+          expect(document.querySelector('[data-testid="ios-embed-bge-small-en-v1.5-f16"]')?.textContent).toContain("Better offline photo & chat search");
+        });
+
+        const pageText = document.body.textContent ?? "";
+        expect(pageText).not.toContain("On-Device (No Sign-In)");
+        expect(pageText).not.toContain("Saved keys");
+        expect(pageText).not.toContain("Cerebras text key");
+        expect(pageText).not.toContain("Unified ElizaOS Agent (iOS)");
+        expect(pageText).not.toContain("Inspect runtime");
+        expect(pageText).not.toContain("TEXT_SMALL & TEXT_LARGE");
+      });
+    }
+
+    {
+      const { heir } = await bootAccount({ signedIn: false });
+      const { detach, unloadCalls } = attachIosLocalLlm({
+        activeModelId: "qwen3.5-4b-q4",
+        activeEmbeddingModelId: "bge-small-en-v1.5-f16",
+      });
+      await onIosAccount(heir, detach, async (statusHost) => {
+        await vi.waitFor(() => {
+          expect(statusHost.textContent).toContain("Qwen 3.5 4B");
+          const banner = document.querySelector('[data-testid="ios-active-engine-banner"]');
+          expect(banner?.textContent).toContain("Qwen 3.5 4B · Local Metal");
+          expect(document.querySelector('[data-testid="ios-embed-bge-small-en-v1.5-f16"]')?.textContent).toContain("Active · 384-d vectors");
+        });
+
+        const appleRow = document.querySelector('[data-testid="ios-model-apple-intelligence"]') as HTMLElement;
+        const useAppleBtn = Array.from(appleRow.querySelectorAll("button")).find((btn) => btn.textContent === "Use");
+        expect(useAppleBtn).toBeDefined();
+        await drawn(() => { useAppleBtn?.click(); });
+        await vi.waitFor(() => {
+          expect(unloadCalls).toHaveLength(1);
+          expect(document.querySelector('[data-testid="ios-active-engine-banner"]')?.textContent).toContain("Apple Intelligence · Built-in");
+          expect(statusHost.textContent).toContain("Apple Intelligence");
+        });
+      });
+    }
+
+    {
+      const { heir } = await bootAccount({ signedIn: false });
+      const { detach } = attachIosLocalLlm({
+        activeModelId: "gemma-4-e2b-it-q4",
+        activeEmbeddingModelId: null,
+      });
+      await onIosAccount(heir, detach, async (statusHost) => {
+        await vi.waitFor(() => {
+          expect(document.querySelector('[data-testid="ios-active-engine-banner"]')?.textContent).toContain("Gemma 4 E2B · Local Metal");
+          expect(statusHost.textContent).toContain("Gemma 4 E2B");
+        });
+      });
+    }
+  });
+
+  it("switches cleanly across iOS API Key, Mac, Cloud modes and collapsible Cartesia Voice without exposing raw URLs, UUIDs, or writing keys to localStorage (spec/app/account/provider.md, \"Story: Use my own key\")", async () => {
+    saveIosAgentHostConfig({ mode: "on-device", remoteUrl: "", hasToken: false });
+    saveIosPairedMacName("");
+
+    const { heir } = await bootAccount({ signedIn: false });
+
+    let llmConfig = {
+      enabled: false,
+      configured: false,
+      provider: "cerebras" as "cerebras" | "openai" | "openrouter" | "anthropic" | "custom",
+      baseUrl: "https://api.cerebras.ai/v1",
+      model: "qwen-3.8-27b",
+      maskedKey: "",
+    };
+    let voiceConfig = {
+      enabled: false,
+      configured: false,
+      provider: "apple" as "cartesia" | "apple",
+      modelId: "sonic-3.5",
+      voiceId: "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4",
+      maskedKey: "",
+    };
+    const savedLlmPayloads: Array<Record<string, unknown>> = [];
+    const testedLlmPayloads: Array<Record<string, unknown>> = [];
+    const savedVoicePayloads: Array<Record<string, unknown>> = [];
+
+    const detach = attachIosPlugins(
+      [
+        localLlmListing,
+        {
+          name: "ElizaDirectLlm",
+          methods: [
+            { name: "getConfig", rtype: "promise" },
+            { name: "saveConfig", rtype: "promise" },
+            { name: "clearConfig", rtype: "promise" },
+            { name: "testConnection", rtype: "promise" },
+          ],
+        },
+        {
+          name: "ElizaDirectVoice",
+          methods: [
+            { name: "getVoiceConfig", rtype: "promise" },
+            { name: "saveVoiceConfig", rtype: "promise" },
+          ],
+        },
+        {
+          name: "ElizaQrScanner",
+          methods: [
+            { name: "isAvailable", rtype: "promise" },
+            { name: "scan", rtype: "promise" },
+          ],
+        },
+      ],
+      (pluginName, method, payload) => {
+        if (pluginName === "ElizaLocalLlm") return uncataloguedLocalLlm(method, "qwen3.5-4b-q4", "bge-small-en-v1.5-f16");
+        if (pluginName === "ElizaDirectLlm") {
+          if (method === "getConfig") return Promise.resolve({ ...llmConfig });
+          if (method === "saveConfig") {
+            savedLlmPayloads.push(payload);
+            const nextApiKey = typeof payload.apiKey === "string" ? payload.apiKey.trim() : "";
+            const clearKey = payload.clearKey === true;
+            const nextConfigured = clearKey ? false : (nextApiKey !== "" ? true : llmConfig.configured);
+            const nextMasked = clearKey
+              ? ""
+              : nextApiKey !== ""
+                ? `${nextApiKey.slice(0, 4)}...${nextApiKey.slice(-4)}`
+                : llmConfig.maskedKey;
+            llmConfig = {
+              enabled: typeof payload.enabled === "boolean" ? payload.enabled : llmConfig.enabled,
+              configured: nextConfigured,
+              provider: (typeof payload.provider === "string" ? payload.provider : llmConfig.provider) as typeof llmConfig.provider,
+              baseUrl: typeof payload.baseUrl === "string" ? payload.baseUrl : llmConfig.baseUrl,
+              model: typeof payload.model === "string" ? payload.model : llmConfig.model,
+              maskedKey: nextMasked,
+            };
+            return Promise.resolve({ ok: true, config: { ...llmConfig } });
+          }
+          if (method === "clearConfig") {
+            llmConfig = { ...llmConfig, enabled: false, configured: false, maskedKey: "" };
+            return Promise.resolve({ ok: true, config: { ...llmConfig } });
+          }
+          if (method === "testConnection") {
+            testedLlmPayloads.push(payload);
+            return Promise.resolve({ ok: true, latencyMs: 64, models: ["qwen-3.8-27b", "gemma-4-31b"] });
+          }
+        }
+        if (pluginName === "ElizaDirectVoice") {
+          if (method === "getVoiceConfig") return Promise.resolve({ ...voiceConfig });
+          if (method === "saveVoiceConfig") {
+            savedVoicePayloads.push(payload);
+            const nextKey = typeof payload.apiKey === "string" ? payload.apiKey.trim() : "";
+            const clearKey = payload.clearKey === true;
+            const nextConfigured = clearKey ? false : (nextKey !== "" ? true : voiceConfig.configured);
+            const nextEnabled = clearKey ? false : (typeof payload.enabled === "boolean" ? payload.enabled : voiceConfig.enabled);
+            voiceConfig = {
+              enabled: nextEnabled,
+              configured: nextConfigured,
+              provider: nextEnabled && nextConfigured ? "cartesia" : "apple",
+              modelId: typeof payload.modelId === "string" && payload.modelId.trim() !== "" ? payload.modelId : voiceConfig.modelId,
+              voiceId: typeof payload.voiceId === "string" && payload.voiceId.trim() !== "" ? payload.voiceId : voiceConfig.voiceId,
+              maskedKey: clearKey ? "" : (nextKey !== "" ? `${nextKey.slice(0, 6)}...${nextKey.slice(-4)}` : voiceConfig.maskedKey),
+            };
+            return Promise.resolve({ ok: true, config: { ...voiceConfig } });
+          }
+        }
+        return undefined;
+      },
+      (pluginName) => (pluginName === "ElizaLocalLlm" || pluginName === "ElizaDirectLlm" ? "ios-direct-listener" : undefined),
+    );
+
+    await onIosAccount(heir, detach, async (statusHost) => {
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-active-engine-banner"]')?.textContent).toContain("Qwen 3.5 4B · Local Metal");
+        expect(document.querySelector('[data-testid="ios-voice-toggle"]')?.getAttribute("aria-expanded")).toBe("false");
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("Apple Voice");
+      });
+      expect(document.querySelector('[data-testid="ios-voice-panel"]')).toBeNull();
+      expect(document.body.textContent).not.toContain("db6b0ed5-d5d3-463d-ae85-518a07d3c2b4");
+
+      const modePicker = document.querySelector('[data-testid="ios-mode-picker"]') as HTMLElement;
+      const apiKeyModeBtn = Array.from(modePicker.querySelectorAll("button")).find((btn) => btn.textContent === "API Key");
+      const macModeBtn = Array.from(modePicker.querySelectorAll("button")).find((btn) => btn.textContent === "Mac");
+      const cloudModeBtn = Array.from(modePicker.querySelectorAll("button")).find((btn) => btn.textContent === "Cloud");
+      expect(apiKeyModeBtn).toBeDefined();
+      expect(macModeBtn).toBeDefined();
+      expect(cloudModeBtn).toBeDefined();
+
+      await drawn(() => { apiKeyModeBtn?.click(); });
+      const directLlmCard = document.querySelector('[data-testid="ios-direct-llm-card"]') as HTMLElement;
+      expect(directLlmCard).not.toBeNull();
+      expect(document.getElementById("ios-direct-llm-base-url")).toBeNull();
+      expect(directLlmCard.textContent).toContain("gpt-oss-120b");
+
+      const llmAdvancedBtn = Array.from(directLlmCard.querySelectorAll("button")).find((btn) => btn.textContent?.includes("Advanced"));
+      await drawn(() => { llmAdvancedBtn?.click(); });
+      expect(document.getElementById("ios-direct-llm-base-url")).not.toBeNull();
+
+      const openAiPreset = Array.from(directLlmCard.querySelectorAll("button")).find((btn) => btn.textContent === "OpenAI");
+      const anthropicPreset = Array.from(directLlmCard.querySelectorAll("button")).find((btn) => btn.textContent === "Anthropic");
+      const cerebrasPreset = Array.from(directLlmCard.querySelectorAll("button")).find((btn) => btn.textContent === "Cerebras");
+      await drawn(() => { openAiPreset?.click(); });
+      expect((document.getElementById("ios-direct-llm-base-url") as HTMLInputElement).value).toBe("https://api.openai.com/v1");
+      expect((document.getElementById("ios-direct-llm-model") as HTMLInputElement).value).toBe("gpt-4o-mini");
+
+      await drawn(() => { anthropicPreset?.click(); });
+      expect((document.getElementById("ios-direct-llm-base-url") as HTMLInputElement).value).toBe("https://api.anthropic.com/v1");
+      expect((document.getElementById("ios-direct-llm-model") as HTMLInputElement).value).toBe("claude-sonnet-4-5");
+
+      await drawn(() => { cerebrasPreset?.click(); });
+      expect((document.getElementById("ios-direct-llm-base-url") as HTMLInputElement).value).toBe("https://api.cerebras.ai/v1");
+      expect((document.getElementById("ios-direct-llm-model") as HTMLInputElement).value).toBe("qwen-3.8-27b");
+
+      await fill("Direct API Key", "csk-test-secret-9999");
+      const saveKeyBtn = Array.from(directLlmCard.querySelectorAll("button")).find((btn) => btn.textContent === "Save & Use");
+      await drawn(() => { saveKeyBtn?.click(); });
+
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-active-engine-banner"]')?.textContent).toContain("Cerebras · qwen-3.8-27b");
+        expect(statusHost.textContent).toContain("Cerebras · qwen-3.8-27b");
+        expect(directLlmCard.textContent).toContain("Saved in Keychain: csk-...9999");
+      });
+      expect(savedLlmPayloads[0]).toMatchObject({
+        enabled: true,
+        provider: "cerebras",
+        baseUrl: "https://api.cerebras.ai/v1",
+        model: "qwen-3.8-27b",
+        apiKey: "csk-test-secret-9999",
+      });
+
+      const testConnBtn = Array.from(directLlmCard.querySelectorAll("button")).find((btn) => btn.textContent === "Test");
+      await drawn(() => { testConnBtn?.click(); });
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-direct-llm-test-status"]')?.textContent).toContain("Verified · 64 ms");
+      });
+      expect(testedLlmPayloads).toHaveLength(1);
+
+      await drawn(() => { macModeBtn?.click(); });
+      const macCard = document.querySelector('[data-testid="ios-mac-pairing-card"]') as HTMLElement;
+      expect(macCard).not.toBeNull();
+      expect(macCard.textContent).toContain("Scan QR Code");
+      expect(document.getElementById("ios-remote-agent-url")).toBeNull();
+      const manualBtn = Array.from(macCard.querySelectorAll("button")).find((btn) => btn.textContent?.includes("Manual setup"));
+      await drawn(() => { manualBtn?.click(); });
+      expect(document.getElementById("ios-remote-agent-url")).not.toBeNull();
+
+      await drawn(() => { cloudModeBtn?.click(); });
+      expect(document.querySelector('[data-testid="ios-cloud-mode-card"]')?.textContent).toContain("Use Heir Cloud");
+
+      const voiceToggle = document.querySelector('[data-testid="ios-voice-toggle"]') as HTMLElement;
+      await drawn(() => { voiceToggle.click(); });
+      const voicePanel = document.querySelector('[data-testid="ios-voice-panel"]') as HTMLElement;
+      expect(voicePanel).not.toBeNull();
+      const voicePicker = voicePanel.querySelector('[data-testid="ios-voice-engine-picker"]') as HTMLElement;
+      const cartesiaBtn = Array.from(voicePicker.querySelectorAll("button")).find((btn) => btn.textContent === "Cartesia");
+      await drawn(() => { cartesiaBtn?.click(); });
+      expect(voicePanel.textContent).toContain("Heir Default");
+      expect(document.getElementById("ios-direct-voice-id")).toBeNull();
+
+      const voiceAdvBtn = Array.from(voicePanel.querySelectorAll("button")).find((btn) => btn.textContent?.includes("Advanced"));
+      await drawn(() => { voiceAdvBtn?.click(); });
+      expect((document.getElementById("ios-direct-voice-id") as HTMLInputElement).value).toBe("db6b0ed5-d5d3-463d-ae85-518a07d3c2b4");
+
+      await fill("Cartesia API Key", "test-dummy-value-12");
+      const sonic36Btn = Array.from(voicePanel.querySelectorAll("button")).find((btn) => btn.textContent === "sonic-3.6");
+      await drawn(() => { sonic36Btn?.click(); });
+      const saveVoiceBtn = Array.from(voicePanel.querySelectorAll("button")).find((btn) => btn.textContent === "Save");
+      await drawn(() => { saveVoiceBtn?.click(); });
+
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("Cartesia · sonic-3.6");
+        expect(voicePanel.textContent).toContain("Saved in Keychain: sk_car...4321");
+      });
+      expect(savedVoicePayloads[0]).toMatchObject({
+        enabled: true,
+        provider: "cartesia",
+        preferredProvider: "cartesia",
+        apiKey: "test-dummy-value-12",
+        modelId: "sonic-3.6",
+        voiceId: "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4",
+      });
+
+      const allLocalStorageValues = Array.from({ length: globalThis.localStorage.length }, (_, idx) => {
+        const key = globalThis.localStorage.key(idx);
+        return key ? (globalThis.localStorage.getItem(key) ?? "") : "";
+      }).join("\n");
+      expect(allLocalStorageValues).not.toContain("csk-test-secret-9999");
+      expect(allLocalStorageValues).not.toContain("test-dummy-value-12");
+
+      const clearVoiceBtn = Array.from(voicePanel.querySelectorAll("button")).find((btn) => btn.textContent === "Clear");
+      await drawn(() => { clearVoiceBtn?.click(); });
+
+      await drawn(() => { apiKeyModeBtn?.click(); });
+      const apiCardAgain = document.querySelector('[data-testid="ios-direct-llm-card"]') as HTMLElement;
+      const clearKeyBtn = Array.from(apiCardAgain.querySelectorAll("button")).find((btn) => btn.textContent === "Clear");
+      await drawn(() => { clearKeyBtn?.click(); });
+
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-active-engine-banner"]')?.textContent).toContain("Qwen 3.5 4B · Local Metal");
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("Apple Voice");
+      });
+    });
+  });
+
+  it("manages iOS 4-way Voice settings across Neural (download, progress, cancel, voice pills, preview, delete), Apple compact hint, Cartesia, and OpenAI TTS (spec/app/account/provider.md, \"Story: Use my own key\")", async () => {
+    saveIosAgentHostConfig({ mode: "on-device", remoteUrl: "", hasToken: false });
+    saveIosPairedMacName("");
+
+    const { heir } = await bootAccount({ signedIn: false });
+
+    let localVoiceProgressListener: ((data: unknown) => void) | undefined;
+    let localVoiceStatus = {
+      available: true,
+      installed: false,
+      downloading: false,
+      progress: 0,
+      statusText: "Not downloaded",
+      activeEngine: "none",
+      activeVoiceId: "af_heart",
+      voices: [
+        { id: "af_heart", label: "Heart (Warm US Female)", downloaded: false, sizeBytes: 522_240 },
+        { id: "af_bella", label: "Bella (Clear US Female)", downloaded: false, sizeBytes: 522_240 },
+        { id: "af_sarah", label: "Sarah (Calm US Female)", downloaded: false, sizeBytes: 522_240 },
+        { id: "af_sky", label: "Sky (Bright US Female)", downloaded: false, sizeBytes: 522_240 },
+        { id: "am_puck", label: "Puck (Natural US Male)", downloaded: false, sizeBytes: 522_240 },
+        { id: "am_michael", label: "Michael (Warm US Male)", downloaded: false, sizeBytes: 522_240 },
+        { id: "am_adam", label: "Adam (Deep US Male)", downloaded: false, sizeBytes: 522_240 },
+      ],
+      sileroVadInstalled: false,
+      totalInstalledBytes: 0,
+      bundleSizeBytes: 169_789_682,
+    };
+    let voiceConfig = {
+      enabled: false,
+      configured: false,
+      provider: "apple" as "auto" | "local_neural" | "apple" | "cartesia" | "openai",
+      preferredProvider: "auto" as "auto" | "local_neural" | "apple" | "cartesia" | "openai",
+      modelId: "sonic-3.5",
+      voiceId: "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4",
+      maskedKey: "",
+      openaiVoice: "coral",
+      openAiVoiceId: "coral",
+      openAiModelId: "gpt-4o-mini-tts",
+      openAiFallbackKeyAvailable: true,
+      activeVoiceQuality: "compact" as "premium" | "enhanced" | "compact",
+      appleVoiceName: "Samantha",
+      sileroVadActive: false,
+      vadEngine: "rms",
+      highFidelityPlayback: true,
+      localNeuralAvailable: true,
+      localNeuralDownloaded: false,
+      localNeuralEngine: "",
+    };
+
+    const downloadedVoiceIds: string[] = [];
+    const selectedVoiceIds: string[] = [];
+    const previewedVoiceIds: string[] = [];
+    let cancelCount = 0;
+    let deleteCount = 0;
+    const savedVoicePayloads: Array<Record<string, unknown>> = [];
+
+    const detach = attachIosPlugins(
+      [
+        localLlmListing,
+        {
+          name: "ElizaDirectLlm",
+          methods: [
+            { name: "getConfig", rtype: "promise" },
+          ],
+        },
+        {
+          name: "ElizaDirectVoice",
+          methods: [
+            { name: "getVoiceConfig", rtype: "promise" },
+            { name: "saveVoiceConfig", rtype: "promise" },
+            { name: "getDirectVoiceConfig", rtype: "promise" },
+            { name: "setDirectVoiceConfig", rtype: "promise" },
+          ],
+        },
+        {
+          name: "HeirLocalVoice",
+          methods: [
+            { name: "getLocalVoiceStatus", rtype: "promise" },
+            { name: "downloadLocalVoice", rtype: "promise" },
+            { name: "cancelLocalVoiceDownload", rtype: "promise" },
+            { name: "selectLocalVoice", rtype: "promise" },
+            { name: "previewLocalVoice", rtype: "promise" },
+            { name: "deleteLocalVoice", rtype: "promise" },
+            { name: "addListener" },
+            { name: "removeListener" },
+          ],
+        },
+      ],
+      (pluginName, method, payload) => {
+        if (pluginName === "ElizaLocalLlm") return uncataloguedLocalLlm(method, null, null);
+        if (pluginName === "ElizaDirectLlm") {
+          return Promise.resolve({
+            enabled: false,
+            configured: false,
+            provider: "openai",
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-4o-mini",
+            maskedKey: "",
+          });
+        }
+        if (pluginName === "HeirLocalVoice") {
+          if (method === "getLocalVoiceStatus") {
+            return Promise.resolve({ ...localVoiceStatus, voices: [...localVoiceStatus.voices] });
+          }
+          if (method === "downloadLocalVoice") {
+            const voiceId = typeof payload.voiceId === "string" ? payload.voiceId : "af_heart";
+            downloadedVoiceIds.push(voiceId);
+            localVoiceStatus = {
+              ...localVoiceStatus,
+              downloading: true,
+              progress: 0.12,
+              statusText: "Downloading Kokoro-82M (12%)...",
+            };
+            return Promise.resolve({ ok: true, started: true, voiceId, status: { ...localVoiceStatus } });
+          }
+          if (method === "cancelLocalVoiceDownload") {
+            cancelCount += 1;
+            localVoiceStatus = {
+              ...localVoiceStatus,
+              downloading: false,
+              progress: 0.12,
+              statusText: "Download paused",
+            };
+            return Promise.resolve({ ok: true, cancelled: true, status: { ...localVoiceStatus } });
+          }
+          if (method === "selectLocalVoice") {
+            const voiceId = typeof payload.voiceId === "string" ? payload.voiceId : "af_heart";
+            selectedVoiceIds.push(voiceId);
+            localVoiceStatus = {
+              ...localVoiceStatus,
+              installed: true,
+              downloading: false,
+              activeEngine: "kokoro",
+              activeVoiceId: voiceId,
+              voices: localVoiceStatus.voices.map((v) => (v.id === voiceId ? { ...v, downloaded: true } : v)),
+            };
+            voiceConfig = {
+              ...voiceConfig,
+              configured: true,
+              provider: "local_neural",
+              preferredProvider: "local_neural",
+              modelId: "kokoro-82m-v1.0",
+              voiceId,
+              sileroVadActive: true,
+              vadEngine: "silero-vad-v5",
+              localNeuralDownloaded: true,
+              localNeuralEngine: "kokoro-82m",
+            };
+            return Promise.resolve({ ok: true, status: { ...localVoiceStatus }, config: { ...voiceConfig } });
+          }
+          if (method === "previewLocalVoice") {
+            const voiceId = typeof payload.voiceId === "string" ? payload.voiceId : "af_heart";
+            previewedVoiceIds.push(voiceId);
+            return Promise.resolve({ ok: true, playbackId: "preview-1", status: { ...localVoiceStatus } });
+          }
+          if (method === "deleteLocalVoice") {
+            deleteCount += 1;
+            localVoiceStatus = {
+              ...localVoiceStatus,
+              installed: false,
+              downloading: false,
+              progress: 0,
+              statusText: "Not downloaded",
+              activeEngine: "none",
+              sileroVadInstalled: false,
+              totalInstalledBytes: 0,
+              voices: localVoiceStatus.voices.map((v) => ({ ...v, downloaded: false })),
+            };
+            voiceConfig = {
+              ...voiceConfig,
+              configured: false,
+              provider: "apple",
+              preferredProvider: "auto",
+              sileroVadActive: false,
+              vadEngine: "rms",
+              localNeuralDownloaded: false,
+              localNeuralEngine: "",
+            };
+            return Promise.resolve({ ok: true, status: { ...localVoiceStatus }, config: { ...voiceConfig } });
+          }
+        }
+        if (pluginName === "ElizaDirectVoice") {
+          if (method === "getVoiceConfig" || method === "getDirectVoiceConfig") {
+            return Promise.resolve({ ...voiceConfig });
+          }
+          if (method === "saveVoiceConfig" || method === "setDirectVoiceConfig") {
+            savedVoicePayloads.push(payload);
+            const clearKey = payload.clearKey === true;
+            const nextKey = typeof payload.apiKey === "string" ? payload.apiKey.trim() : "";
+            const nextPref = (typeof payload.preferredProvider === "string"
+              ? payload.preferredProvider
+              : typeof payload.provider === "string"
+                ? payload.provider
+                : voiceConfig.preferredProvider) as typeof voiceConfig.preferredProvider;
+            const nextEnabled = clearKey ? false : (typeof payload.enabled === "boolean" ? payload.enabled : voiceConfig.enabled);
+            const nextOpenAiVoice = typeof payload.openaiVoice === "string" && payload.openaiVoice.trim() !== ""
+              ? payload.openaiVoice.trim()
+              : (nextPref === "openai" && typeof payload.voiceId === "string" && payload.voiceId.trim() !== ""
+                  ? payload.voiceId.trim()
+                  : voiceConfig.openaiVoice);
+            const nextMasked = clearKey
+              ? ""
+              : nextKey !== ""
+                ? `${nextKey.slice(0, 4)}...${nextKey.slice(-4)}`
+                : voiceConfig.maskedKey;
+            const nextProvider: typeof voiceConfig.provider = nextPref === "apple"
+              ? "apple"
+              : nextPref === "openai" && nextEnabled && (nextKey !== "" || voiceConfig.openAiFallbackKeyAvailable || nextMasked.startsWith("sk-"))
+                ? "openai"
+                : nextPref === "cartesia" && nextEnabled && (nextKey !== "" || (nextMasked !== "" && !nextMasked.startsWith("sk-")))
+                  ? "cartesia"
+                  : nextPref === "local_neural" && localVoiceStatus.installed
+                    ? "local_neural"
+                    : localVoiceStatus.installed
+                      ? "local_neural"
+                      : "apple";
+            voiceConfig = {
+              ...voiceConfig,
+              enabled: nextEnabled,
+              configured: nextProvider === "local_neural" || nextProvider === "openai" || nextProvider === "cartesia",
+              provider: nextProvider,
+              preferredProvider: nextPref,
+              modelId: typeof payload.modelId === "string" && payload.modelId.trim() !== "" ? payload.modelId : voiceConfig.modelId,
+              voiceId: nextProvider === "openai"
+                ? nextOpenAiVoice
+                : typeof payload.voiceId === "string" && payload.voiceId.trim() !== ""
+                  ? payload.voiceId
+                  : voiceConfig.voiceId,
+              maskedKey: nextMasked,
+              openaiVoice: nextOpenAiVoice,
+              openAiVoiceId: nextOpenAiVoice,
+            };
+            return Promise.resolve({ ok: true, config: { ...voiceConfig } });
+          }
+        }
+        return undefined;
+      },
+      (pluginName, args, hear) => {
+        if (pluginName === "HeirLocalVoice" && args?.eventName === "localVoiceDownloadProgress") {
+          localVoiceProgressListener = hear;
+          return "ios-local-voice-progress-listener";
+        }
+        if (pluginName === "ElizaLocalLlm" || pluginName === "ElizaDirectLlm") return "ios-voice-test-listener";
+        return undefined;
+      },
+    );
+
+    await onIosAccount(heir, detach, async () => {
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-voice-toggle"]')?.getAttribute("aria-expanded")).toBe("false");
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("Apple Voice");
+      });
+
+      const voiceToggle = document.querySelector('[data-testid="ios-voice-toggle"]') as HTMLElement;
+      await drawn(() => { voiceToggle.click(); });
+      const voicePanel = document.querySelector('[data-testid="ios-voice-panel"]') as HTMLElement;
+      const picker = voicePanel.querySelector('[data-testid="ios-voice-engine-picker"]') as HTMLElement;
+      const segmentLabels = Array.from(picker.querySelectorAll("button")).map((btn) => btn.textContent);
+      expect(segmentLabels).toEqual(["Neural", "Apple", "Cartesia", "OpenAI"]);
+
+      expect(document.querySelector('[data-testid="ios-voice-apple-panel"]')?.textContent).toContain("Wideband AVSpeechSynthesizer");
+      expect(document.querySelector('[data-testid="ios-voice-apple-compact-tip"]')?.textContent).toContain(
+        "For richer offline speech, use Neural (Local) or install a Premium voice in iOS Settings → Accessibility → Spoken Content.",
+      );
+
+      const neuralTab = Array.from(picker.querySelectorAll("button")).find((btn) => btn.textContent === "Neural");
+      const appleTab = Array.from(picker.querySelectorAll("button")).find((btn) => btn.textContent === "Apple");
+      const openAiTab = Array.from(picker.querySelectorAll("button")).find((btn) => btn.textContent === "OpenAI");
+
+      await drawn(() => { neuralTab?.click(); });
+      expect(document.querySelector('[data-testid="ios-voice-neural-install"]')?.textContent).toContain("Offline · 24 kHz · Zero API key");
+      const downloadBtn = Array.from(voicePanel.querySelectorAll("button")).find((btn) => btn.textContent === "Download Neural Voice");
+      expect(downloadBtn).toBeDefined();
+      await drawn(() => { downloadBtn?.click(); });
+      expect(downloadedVoiceIds).toEqual(["af_heart"]);
+
+      await drawn(() => {
+        localVoiceProgressListener?.({
+          progress: 0.42,
+          percent: 42,
+          statusText: "Downloading Kokoro-82M (42%)...",
+          state: "downloading",
+          phase: "downloading",
+        });
+      });
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-voice-neural-downloading"]')?.textContent).toContain("42%");
+      });
+
+      const cancelDownloadBtn = Array.from(voicePanel.querySelectorAll("button")).find((btn) => btn.textContent === "Cancel");
+      await drawn(() => { cancelDownloadBtn?.click(); });
+      await vi.waitFor(() => {
+        expect(cancelCount).toBe(1);
+        expect(document.querySelector('[data-testid="ios-voice-neural-install"]')).not.toBeNull();
+      });
+
+      const downloadAgainBtn = Array.from(voicePanel.querySelectorAll("button")).find((btn) => btn.textContent === "Download Neural Voice");
+      await drawn(() => { downloadAgainBtn?.click(); });
+      localVoiceStatus = {
+        ...localVoiceStatus,
+        installed: true,
+        downloading: false,
+        progress: 1,
+        statusText: "Ready (Kokoro-82M)",
+        activeEngine: "kokoro",
+        activeVoiceId: "af_heart",
+        sileroVadInstalled: true,
+        totalInstalledBytes: 169_789_682,
+        voices: localVoiceStatus.voices.map((v) => (v.id === "af_heart" ? { ...v, downloaded: true } : v)),
+      };
+      voiceConfig = {
+        ...voiceConfig,
+        configured: true,
+        provider: "local_neural",
+        preferredProvider: "local_neural",
+        modelId: "kokoro-82m-v1.0",
+        voiceId: "af_heart",
+        sileroVadActive: true,
+        vadEngine: "silero-vad-v5",
+        localNeuralDownloaded: true,
+        localNeuralEngine: "kokoro-82m",
+      };
+      await drawn(() => {
+        localVoiceProgressListener?.({
+          progress: 1,
+          percent: 100,
+          statusText: "Ready (Kokoro-82M)",
+          state: "completed",
+          phase: "completed",
+          status: { ...localVoiceStatus },
+          voiceConfig: { ...voiceConfig },
+        });
+      });
+
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("Kokoro Neural · Heart");
+        const installedPanel = document.querySelector('[data-testid="ios-voice-neural-installed"]');
+        expect(installedPanel).not.toBeNull();
+        for (const voiceName of ["Heart", "Bella", "Sarah", "Sky", "Puck", "Michael", "Adam"]) {
+          expect(installedPanel?.textContent).toContain(voiceName);
+        }
+      });
+
+      const bellaBtn = Array.from(voicePanel.querySelectorAll("button")).find((btn) => btn.textContent === "Bella");
+      await drawn(() => { bellaBtn?.click(); });
+      await vi.waitFor(() => {
+        expect(selectedVoiceIds).toContain("af_bella");
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("Kokoro Neural · Bella");
+      });
+
+      const previewBtn = Array.from(voicePanel.querySelectorAll("button")).find((btn) => btn.textContent?.includes("Preview"));
+      await drawn(() => { previewBtn?.click(); });
+      await vi.waitFor(() => {
+        expect(previewedVoiceIds).toContain("af_bella");
+      });
+
+      await drawn(() => { openAiTab?.click(); });
+      const openAiPanel = document.querySelector('[data-testid="ios-voice-openai-panel"]') as HTMLElement;
+      expect(openAiPanel).not.toBeNull();
+      for (const chip of ["coral", "marin", "alloy", "nova"]) {
+        expect(openAiPanel.textContent).toContain(chip);
+      }
+      const openAiKeyInput = document.getElementById("ios-direct-voice-openai-key") as HTMLInputElement;
+      expect(openAiKeyInput.placeholder).toBe("Optional if OpenAI LLM key is saved");
+      expect(openAiPanel.textContent).toContain("Using saved OpenAI LLM key");
+
+      const novaBtn = Array.from(openAiPanel.querySelectorAll("button")).find((btn) => btn.textContent === "nova");
+      await drawn(() => { novaBtn?.click(); });
+      const saveOpenAiBtn = Array.from(openAiPanel.querySelectorAll("button")).find((btn) => btn.textContent === "Save");
+      await drawn(() => { saveOpenAiBtn?.click(); });
+
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("OpenAI · nova");
+      });
+      expect(savedVoicePayloads.at(-1)).toMatchObject({
+        enabled: true,
+        provider: "openai",
+        preferredProvider: "openai",
+        modelId: "gpt-4o-mini-tts",
+        voiceId: "nova",
+        openaiVoice: "nova",
+      });
+
+      await fill("OpenAI Voice API Key", "sk-openai-voice-secret-8888");
+      const marinBtn = Array.from(openAiPanel.querySelectorAll("button")).find((btn) => btn.textContent === "marin");
+      await drawn(() => { marinBtn?.click(); });
+      const saveOpenAiAgainBtn = Array.from(openAiPanel.querySelectorAll("button")).find((btn) => btn.textContent === "Save");
+      await drawn(() => { saveOpenAiAgainBtn?.click(); });
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("OpenAI · marin");
+        expect(openAiPanel.textContent).toContain("Saved in Keychain: sk-o...8888");
+      });
+
+      const allStorage = Array.from({ length: globalThis.localStorage.length }, (_, idx) => {
+        const key = globalThis.localStorage.key(idx);
+        return key ? (globalThis.localStorage.getItem(key) ?? "") : "";
+      }).join("\n");
+      expect(allStorage).not.toContain("sk-openai-voice-secret-8888");
+
+      const clearOpenAiBtn = Array.from(openAiPanel.querySelectorAll("button")).find((btn) => btn.textContent === "Clear");
+      await drawn(() => { clearOpenAiBtn?.click(); });
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("Kokoro Neural · Bella");
+      });
+
+      await drawn(() => { neuralTab?.click(); });
+      const deleteNeuralBtn = voicePanel.querySelector<HTMLButtonElement>('button[aria-label="Delete Neural Voice"]');
+      expect(deleteNeuralBtn).not.toBeNull();
+      await drawn(() => { deleteNeuralBtn?.click(); });
+      await vi.waitFor(() => {
+        expect(deleteCount).toBe(1);
+        expect(document.querySelector('[data-testid="ios-direct-voice-card"]')?.textContent).toContain("Apple Voice");
+        expect(document.querySelector('[data-testid="ios-voice-neural-install"]')).not.toBeNull();
+      });
+
+      await drawn(() => { appleTab?.click(); });
+      expect(document.querySelector('[data-testid="ios-voice-apple-compact-tip"]')).not.toBeNull();
+    }, false);
+  });
+
+  it('settles Google sign-in back to Choose when the native sign-in bridge fails to open (spec/app/account/signIn.md, "Story: Sign in with Google")', async () => {
+    // spec/app/account/signIn.md, "Only the return of the visit that is open is used, and using it closes the visit"
+    const { runtime } = await choosingSignIn({ signedIn: false, googleStartFails: true }, (s) => s.google);
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "chooseGoogle", now: untimed, online: true })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Choose" && !s.tab.open && s.trouble === "NotSignedIn");
+  });
+
+  it('sends no code and signs no one in from a page without the phone\'s sign-in (spec/app/account/signIn.md, "Story: Sign in with a code")', async () => {
+    // spec/app/account/signIn.md, "A send can fail and return to the choice with the address filled in"
+    const { scene, runtime } = await choosingSignIn({ signedIn: false, phoneSignIn: false }, (s) => s.readiness.status !== "Loading" && !s.google && !s.sms);
+    await runtime.runPromise(SignIn.Machine.use((m) => m.send({ type: "sendCode", method: "Email", address: "owner@heir.test", now: untimed, online: true })));
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Choose" && s.trouble === "NotSent" && s.work === "Resting");
+    expect([scene.sentEmails, (await runtime.runPromise(Session.Machine.use((m) => m.get()))).account]).toEqual([[], 0]);
+  });
+
+  it('closes billing visits and surfaces a dismissible notice when Stripe portal, checkout, or external browser fails (spec/app/account/billing.md, "Story: Pay in the browser")', async () => {
+    const { heir, scene, runtime } = await bootFreeAccount();
+    await openAccountTab(heir, "Billing");
+    await waitFor(runtime, Billing.Machine, (b) => b.offers.status === "Loaded");
+    expect(document.body.textContent).toContain("heirOS Family - $19.00/month");
+    expect(document.body.textContent).toContain("Amount ($5 - $1000)");
+    expect(document.body.textContent).not.toContain("\u2014");
+    expect(document.body.textContent).not.toContain("\u2013");
+
+    // spec/app/account/billing.md, "Adding from five to a thousand dollars of funds opens Stripe's page"
+    // spec/app/account/billing.md, "A page the phone could not open in the browser is said so, and ends its visit as coming back does"
+    scene.portalStatus = 503;
+    await submitInput("#account-funds-amount", "25");
+    await waitFor(runtime, Billing.Machine, (b) => !b.visit.open && b.goal === "Fund" && b.notice === "BrowserUnopened");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not open Stripe billing. Try again."));
+    await press("Dismiss");
+    await vi.waitFor(() => expect(document.body.textContent).not.toContain("Could not open Stripe billing. Try again."));
+
+    // spec/app/account/billing.md, "Coming back from the browser, giving up on it, or waiting too long for it, confirms a checkout of this sign-in with Cloud and checks the plan; the return itself changes nothing"
+    const delayedPortal = Promise.withResolvers<void>();
+    scene.holdPortal = delayedPortal.promise;
+    await press("Add funds");
+    await vi.waitFor(() => expect(scene.holdPortal).toBeUndefined());
+    await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "stopWaiting", now: untimed })));
+    scene.portalStatus = 200;
+    await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "payInvoice", now: untimed })));
+    await waitFor(runtime, Billing.Machine, (b) => b.visit.open && b.goal === "Pay");
+    await vi.waitFor(() => expect(scene.openedExternalUrls).toContain("https://billing.stripe.test/portal"));
+    await drawn(() => { delayedPortal.resolve(); });
+    expect(document.body.textContent).not.toContain("Could not open Stripe billing. Try again.");
+    await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "stopWaiting", now: untimed })));
+
+    // spec/app/account/billing.md, "A payment a plan change needs opens Stripe's invoice page"
+    scene.portalStatus = 200;
+    scene.openExternalFails = true;
+    await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "payInvoice", now: untimed })));
+    await waitFor(runtime, Billing.Machine, (b) => !b.visit.open && b.goal === "Pay");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not open Stripe billing. Try again."));
+    await press("Dismiss");
+    await press("Open invoice INV-001");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not open Stripe billing. Try again."));
+    await press("Dismiss");
+
+    // spec/app/account/billing.md, "A start that did not open is told as unavailable or unconfirmed"
+    scene.openExternalFails = false;
+    scene.checkoutStatusCode = 422;
+    const signIn = Session.currentSignIn(await runtime.runPromise(Session.Machine.use((m) => m.get())));
+    await reviewAndChoosePro(runtime, signIn);
+    await waitFor(runtime, Billing.Machine, (b) => !b.visit.open && !b.pending && b.notice === "CheckoutUnavailable");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Checkout unavailable"));
+
+    scene.checkoutStatusCode = 200;
+    scene.checkoutStatus = "expired";
+    await reviewAndChoosePro(runtime, signIn);
+    await waitFor(runtime, Billing.Machine, (b) => !b.visit.open && !b.pending && b.notice === "CheckoutUnavailable");
+    scene.checkoutStatus = "open";
+
+    scene.checkoutStatusCode = 503;
+    await reviewAndChoosePro(runtime, signIn);
+    await waitFor(runtime, Billing.Machine, (b) => !b.visit.open && b.pending && b.notice === "ConfirmUnknown");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Rechecking plan…"));
+    const addFunds = await runtime.runPromise(Effect.exit(Billing.Machine.use((m) => m.send({
+      type: "addFunds", amount: 10, signIn, origin: "ByOwner", elsewhere: false, now: untimed,
+    }))));
+    expect(addFunds._tag).toBe("Failure");
+  });
+
+  it.each(["completed", "embedded"] as const)(`loads invoices and reconciles a %s checkout without opening a browser (spec/app/account/billing.md, "A checkout Cloud already completed closes its visit and waits for the plan read"; spec/app/account/billing.md, "Cloud opens only the current sign-in's exact checkout before its deadline")`, async (checkoutStatus) => {
+    const startNow = 1_700_000_000_000;
+    const { heir, scene, runtime } = await bootAccount({
+      now: startNow,
+      signedIn: true,
+      snapshot: makeSnapshot({ nowMs: startNow, planKey: "free", source: "free", balanceUsdMicros: 0 }),
+      offers: [
+        { key: "plus_monthly", name: "heirOS Family", amountCents: 1900, currency: "usd", interval: "month", allowance: { amountUsd: "25.000000" } },
+        { key: "pro_monthly", name: "heirOS Estate", amountCents: 9900, currency: "usd", interval: "month", allowance: { amountUsd: "90.000000" } },
+      ],
+      checkoutStatus,
+      confirmCheckoutStatus: "open",
+    });
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0);
+    await waitFor(runtime, Plan.Machine, (p) => p.standing === "Unfunded");
+
+    await openAccountTab(heir, "Billing");
+    await waitFor(runtime, Billing.Machine, (b) => b.offers.status === "Loaded");
+    expect(document.body.textContent).toContain("INV-001");
+
+    const signIn = Session.currentSignIn(await runtime.runPromise(Session.Machine.use((m) => m.get())));
+    const planRead = Promise.withResolvers<void>();
+    if (checkoutStatus === "completed") scene.holdSnapshot = planRead.promise;
+    await reviewAndChoosePro(runtime, signIn);
+    if (checkoutStatus === "embedded") {
+      // spec/app/account/billing.md, "A page that did not open is never told as anything but paid by Cloud's answer to its checkout"
+      await waitFor(runtime, Billing.Machine, (b) => !b.visit.open && b.pending && b.checkout.session === "cs_1" && b.confirm.outcome === "Refused" && b.notice === "BrowserUnopened");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Could not open Stripe billing. Try again."));
+      scene.confirmCheckoutStatus = "completed";
+      await runtime.runPromise(Billing.Machine.use((m) => m.send({ type: "checkPayment", now: untimed })));
+      await waitFor(runtime, Billing.Machine, (b) => !b.pending && b.confirm.outcome === "Confirmed" && b.notice === "PlanActive");
+    } else {
+      try {
+        await waitFor(runtime, Billing.Machine, (b) => !b.visit.open && b.unsettled && !b.pending && b.checkout.session === "" && b.notice === "Quiet");
+        expect((await runtime.runPromise(Plan.Machine.use((m) => m.get()))).standing).toBe("Unfunded");
+        const next = await runtime.runPromiseExit(Billing.Machine.use((m) => m.send({ type: "addFunds", amount: 10, signIn, origin: "ByOwner", elsewhere: false, now: untimed })));
+        expect(Exit.isFailure(next)).toBe(true);
+      } finally {
+        planRead.resolve();
+      }
+      await waitFor(runtime, Plan.Machine, (p) => p.standing === "Member" && p.tier === "Pro");
+      await waitFor(runtime, Billing.Machine, (b) => !b.unsettled && b.notice === "Quiet");
+    }
+    expect(scene.openedExternalUrls).toEqual([]);
+  });
+
+  it('disconnects only the Google grant Cloud names, with no confirmation of the owner asked first (spec/app/account/google.md, "Story: Disconnect a Google account")', async () => {
+    const [linked] = accountScene().googleAccounts;
+    const first = await bootAccount({
+      signedIn: true,
+      googleAccounts: [{ ...linked, connectionId: null, identity: { email: "legacy@heir.test" } }, linked],
+    });
+    await waitFor(first.runtime, Google.Machine, (g) => g.list.status === "Loaded" && g.links.length === 2);
+    const [legacy, named] = (await first.runtime.runPromise(Google.Machine.use((m) => m.get()))).links;
+    await first.runtime.runPromise(Google.Machine.use((m) => m.send({ type: "askDisconnect", account: legacy.id })));
+    await first.runtime.runPromise(Google.Machine.use((m) => m.send({ type: "confirmDisconnect" })));
+    await waitFor(first.runtime, Google.Machine, (g) => g.note === "StillConnected" && g.links.length === 2);
+    expect([first.scene.googleReauthCalls, first.scene.disconnectedGrantIds]).toEqual([[], []]);
+
+    await first.runtime.runPromise(Google.Machine.use((m) => m.send({ type: "askDisconnect", account: named.id })));
+    await first.runtime.runPromise(Google.Machine.use((m) => m.send({ type: "confirmDisconnect" })));
+    await waitFor(first.runtime, Google.Machine, (g) => g.note === "Disconnected" && g.links.length === 1);
+    expect([first.scene.googleReauthCalls, first.scene.disconnectedGrantIds]).toEqual([[], ["conn-1"]]);
+  });
+
+  // spec/app/account/provider.md, "Story: See where my requests go"
+  it("tapping the AI tab shows the AI settings without switching provider or asking to switch to Heir Cloud", async () => {
+    const { heir, runtime } = await bootFreeAccount();
+
+    await drawn(() => heir.runtime.runPromise(openAccount("Settings")));
+    await waitFor(heir.runtime, Layers.Machine, (l) => Layers.listed(l, accountLayer));
+
+    const modeBefore = runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).aiMode;
+
+    const aiTab = Array.from(document.querySelectorAll('[role="tab"]')).find((el) => el.textContent === "AI") as HTMLElement | undefined;
+    expect(aiTab).toBeDefined();
+    await drawn(() => {
+      aiTab?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "touch", isPrimary: true }));
+      aiTab?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      aiTab?.click();
+    });
+
+    expect(document.body.textContent).toContain("Language Model");
+    expect(document.body.textContent).toContain("Voice");
+    expect(document.body.textContent).not.toContain("Switch to Heir Cloud?");
+    expect(runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).aiMode).toBe(modeBefore);
+  });
+
+  // spec/app/account/provider.md, "Story: See where my requests go"; spec/app/shell/layers.md, "Story: Keep a sheet or a dialog above the phone"
+  it("scopes AccountSheetFrame title styling to the sheet header so ListGroup headings keep caption styles", async () => {
+    const { heir } = await bootFreeAccount();
+    await openAccountTab(heir, "Model");
+
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.className).toContain("[&>div:first-child>h2]:text-title");
+    expect(dialog?.className).not.toContain("[&_h2]:");
+
+    const headerTitle = dialog?.firstElementChild?.querySelector("h2");
+    expect(headerTitle?.textContent).toBe("Account");
+
+    const groupHeading = Array.from(dialog?.querySelectorAll("h2") ?? []).find((el) => el.textContent === "On-device models");
+    expect(groupHeading).toBeDefined();
+    expect(dialog?.firstElementChild?.contains(groupHeading ?? null)).toBe(false);
+    expect(groupHeading?.className).toContain("text-caption");
+  });
+
+  it("completes interactive email OTP sign-in when native signInSettled fires before verify resolves, and while a read of the phone's sign-in started before it is still unanswered, keeping Resident unheld for subsequent sign-out (spec/app/account/session.md, \"Story: Store a new sign-in\"; spec/app/account/session.md, \"Story: Sign out\"; spec/app/account/session.md, \"Adopting a sign-in made outside Heir never ends what is under way\")", async () => {
+    const { heir, scene, runtime } = await bootAccount({
+      signedIn: false,
+      emitSignInSettledOnVerify: true,
+    });
+    await waitFor(runtime, Session.Machine, (s) => s.known && s.account === 0 && s.work === "Resting");
+    const statusGate = Promise.withResolvers<void>();
+    const stopGate = Promise.withResolvers<void>();
+    scene.holdSignInStatus = statusGate.promise;
+    await seen(false);
+    await seen(true);
+    await vi.waitFor(() => expect(scene.holdSignInStatus).toBeUndefined());
+    await openAccountSheet(heir);
+
+    scene.holdAgentStop = stopGate.promise;
+    await completeEmailOtpSignIn(runtime, "owner@heir.test", "123456");
+    await waitFor(runtime, SignIn.Machine, (s) => s.step === "Closed" && s.ended === "HandedOver");
+    await waitFor(runtime, Session.Machine, (s) => s.work === "Holding" && !s.deferred);
+    statusGate.resolve();
+    await drawn(() => statusGate.promise);
+    stopGate.resolve();
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting" && s.how === "Email");
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Up" && !r.forSignIn);
+    expect((await runtime.runPromise(Session.Machine.use((m) => m.get()))).trouble).toBe("Fine");
+
+    await confirmPanelSignOut();
+    await waitFor(runtime, Session.Machine, (s) => s.account === 0 && s.notice === "SignedOut" && s.work === "Resting");
+    await waitFor(runtime, Resident.Machine, (r) => !r.forSignIn);
+    expect(scene.signOutCalls).toBe(1);
+  });
+
+  it("shows signing-out progress and refreshes AccountStatus and VerifiedProfileSummary after sign-out and sign-in settle, keeping where the owner put the language model (spec/app/account/session.md, \"Story: Sign out\"; spec/app/account/session.md, \"Story: Hold the account signed in\")", async () => {
+    const modes = [LLM_MODE_CHOSEN_KEY, VOICE_MODE_CHOSEN_KEY, LLM_MODE_KEY, AI_MODE_KEY, VOICE_MODE_KEY];
+    onTestFinished(() => { for (const key of modes) localStorage.removeItem(key); });
+    const { heir, scene, runtime, container } = await bootAccount(
+      { signedIn: true, emitSignInSettledOnVerify: true },
+      { liveProfile: true },
+    );
+    const statusText = () => container.querySelector('[data-testid="settings-status"]')?.textContent ?? "";
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Up");
+    await vi.waitFor(() => expect(statusText()).toContain("owner@heir.test"));
+
+    await openAccountSheet(heir);
+
+    const stopGate = Promise.withResolvers<void>();
+    scene.holdAgentStop = stopGate.promise;
+    await confirmPanelSignOut();
+    await waitFor(runtime, Session.Machine, (s) => s.work === "Leaving");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Signing out…"));
+
+    stopGate.resolve();
+    await waitFor(runtime, Session.Machine, (s) => s.account === 0 && s.notice === "SignedOut" && s.work === "Resting");
+    await vi.waitFor(() => {
+      const dialog = document.querySelector('[role="dialog"]')?.textContent ?? "";
+      expect(dialog).toContain("Heir accountSigned out");
+      expect(dialog).not.toContain("owner@heir.test");
+    });
+
+    // spec/app/account/session.md, "Signed in to an account whose plan allows AI, a language model or voice the owner never chose runs on Heir Cloud, and one the owner chose stays where they put it": signed out, the owner puts the language model on the phone in AI settings and leaves the voice to follow it.
+    await selectAccountTab("Model");
+    await press("On-Device (Gemma 4)");
+    await vi.waitFor(() => expect(modes.map((key) => localStorage.getItem(key))).toEqual(["true", "false", "local", "local", null]));
+
+    await press("Close Account");
+    await waitFor(heir.runtime, Layers.Machine, (l) => !Layers.listed(l, accountLayer));
+    await vi.waitFor(() => expect(statusText()).toContain("Signed out"));
+    expect(statusText()).not.toContain("owner@heir.test");
+
+    await openAccountSheet(heir);
+    await completeEmailOtpSignIn(runtime, "owner@heir.test", "123456");
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain("owner@heir.test"));
+    // spec/app/account/session.md, "Signed in to an account whose plan allows AI, a language model or voice the owner never chose runs on Heir Cloud, and one the owner chose stays where they put it": signed in again, the voice the owner never chose moves to Heir Cloud and the language model they put on the phone stays there.
+    await vi.waitFor(() => expect(localStorage.getItem(VOICE_MODE_KEY)).toBe("cloud"));
+    expect([...modes.map((key) => localStorage.getItem(key)), runtime.runSync(AccountShelf.use((s) => Effect.succeed(s.snapshot()))).aiMode])
+      .toEqual(["true", "false", "local", "local", "cloud", "local"]);
+
+    await press("Close Account");
+    await waitFor(heir.runtime, Layers.Machine, (l) => !Layers.listed(l, accountLayer));
+    await vi.waitFor(() => expect(statusText()).toContain("owner@heir.test"));
+  });
+
+  it("reconciles an external phone sign-out and sign-in on resume, with the AI a tool left on the phone moved to Heir Cloud (spec/app/account/session.md, \"Story: Keep my sign-in across a restart\")", async () => {
+    const modes = [LLM_MODE_KEY, AI_MODE_KEY, VOICE_MODE_KEY];
+    localStorage.setItem(AI_MODE_KEY, "local");
+    onTestFinished(() => { for (const key of modes) localStorage.removeItem(key); });
+    const { scene, runtime } = await bootAccount({ signedIn: true });
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    // spec/app/account/session.md, "Signed in to an account whose plan allows AI, a language model or voice the owner never chose runs on Heir Cloud, and one the owner chose stays where they put it": a phone prepared with the AI on it and already signed in runs it on Heir Cloud once its plan is checked.
+    await waitFor(runtime, Plan.Machine, (p) => Plan.aiOn(p));
+    await vi.waitFor(() => expect(modes.map((key) => localStorage.getItem(key))).toEqual(["cloud", "cloud", "cloud"]));
+
+    scene.online = false;
+    await runtime.runPromise(AccountShelf.use((s) => s.setOnline(false)));
+    scene.signedIn = false;
+    await seen(false);
+    await seen(true);
+    await waitFor(runtime, Session.Machine, (s) => s.account === 0 && s.known && s.work === "Resting");
+    expect(scene.signOutCalls).toBe(0);
+
+    scene.online = true;
+    await runtime.runPromise(AccountShelf.use((s) => s.setOnline(true)));
+    scene.signedIn = true;
+    await seen(false);
+    await seen(true);
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    expect(scene.signOutCalls).toBe(0);
+  });
+
+  it("resets Account section to Overview after closing a sheet that viewed Billing (spec/app/settings/index.md, \"Each page links to what another area owns there\")", async () => {
+    const { heir, runtime } = await bootAccount({ signedIn: true });
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+
+    await openAccountTab(heir, "Billing");
+    await vi.waitFor(() => expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe("Billing"));
+
+    await press("Close Account");
+    await waitFor(heir.runtime, Layers.Machine, (l) => !Layers.listed(l, accountLayer));
+
+    await openAccountSheet(heir);
+    await vi.waitFor(() => expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe("Overview"));
+  });
+
+  it("recovers Resident and Binding across Cloud sign-out and sign-in without a credential retry storm, and joins when the phone reports running (spec/app/account/index.md, \"Story: Change what the agent runs on\"; spec/app/account/index.md, \"A down agent that failed or could not start joins immediately when the phone reports it running\")", async () => {
+    const { heir, scene, runtime, advance } = await bootAccount({
+      signedIn: true,
+      requireCredentialForAgent: true,
+    });
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Up");
+    await waitFor(runtime, Binding.Machine, (b) => b.status === "Bound" && b.cloud);
+
+    await openAccountSheet(heir);
+    await confirmPanelSignOut();
+    await waitFor(runtime, Session.Machine, (s) => s.account === 0 && s.notice === "SignedOut" && s.work === "Resting");
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Down" && r.why === "CannotStart" && !r.forSignIn);
+    await waitFor(runtime, Binding.Machine, (b) => b.status === "Unbound" && !b.cloud);
+
+    const startsWhileSignedOut = scene.agentStartCalls;
+    await advance(120_000);
+    expect(scene.agentStartCalls).toBe(startsWhileSignedOut);
+
+    const stopsBeforeSignIn = scene.agentStopCalls;
+    await completeEmailOtpSignIn(runtime, "owner@heir.test", "123456");
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Up" && !r.forSignIn);
+    await waitFor(runtime, Binding.Machine, (b) => b.status === "Bound" && b.cloud);
+    expect(scene.agentStopCalls).toBe(stopsBeforeSignIn);
+
+    scene.agentStartFailuresLeft = Resident.maxTries;
+    scene.agentState = "failed";
+    scene.agentFailure = undefined;
+    scene.emitAgentStatus?.({ available: true, epoch: 50, requestBodyLimit: 1_048_576, state: "failed", failure: "runtime" });
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Down" && r.why === "FoundDead");
+    for (const attempt of [0, 1, 2, 3]) {
+      await advance(Resident.wait(attempt));
+      const expectedTries = attempt + 1;
+      await waitFor(runtime, Resident.Machine, (r) => r.phase === "Down" && r.why === "StartFailed" && r.tries === expectedTries);
+    }
+    const exhausted = await runtime.runPromise(Resident.Machine.use((m) => m.get()));
+    expect(Resident.ownerIsAsked(exhausted)).toBe(true);
+
+    scene.agentState = "running";
+    scene.emitAgentStatus?.({ available: true, epoch: 99, requestBodyLimit: 1_048_576, state: "running" });
+    await waitFor(runtime, Resident.Machine, (r) => r.phase === "Up" && r.tries === 0);
+    await waitFor(runtime, Binding.Machine, (b) => b.status === "Bound" && b.cloud);
+  });
+
+  it("resets native Google agent consent on sign-out and isolates per-account switches across Account A and Account B (spec/app/account/access.md, \"Story: Keep the switches to their sign-in, across a restart and an erase\")", async () => {
+    const { heir, scene, runtime } = await bootAccount({
+      signedIn: true,
+      userId: "user-a",
+      email: "a@heir.test",
+      credentialId: "cred-a",
+    });
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    await waitFor(runtime, Access.Machine, (a) => a.read.status === "Loaded");
+
+    await runtime.runPromise(Access.Machine.use((m) => m.send({ type: "setAccess", which: "MailChanges", on: true }, From.owner)));
+    await waitFor(runtime, Access.Machine, (a) => Access.shown(a).mail && !a.saving);
+    await runtime.runPromise(Access.Machine.use((m) => m.send({ type: "setAccess", which: "CalendarEdits", on: true }, From.owner)));
+    await waitFor(runtime, Access.Machine, (a) => Access.shown(a).mail && Access.shown(a).calendar && !a.saving);
+
+    scene.agentConsentCalls.length = 0;
+    await openAccountSheet(heir);
+    await confirmPanelSignOut();
+    await waitFor(runtime, Session.Machine, (s) => s.account === 0 && s.work === "Resting");
+    expect(scene.agentConsentCalls).toContainEqual({ gmailChanges: false, calendarEdits: false });
+
+    scene.agentConsentCalls.length = 0;
+    scene.userId = "user-b";
+    scene.email = "b@heir.test";
+    scene.credentialId = "cred-b";
+    await completeEmailOtpSignIn(runtime, "b@heir.test", "123456");
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    await waitFor(runtime, Access.Machine, (a) => a.read.status === "Loaded");
+    const accountBAccess = await runtime.runPromise(Access.Machine.use((m) => m.get()));
+    expect(Access.shown(accountBAccess)).toEqual({ mail: false, calendar: false });
+    expect(scene.agentConsentCalls.some((call) => call.gmailChanges || call.calendarEdits)).toBe(false);
+
+    await confirmPanelSignOut();
+    await waitFor(runtime, Session.Machine, (s) => s.account === 0 && s.work === "Resting");
+
+    scene.agentConsentCalls.length = 0;
+    scene.userId = "user-a";
+    scene.email = "a@heir.test";
+    scene.credentialId = "cred-a-2";
+    await completeEmailOtpSignIn(runtime, "a@heir.test", "123456");
+    await waitFor(runtime, Session.Machine, (s) => s.account > 0 && s.known && s.work === "Resting");
+    await waitFor(runtime, Access.Machine, (a) => a.read.status === "Loaded" && Access.shown(a).mail && Access.shown(a).calendar);
+    expect(scene.agentConsentCalls).toContainEqual({ gmailChanges: true, calendarEdits: true });
+  });
+
+  it('does not fetch referrals on fresh boot while signed out or before opening Billing, and loads referrals on demand in Billing when signed in (spec/app/account/codes.md, "Story: Share or apply a referral")', async () => {
+    const signedOut = await bootAccount({ signedIn: false });
+    await waitFor(signedOut.runtime, Session.Machine, (s) => s.known && s.account === 0);
+    const signedOutCodes = await signedOut.runtime.runPromise(Codes.Machine.use((m) => m.get()));
+    expect(signedOutCodes.referral.status).toBe("Idle");
+    await closeAll();
+
+    const { heir, runtime } = await bootAccount({ signedIn: true });
+    await waitFor(runtime, Session.Machine, (s) => s.known && s.account > 0);
+    const beforeBilling = await runtime.runPromise(Codes.Machine.use((m) => m.get()));
+    expect(beforeBilling.referral.status).toBe("Idle");
+
+    await openAccountTab(heir, "Billing");
+    await waitFor(runtime, Codes.Machine, (state) => state.referral.status === "Loaded");
+    expect(runtime.runSync(AccountShelf).snapshot().referral).toMatchObject({ code: "HEIR-REF" });
+  });
+});

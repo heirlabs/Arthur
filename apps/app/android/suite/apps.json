@@ -1,0 +1,668 @@
+{
+  "schemaVersion": 1,
+  "corePackage": "es.heir.phone",
+  "ipcPermission": "es.heir.phone.permission.AGENT_IPC",
+  "apps": [
+    {
+      "id": "core",
+      "view": null,
+      "surface": "overlay",
+      "applicationId": "es.heir.phone",
+      "label": "Heir",
+      "defaultRoles": [
+        "ROLE_HOME",
+        "ROLE_ASSISTANT",
+        "ROLE_DIALER",
+        "ROLE_SMS",
+        "ROLE_CREDENTIAL_MANAGER"
+      ],
+      "intentFilters": [
+        { "action": "android.service.voice.VoiceInteractionService" },
+        { "action": "android.intent.action.ASSIST", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.service.autofill.AutofillService" },
+        { "action": "android.service.notification.NotificationListenerService" }
+      ],
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.RECEIVE_BOOT_COMPLETED",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+        "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.WRITE_SECURE_SETTINGS",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.REQUEST_INSTALL_PACKAGES",
+        "android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION",
+        "android.permission.INSTALL_SELF_UPDATES",
+        "es.heir.phone.sense.permission.LISTENER_CONTROL"
+      ],
+      "allowedAgentRoutePrefixes": ["*"],
+      "allowedCloudRoutePrefixes": ["*"],
+      "allowedSecureStoreSlots": ["*"],
+      "assetsProfile": "core",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.core"
+    },
+    {
+      "id": "phone",
+      "view": "Phone",
+      "surface": "app",
+      "applicationId": "es.heir.phone.phone",
+      "label": "Phone",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.DIAL", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.intent.action.DIAL", "category": "android.intent.category.DEFAULT", "scheme": "tel" }
+      ],
+      "permissions": [
+        "android.permission.CALL_PHONE",
+        "android.permission.READ_PHONE_STATE",
+        "android.permission.READ_PHONE_NUMBERS",
+        "android.permission.READ_CALL_LOG",
+        "android.permission.READ_CONTACTS",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.USE_FULL_SCREEN_INTENT",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
+        "android.permission.READ_PRIVILEGED_PHONE_STATE"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": true,
+      "taskAffinity": "es.heir.phone.phone"
+    },
+    {
+      "id": "messages",
+      "view": "Messages",
+      "surface": "app",
+      "applicationId": "es.heir.phone.messages",
+      "label": "Messages",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.SENDTO", "category": "android.intent.category.DEFAULT", "scheme": "sms" },
+        { "action": "android.intent.action.SENDTO", "category": "android.intent.category.DEFAULT", "scheme": "smsto" },
+        { "action": "android.intent.action.SENDTO", "category": "android.intent.category.DEFAULT", "scheme": "mms" },
+        { "action": "android.intent.action.SENDTO", "category": "android.intent.category.DEFAULT", "scheme": "mmsto" }
+      ],
+      "permissions": [
+        "android.permission.READ_SMS",
+        "android.permission.SEND_SMS",
+        "android.permission.RECEIVE_SMS",
+        "android.permission.RECEIVE_MMS",
+        "android.permission.RECEIVE_WAP_PUSH",
+        "android.permission.READ_CONTACTS",
+        "android.permission.READ_PHONE_STATE",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/messages/reply-draft",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [
+        "sms-draft:v2:*",
+        "sms-outgoing:v2:device"
+      ],
+      "assetsProfile": "thin",
+      "imageOnly": true,
+      "taskAffinity": "es.heir.phone.messages"
+    },
+    {
+      "id": "contacts",
+      "view": "Contacts",
+      "surface": "app",
+      "applicationId": "es.heir.phone.contacts",
+      "label": "Contacts",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "mimeType": "vnd.android.cursor.item/contact" },
+        { "action": "android.intent.action.PICK", "category": "android.intent.category.DEFAULT", "mimeType": "vnd.android.cursor.dir/contact" },
+        { "action": "android.intent.action.INSERT", "category": "android.intent.category.DEFAULT", "mimeType": "vnd.android.cursor.dir/raw_contact" }
+      ],
+      "permissions": [
+        "android.permission.READ_CONTACTS",
+        "android.permission.WRITE_CONTACTS"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": true,
+      "taskAffinity": "es.heir.phone.contacts"
+    },
+    {
+      "id": "browser",
+      "view": "Browser",
+      "surface": "app",
+      "applicationId": "es.heir.phone.browser",
+      "label": "Browser",
+      "defaultRoles": ["ROLE_BROWSER"],
+      "intentFilters": [
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "browsable": true, "scheme": "http" },
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "browsable": true, "scheme": "https" },
+        { "action": "android.intent.action.WEB_SEARCH", "category": "android.intent.category.DEFAULT" }
+      ],
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.browser"
+    },
+    {
+      "id": "inbox",
+      "view": "Inbox",
+      "surface": "app",
+      "applicationId": "es.heir.phone.inbox",
+      "label": "Inbox",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.SENDTO", "category": "android.intent.category.DEFAULT", "scheme": "mailto" },
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "browsable": true, "scheme": "mailto" }
+      ],
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [
+        "/api/v1/user",
+        "/api/v1/eliza/google/status",
+        "/api/v1/eliza/google/accounts",
+        "/api/v1/eliza/google/connect/initiate",
+        "/api/v1/eliza/google/disconnect",
+        "/api/v1/eliza/google/gmail/"
+      ],
+      "allowedSecureStoreSlots": [
+        "inbox-saved-bodies"
+      ],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.inbox"
+    },
+    {
+      "id": "telegram",
+      "view": "Telegram",
+      "surface": "app",
+      "applicationId": "es.heir.phone.telegram",
+      "label": "Telegram",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "browsable": true, "scheme": "tg" }
+      ],
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/messages/reply-draft",
+        "/api/telegram/account/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": ["messaging-sessions:telegram:v2"],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.telegram"
+    },
+    {
+      "id": "slack",
+      "view": "Slack",
+      "surface": "app",
+      "applicationId": "es.heir.phone.slack",
+      "label": "Slack",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "browsable": true, "scheme": "slack" },
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "browsable": true, "scheme": "heiros", "host": "slack", "path": "/oauth/standalone" }
+      ],
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/messages/reply-draft",
+        "/api/slack/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": ["messaging-sessions:slack:v2"],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.slack"
+    },
+    {
+      "id": "calendar",
+      "view": "Calendar",
+      "surface": "app",
+      "applicationId": "es.heir.phone.calendar",
+      "label": "Calendar",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "mimeType": "time/epoch" },
+        { "action": "android.intent.action.INSERT", "category": "android.intent.category.DEFAULT", "mimeType": "vnd.android.cursor.dir/event" }
+      ],
+      "permissions": [
+        "android.permission.READ_CALENDAR",
+        "android.permission.WRITE_CALENDAR",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/lifeops/calendar",
+        "/api/approvals",
+        "/api/notes/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [
+        "/api/v1/user",
+        "/api/v1/eliza/google/status",
+        "/api/v1/eliza/google/accounts",
+        "/api/v1/eliza/google/calendar/"
+      ],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.calendar"
+    },
+    {
+      "id": "clock",
+      "view": "Clock",
+      "surface": "app",
+      "applicationId": "es.heir.phone.clock",
+      "label": "Clock",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.SET_ALARM", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.intent.action.SET_TIMER", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.intent.action.SHOW_ALARMS", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.intent.action.DISMISS_ALARM", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.intent.action.SNOOZE_ALARM", "category": "android.intent.category.DEFAULT" }
+      ],
+      "permissions": [
+        "com.android.alarm.permission.SET_ALARM",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.USE_FULL_SCREEN_INTENT",
+        "android.permission.SCHEDULE_EXACT_ALARM",
+        "android.permission.USE_EXACT_ALARM",
+        "android.permission.WAKE_LOCK",
+        "android.permission.VIBRATE",
+        "android.permission.RECEIVE_BOOT_COMPLETED"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/heir/clock",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.clock"
+    },
+    {
+      "id": "reminders",
+      "view": "Reminders",
+      "surface": "app",
+      "applicationId": "es.heir.phone.reminders",
+      "label": "Reminders",
+      "defaultRoles": [],
+      "intentFilters": [],
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.USE_FULL_SCREEN_INTENT",
+        "android.permission.SCHEDULE_EXACT_ALARM",
+        "android.permission.RECEIVE_BOOT_COMPLETED"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/heir/reminders",
+        "/api/scheduled-tasks",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.reminders"
+    },
+    {
+      "id": "camera",
+      "view": "Camera",
+      "surface": "app",
+      "applicationId": "es.heir.phone.camera",
+      "label": "Camera",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.media.action.IMAGE_CAPTURE", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.media.action.VIDEO_CAPTURE", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.media.action.STILL_IMAGE_CAMERA", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.media.action.STILL_IMAGE_CAMERA_SECURE", "category": "android.intent.category.DEFAULT" }
+      ],
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "ocr",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.camera"
+    },
+    {
+      "id": "photos",
+      "view": "Photos",
+      "surface": "app",
+      "applicationId": "es.heir.phone.photos",
+      "label": "Photos",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "mimeType": "image/*" },
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "mimeType": "video/*" },
+        { "action": "android.intent.action.PICK", "category": "android.intent.category.DEFAULT", "mimeType": "image/*" }
+      ],
+      "permissions": [
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.photos"
+    },
+    {
+      "id": "maps",
+      "view": "Maps",
+      "surface": "app",
+      "applicationId": "es.heir.phone.maps",
+      "label": "Maps",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "browsable": true, "scheme": "geo" },
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "browsable": true, "scheme": "google.navigation" }
+      ],
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_LOCATION",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [
+        "/api/v1/user",
+        "/api/v1/maps/"
+      ],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.maps"
+    },
+    {
+      "id": "notes",
+      "view": "Notes",
+      "surface": "app",
+      "applicationId": "es.heir.phone.notes",
+      "label": "Notes",
+      "defaultRoles": ["ROLE_NOTES"],
+      "intentFilters": [
+        { "action": "android.intent.action.CREATE_NOTE", "category": "android.intent.category.DEFAULT" },
+        { "action": "android.intent.action.SEND", "category": "android.intent.category.DEFAULT", "mimeType": "text/plain" }
+      ],
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/notes/",
+        "/api/heir/notes/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [
+        "notes-draft:*",
+        "notes-folders:*"
+      ],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.notes"
+    },
+    {
+      "id": "files",
+      "view": "Files",
+      "surface": "app",
+      "applicationId": "es.heir.phone.files",
+      "label": "Files",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "android.intent.action.VIEW", "category": "android.intent.category.DEFAULT", "mimeType": "application/pdf" },
+        { "action": "android.intent.action.OPEN_DOCUMENT", "category": "android.intent.category.DEFAULT" }
+      ],
+      "permissions": [
+        "android.permission.MANAGE_EXTERNAL_STORAGE",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.CAMERA"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/notes/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "ocr",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.files"
+    },
+    {
+      "id": "workflows",
+      "view": "Workflows",
+      "surface": "app",
+      "applicationId": "es.heir.phone.workflows",
+      "label": "Workflows",
+      "defaultRoles": [],
+      "intentFilters": [],
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.READ_CALENDAR"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/workflow/",
+        "/api/triggers",
+        "/api/scheduled-tasks",
+        "/api/notifications",
+        "/api/approvals",
+        "/api/notes/",
+        "/api/lifeops/calendar",
+        "/api/heir/reminders",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.workflows"
+    },
+    {
+      "id": "wallet",
+      "view": "Wallet",
+      "surface": "app",
+      "applicationId": "es.heir.phone.wallet",
+      "label": "Wallet",
+      "defaultRoles": [],
+      "intentFilters": [],
+      "permissions": [
+        "android.permission.USE_BIOMETRIC"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/wallet",
+        "/api/approvals",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.wallet"
+    },
+    {
+      "id": "settings",
+      "view": "Settings",
+      "surface": "app",
+      "applicationId": "es.heir.phone.settings",
+      "label": "Heir Settings",
+      "defaultRoles": [],
+      "intentFilters": [
+        { "action": "es.heir.phone.action.SETTINGS", "category": "android.intent.category.DEFAULT" }
+      ],
+      "permissions": [
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.CHANGE_WIFI_STATE",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.READ_CALENDAR",
+        "android.permission.READ_CONTACTS",
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.ACCESS_NOTIFICATION_POLICY",
+        "es.heir.phone.sense.permission.LISTENER_CONTROL"
+      ],
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/approvals",
+        "/api/notifications",
+        "/api/conversations",
+        "/api/agents",
+        "/api/turns/",
+        "/api/lifeops/calendar",
+        "/api/heir/local-llm",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [
+        "/api/v1/user",
+        "/api/v1/referrals",
+        "/api/v1/subscriptions/",
+        "/api/v1/subscription/",
+        "/api/v1/billing/",
+        "/api/v1/eliza/google/"
+      ],
+      "allowedSecureStoreSlots": [],
+      "assetsProfile": "thin",
+      "imageOnly": false,
+      "taskAffinity": "es.heir.phone.settings"
+    }
+  ],
+  "native": [
+    { "id": "native_assistant", "applicationId": "es.heir.phone.native.assistant", "allowedAgentRoutePrefixes": ["/api/health", "/api/status", "/api/conversations", "/api/chat", "/api/heir/control/state", "/api/heir/notifications/status"] },
+    { "id": "native_phone", "applicationId": "es.heir.phone.native.phone", "allowedAgentRoutePrefixes": ["/api/health", "/api/status", "/api/views/phone/lookup"] },
+    { "id": "native_messages", "applicationId": "es.heir.phone.native.messages", "allowedAgentRoutePrefixes": ["/api/health", "/api/status"] },
+    { "id": "native_notes", "applicationId": "es.heir.phone.native.notes", "allowedAgentRoutePrefixes": ["/api/health", "/api/status", "/api/notes/ask"] },
+    { "id": "os_overlay", "applicationId": "es.heir.phone.os.overlay", "allowedAgentRoutePrefixes": ["/api/health", "/api/status", "/api/conversations", "/api/chat", "/api/heir/control/state", "/api/heir/control/stop", "/api/heir/notifications/status"] },
+    { "id": "os_settings", "applicationId": "es.heir.phone.os.settings", "allowedAgentRoutePrefixes": ["/api/health", "/api/status"] }
+  ]
+}

@@ -1,0 +1,103 @@
+// spec/kit/read.md, "Story: Read from outside"
+import { type Launcher, browserLauncher, phoneLauncher } from "./launcher.vibe"
+import { type CarrierSetup, browserCarrierSetup, phoneCarrierSetup } from "./carrier.vibe"
+import { type LauncherUpdates, browserLauncherUpdates, phoneLauncherUpdates } from "./launcherUpdates.vibe"
+import { type SystemSettings, browserSystemSettings, phoneSystemSettings } from "./systemSettings.vibe"
+import { type WiFi, browserWiFi, phoneWiFi } from "./wifi.vibe"
+import { type PhoneCalendar, browserCalendar, phoneCalendar } from "./calendar.vibe"
+import { type PhoneReminders, browserReminders, phoneReminders } from "./reminders.vibe"
+import { type PhoneClockAlerts, browserClockAlerts, phoneClockAlerts } from "./clock-alerts.vibe"
+import { type AgentNoticeTaps, browserAgentNoticeTaps, phoneAgentNoticeTaps } from "./agentNotices.vibe"
+import { type CameraPort, browserCamera, phoneCamera } from "./camera.vibe"
+import { type PhotosPort, browserPhotos, phonePhotos } from "./photos.vibe"
+import { type Files, phoneFiles } from "./files.vibe"
+import { type Location, browserLocation, phoneLocation } from "./location.vibe"
+import { type Calls, browserCalls, phoneCalls } from "./calls.vibe"
+import { type Telephony, browserTelephony, phoneTelephony } from "./telephony.vibe"
+import { type NetworkLocation, browserNetworkLocation, phoneNetworkLocation } from "./networkLocation.vibe"
+import { type VoiceBridge, browserVoiceBridge, phoneVoiceBridge } from "./voice.vibe"
+import { type Documents, phoneDocuments } from "./documents.vibe"
+import { type InboxAttachmentFiles, phoneInboxAttachments } from "./inboxAttachments.vibe"
+import { browserLibrary } from "./library.vibe"
+import { type Navigation, browserNavigation, phoneNavigation } from "./navigation.vibe"
+import { type TabHost, browserTabHost, phoneTabHost } from "./browser.vibe"
+import { type SafariExtension, browserSafariExtension, phoneSafariExtension } from "./safariExtension.vibe"
+import { type PhotoGraph, browserPhotoGraph, phonePhotoGraph } from "./photoGraph.vibe"
+
+export type Plugins =
+  | never
+  | Launcher
+  | SystemSettings
+  | WiFi
+  | CarrierSetup
+  | LauncherUpdates
+  | PhoneCalendar
+  | PhoneReminders
+  | PhoneClockAlerts
+  | AgentNoticeTaps
+  | CameraPort
+  | PhotosPort
+  | Files
+  | Location
+  | Telephony
+  | Calls
+  | NetworkLocation
+  | VoiceBridge
+  | Documents
+  | InboxAttachmentFiles
+  | Navigation
+  | TabHost
+  | SafariExtension
+  | PhotoGraph
+
+export const phonePlugins = Layer.mergeAll(
+  Layer.empty,
+  phoneLauncher,
+  phoneSystemSettings,
+  phoneWiFi,
+  phoneCarrierSetup,
+  phoneLauncherUpdates,
+  phoneCalendar,
+  phoneReminders,
+  phoneClockAlerts,
+  phoneAgentNoticeTaps,
+  phoneFiles,
+  phoneCamera,
+  phonePhotos,
+  phoneLocation,
+  phoneTelephony,
+  phoneCalls,
+  phoneNetworkLocation,
+  phoneVoiceBridge,
+  phoneDocuments,
+  phoneInboxAttachments,
+  phoneNavigation,
+  phoneTabHost,
+  phoneSafariExtension,
+  phonePhotoGraph,
+)
+
+export const browserPlugins = Layer.mergeAll(
+  Layer.empty,
+  browserLauncher,
+  browserSystemSettings,
+  browserWiFi,
+  browserCarrierSetup,
+  browserLauncherUpdates,
+  browserCalendar,
+  browserReminders,
+  browserClockAlerts,
+  browserAgentNoticeTaps,
+  browserLibrary,
+  browserCamera,
+  browserPhotos,
+  browserLocation,
+  browserTelephony,
+  browserCalls,
+  browserNetworkLocation,
+  browserVoiceBridge,
+  browserNavigation,
+  browserTabHost,
+  browserSafariExtension,
+  browserPhotoGraph,
+)

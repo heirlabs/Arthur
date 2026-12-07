@@ -1,0 +1,45 @@
+// spec/agent/index.md, "The launch names Home and every Heir app but Notes and Browser as a view the agent may show, by the id the phone opens it by"; spec/app/photos/index.md, "Switching between Library and Albums lists the new tab afresh and ends the selection"
+import * as Library from "../../gen/app__photos.effect.vibe"
+import * as Viewer from "../../gen/app__photos__viewer.effect.vibe"
+import * as Trash from "../../gen/app__photos__trash.effect.vibe"
+import * as Review from "../../gen/app__photos__agent.effect.vibe"
+import * as Scan from "../../gen/app__files__scan.effect.vibe"
+import { Machine as Shell, showing } from "../../gen/app__shell.effect.vibe"
+import { Device } from "../platform/index.vibe"
+import { From } from "../runtime/index.vibe"
+
+/** Whether the foreground Photos section is free of any screen or review over its grid. */
+export effect function sectionAvailable(current: boolean!! = succeed(true)) {
+  if (!(try current) || !(try (try Device).showing()) || !showing(try (try Shell).get(), "Photos")) return false
+  const library = try (try Library.Machine).get()
+  const viewer = try (try Viewer.Machine).get()
+  const trash = try (try Trash.Machine).get()
+  const review = try (try Review.Machine).get()
+  const scan = try (try Scan.Machine).get()
+  return !library.secure && !library.locked && library.shelf.dialog === "NoDialog" && !library.choosingImage
+    && viewer.open === 0 && !trash.open && review.stage !== "Shown" && !scan.open
+}
+
+/** Show the claimed section on the foreground phone and report whether its read finished. */
+export effect function showTab(tab: Library.Tab, current: boolean!! = succeed(true)) {
+  const photos = try Library.Machine
+  if (!(try current)) return false
+  const visible = try Effect.timeoutOption(
+    Stream.runHead(Stream.filter(photos.changes, (state) => state.visible && state.library.status !== "Idle" && state.library.status !== "Loading")),
+    "10 seconds",
+  )
+  if (Option.isNone(Option.flatten(visible)) || !(try sectionAvailable(current))) return false
+  const state = try photos.get()
+  if (!Library.unlocked(state) || state.library.status !== "Loaded") return false
+  if (Library.tabIsShown(state, tab)) return true
+  const sent = try exit(photos.send({ type: "showTab", tab }, From.agent))
+  if (!Exit.isSuccess(sent)) return false
+  const ticket = sent.value.state.library.ticket
+  const waited = try Effect.timeoutOption(
+    Stream.runHead(Stream.filter(photos.changes, (state) => !state.visible || state.library.ticket !== ticket || state.library.status !== "Loading")),
+    "10 seconds",
+  )
+  const result = Option.flatten(waited)
+  return Option.isSome(result) && result.value.visible && result.value.library.ticket === ticket
+    && result.value.library.status === "Loaded" && Library.tabIsShown(result.value, tab) && (try sectionAvailable(current))
+}

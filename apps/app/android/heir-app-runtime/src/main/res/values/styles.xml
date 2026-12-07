@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="HeirTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">@color/heir_primary</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:statusBarColor">@color/heir_background</item>
+        <item name="android:navigationBarColor">@color/heir_background</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:windowBackground">@color/heir_background</item>
+    </style>
+
+    <style name="HeirTheme.Launch" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/heir_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/heir_launch_mark</item>
+        <item name="postSplashScreenTheme">@style/HeirTheme</item>
+    </style>
+</resources>

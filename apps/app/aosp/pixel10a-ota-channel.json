@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "description": "The one signed HEIR update channel for Pixel 10a (stallion) on Android 17. `pnpm aosp sign` checks the enrolled OTA package certificate (releasekey x509) and AVB public key against the runtime signing keys. Record the known-good release and drill results after physical qualification to enroll the OS updater. HEIR holds signing and update authority; the release owner is accountable for support and rollback. No key material, URL credential or recovery code belongs here.",
+  "channel": "stable",
+  "product": "heir_stallion_phone",
+  "device": "stallion",
+  "authority": "HEIR",
+  "releaseOwner": "Alex Rivera",
+  "decision": "A-06",
+  "otaCertificateSha256": "b35940f556ec9d6f11e2e2c9395aae386295aac7837bc67c6f2c692701723eec",
+  "avbPublicKeySha256": "75867afe932adbcb132d7f8c437255de77bf62815aa995b06daaecaee189314c",
+  "downgradeAllowed": false,
+  "recovery": {
+    "stockFactoryImage": {
+      "filename": "stallion-cp3a.261005.005-factory-d1d25502.zip",
+      "sha256": "d1d2550268de9fd4bfdd4ff0910cc4471fec6ba361506278c25f34f312106675"
+    },
+    "knownGoodRelease": {
+      "buildFingerprint": "UNSET",
+      "otaSha256": "UNSET",
+      "recordFile": "UNSET"
+    }
+  },
+  "drills": {
+    "signedUpdate": "not run",
+    "interruptedUpdate": "not run",
+    "compatibleRollback": "not run",
+    "stockRecovery": "not run"
+  }
+}

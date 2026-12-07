@@ -1,0 +1,1097 @@
+// @vitest-environment happy-dom
+import { telegramMediaMaxBytes, type TelegramChat, type TelegramMediaData, type TelegramMessage } from "@elizaos/plugin-telegram-client";
+import { Effect } from "effect";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Machine as Shell } from "../gen/app__shell.effect.vibe";
+import { mounts } from "../src/areas.ts";
+import { screenShown } from "../src/assistant/screen-control.vibe";
+import { waiting } from "../src/home/waiting.vibe";
+import { MessagingBridge } from "../src/messaging/bridge.vibe";
+import { type TimelineRuntime, useChatScroll } from "../src/messaging/timeline.tsx";
+import { mountsFor } from "../src/surface.ts";
+import { TelegramDesk } from "../src/telegram/desk.vibe";
+import { button, choose, closeAll, drawn, fill, goHome, hardware, later, only, open, openOver, pick, press, pressOnTop, shownText, underAct, until } from "./heir.tsx";
+import { tapNotice } from "./fakes/messaging.ts";
+import { scene } from "./fakes/scene.ts";
+import { fakeWorld } from "./fakes/world.vibe";
+
+underAct();
+afterEach(closeAll);
+
+const chat = (key: string, title: string, patch: Partial<TelegramChat> = {}): TelegramChat => ({
+  chat: key, title, kind: "DirectMessage", unread: 0, mentions: 0, pinned: false, archived: false, muteUntil: 0, canPost: true, readInboxMaxId: 0, ...patch,
+});
+/** The sign-in step's own Back, not the header's. */
+const stepBack = () => drawn(() => {
+  const found = document.querySelector<HTMLButtonElement>('section button[aria-label="Back"]');
+  if (!found) throw new Error("no Back on the sign-in step");
+  found.click();
+});
+const message = (id: number, key: string, text: string, patch: Partial<TelegramMessage> = {}): TelegramMessage => ({
+  id, chat: key, date: 1_700_000_000 + id, text, out: false, mentioned: false, reactions: [], fromName: "Alex", ...patch,
+});
+const signedInWorld = (now: number) => {
+  const world = { ...scene(), phone: true, now };
+  world.telegram.status = {
+    ...world.telegram.status,
+    auth: { ...world.telegram.status.auth, stage: "Authenticated", account: 1, credentialRev: 1 },
+    user: world.telegram.me,
+  };
+  return world;
+};
+
+const openTelegramView = async (world: ReturnType<typeof signedInWorld>, visible: string) => {
+  const opened = await open(world, only("home", "view:Telegram"));
+  await drawn(() => opened.heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+  await vi.waitFor(() => expect(shownText()).toContain(visible));
+  return opened;
+};
+
+describe('Telegram (spec/app/telegram/index.md, "Story: Use my Telegram account on my phone"; spec/app/telegram/index.md, "Story: Sign in to Telegram again now that my agent holds it"; spec/app/telegram/index.md, "Story: Open Telegram from its notice")', () => {
+  it("erases the phone's own session, signs in through the agent with a code and a password, reads, writes, decides the agent's proposal, opens what a notice is about and signs out", async () => {
+    const world = { ...scene(), phone: true, now: 1_700_000_100_000 };
+    world.secrets.set("messaging-sessions:telegram:v2", JSON.stringify("an old session"));
+    world.telegram.password = "hunter2";
+    world.telegram.served = false;
+    world.telegram.chats = [chat("user:2", "Alex", { username: "alex_dev", unread: 2, lastMessage: message(2, "user:2", "Dinner at 7?") }), chat("channel:9", "News", { kind: "BroadcastChannel", canPost: false })];
+    world.telegram.messages.set("user:2", [message(2, "user:2", "Dinner at 7?", { replyTo: 1 }), message(1, "user:2", "Hi!")]);
+    world.telegram.people.push({ id: 5, firstName: "Sam", username: "sam" });
+    const { heir } = await open(world, only("home", "view:Telegram"));
+    const desk = <A,>(work: (one: TelegramDesk.Shape) => Effect.Effect<A>) => drawn(() => heir.runtime.runPromise(Effect.flatMap(TelegramDesk, work)));
+    // spec/app/telegram/index.md, "The phone erases the Telegram session it kept itself, and Telegram asks the owner to sign in through the agent"
+    await vi.waitFor(() => expect(world.secrets.has("messaging-sessions:telegram:v2")).toBe(false));
+
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    // spec/app/telegram/index.md, "Telegram says it is not on the phone while the agent answers that it has no Telegram, instead of waiting for a sign-in"
+    await vi.waitFor(() => expect(shownText()).toContain("Telegram isn’t on this phone yet"));
+    world.telegram.served = true;
+    await desk((one) => one.look());
+    await vi.waitFor(() => expect(shownText()).toContain("Sign in to Telegram"));
+    // spec/app/telegram/index.md, "The chats show only while the agent says the account is signed in, and sign-in shows otherwise"
+    await fill("Phone number", "+15550101234");
+    // spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant's own chat or a review card"
+    expect(screenShown("telegram", 1, false, true)).toBeUndefined();
+    await press("Send code");
+    await vi.waitFor(() => expect(shownText()).toContain("Enter the code"));
+    await fill("Code", "12345");
+    await press("Verify");
+    await vi.waitFor(() => expect(shownText()).toContain("Two-step password"));
+    await fill("Password", "hunter2");
+    await press("Unlock");
+    await vi.waitFor(() => expect(shownText()).toContain("Dinner at 7?"));
+    // spec/app/home/cards.md, "The Telegram and Slack cards show unread and mention counts with up to two preview rows, marked not up to date when stale, and are not drawn when disconnected or with nothing unread"
+    const card = () => heir.runtime.runSync(Effect.map(MessagingBridge, (bridge) => bridge.snapshot().cards.Telegram));
+    await vi.waitFor(() => expect(card()).toEqual({ connected: true, unread: 2, mentions: 0, rows: [{ title: "Alex", detail: "Dinner at 7?" }], current: true }));
+    expect(waiting.snapshot().get("Telegram")).toBe("2 unread");
+
+    // spec/app/telegram/index.md, "A search goes to the agent once typing pauses, and clearing it shows the chats at once"
+    await fill("Search Telegram", "Din");
+    await fill("Search Telegram", "Dinner");
+    await later(heir, 200);
+    expect(world.telegram.searched).toEqual([]);
+    await later(heir, 300);
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Messages"]')?.textContent).toContain("Dinner at 7?"));
+    expect(world.telegram.searched).toEqual(["dinner"]);
+    await fill("Search Telegram", "");
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Messages"]')).toBeNull());
+    expect(world.telegram.searched).toEqual(["dinner"]);
+
+    await press(/^Alex/);
+    await vi.waitFor(() => expect(shownText()).toContain("Hi!"));
+    expect(shownText()).toContain("@alex_dev");
+    expect(document.querySelectorAll("main").length).toBeLessThanOrEqual(1);
+    expect(world.telegram.read).toEqual(["user:2@2"]);
+
+    await press(/Hi!/);
+    await vi.waitFor(() => expect(document.querySelector('[data-message-id="1"]')?.getAttribute("data-highlighted")).toBe("true"));
+    expect(document.activeElement).toBe(document.querySelector('[data-message-id="1"]'));
+    expect(document.querySelector('[data-heir-telegram-conversation] [role="status"]')?.textContent).toBe("Jumped to message from Alex");
+    await later(heir, 1900);
+    expect(document.querySelector('[data-message-id="1"]')?.getAttribute("data-highlighted")).toBeNull();
+
+    const telegramScroller = document.querySelector<HTMLElement>('[role="region"][aria-label="Alex"]');
+    expect(telegramScroller).not.toBeNull();
+    if (telegramScroller) {
+      Object.defineProperty(telegramScroller, "scrollHeight", { configurable: true, value: 1000 });
+      Object.defineProperty(telegramScroller, "clientHeight", { configurable: true, value: 400 });
+      telegramScroller.scrollTop = 0;
+      await drawn(() => telegramScroller.dispatchEvent(new Event("scroll")));
+      expect(telegramScroller.getAttribute("data-away-from-bottom")).toBe("true");
+      await press("Jump to latest");
+      await later(heir, 150);
+      await vi.waitFor(() => expect(telegramScroller.scrollTop).toBe(1000));
+      expect(telegramScroller.getAttribute("data-away-from-bottom")).toBeNull();
+      expect(document.activeElement).toBe(telegramScroller);
+    }
+
+    await fill("Message", "See you there");
+    await press("Send");
+    await vi.waitFor(() => expect(world.telegram.sent.map((one) => [one.chat, one.text])).toEqual([["user:2", "See you there"]]));
+    await vi.waitFor(() => expect(shownText()).toContain("See you there"));
+
+    // spec/app/telegram/index.md, "The open chat is read again when its row in the list names a newer message than the chat shows"
+    const arrived = message(3, "user:2", "Great!");
+    world.telegram.messages.set("user:2", [arrived, ...(world.telegram.messages.get("user:2") ?? [])]);
+    world.telegram.chats = world.telegram.chats.map((one) => one.chat === "user:2" ? { ...one, lastMessage: { ...arrived, id: 2000 } } : one);
+    await desk((one) => one.look());
+    await vi.waitFor(() => expect(shownText()).toContain("Great!"));
+
+    await press("Back to chats");
+    world.telegram.proposal = { id: 1, chat: "user:2", title: "Alex", text: "Running late", revision: 1 };
+    await desk((one) => one.look());
+    await vi.waitFor(() => expect(shownText()).toContain("Running late"));
+    await press("Send");
+    await vi.waitFor(() => expect(world.telegram.sent.at(-1)).toEqual({ chat: "user:2", text: "Running late", key: "proposal:1:1" }));
+
+    // spec/app/telegram/index.md, "A Telegram notice opens its chat while the account is signed in and the list holds the chat; any other opens the chats, above which the agent's proposal waits"
+    await goHome(heir);
+    world.settings.textAsk = { ticket: 1, canReturn: true, returned: [] };
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "admit", image: true, contacts: false }))));
+    await drawn(() => window.dispatchEvent(new CustomEvent("heir-text-ask")));
+    await until(heir, heir.runtime, Shell, (state) => state.textAsk.tag === "TextAskVisit");
+    await drawn(() => tapNotice(world.noticeTaps, "heiros://telegram/chats/channel:9"));
+    await drawn(() => tapNotice(world.noticeTaps, "heiros://telegram/chats/user:2"));
+    expect(world.noticeTaps.pending?.link).toBe("heiros://telegram/chats/user:2");
+    await hardware("back");
+    await until(heir, heir.runtime, Shell, (state) => state.textAsk.tag === "NoTextAsk" && state.trail.at(-1) === "Telegram");
+    await vi.waitFor(() => expect({ chat: shownText().includes("Hi!"), waiting: world.noticeTaps.pending }).toEqual({ chat: true, waiting: undefined }));
+    world.telegram.proposal = { id: 2, chat: "user:2", title: "Alex", text: "Leaving now", revision: 1 };
+    await goHome(heir);
+    tapNotice(world.noticeTaps, "heiros://telegram/proposals/2");
+    await vi.waitFor(() => expect({ proposal: shownText().includes("Leaving now"), chat: shownText().includes("Hi!"), waiting: world.noticeTaps.pending }).toEqual({ proposal: true, chat: false, waiting: undefined }));
+    await press("Decline");
+    await vi.waitFor(() => expect(world.telegram.proposal).toBeUndefined());
+
+    await choose("Telegram options", "Sign out");
+    await pressOnTop("Sign out");
+    await vi.waitFor(() => expect(shownText()).toContain("Sign in to Telegram"));
+    expect(world.telegram.status.auth.stage).toBe("SignedOut");
+  });
+
+  it("uses the right country code and lets the owner retry when a QR code expires", async () => {
+    const world = { ...scene(), phone: true, now: 1_700_000_200_000 };
+    const { heir } = await open(world, only("home", "view:Telegram"));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    await vi.waitFor(() => expect(shownText()).toContain("Sign in to Telegram"));
+    expect(button("Send code")?.disabled).toBe(true);
+    for (const typed of ["---", "+"]) {
+      await fill("Phone number", typed);
+      expect(button("Send code")?.disabled).toBe(true);
+    }
+
+    const sent = async (typed: string, phone: string) => {
+      await fill("Phone number", typed);
+      await press("Send code");
+      await vi.waitFor(() => expect(shownText()).toContain(`Sent to ${phone}`));
+      await stepBack();
+      await vi.waitFor(() => expect(shownText()).toContain("Sign in to Telegram"));
+    };
+    await sent("(555) 010-1234", "+15550101234");
+    await pick(document.querySelector<HTMLElement>("#telegram-country-code"), /United Kingdom/);
+    await sent("07911 123456", "+447911123456");
+    await fill("Phone number", "+49 30 123456");
+    expect(document.querySelector("#telegram-country-code")?.textContent).toContain("DE +49");
+    await sent("+49 30 123456", "+4930123456");
+
+    const qrImage = () => document.querySelector('[role="img"][aria-label="Telegram sign-in QR code"]');
+    const qrProgress = () => document.querySelector('[role="status"][aria-label="Getting a sign-in code"]');
+    const reply = Promise.withResolvers<typeof world.telegram.status>();
+    world.telegram.qrReply = reply.promise;
+    try {
+      await press("Sign in with QR");
+      await vi.waitFor(() => expect(world.telegram.status.auth.work).toBe("PollingQr"));
+      await drawn(() => heir.runtime.runPromise(Effect.flatMap(TelegramDesk, (desk) => desk.look())));
+      expect(qrProgress()).not.toBeNull();
+      expect(button("New code")?.disabled).toBe(true);
+    } finally {
+      const pending = world.telegram.status;
+      delete world.telegram.qrReply;
+      await drawn(() => reply.resolve({ ...pending, auth: { ...pending.auth, work: "Idle", trouble: "ExpiredCode" } }));
+    }
+
+    await vi.waitFor(() => expect(button("New code")?.disabled).toBe(false));
+    expect(qrProgress()).toBeNull();
+    await press("New code");
+    await vi.waitFor(() => expect(qrImage()).not.toBeNull());
+    expect(button("New code")).toBeUndefined();
+  });
+
+  it("clears the New chat input when dismissed without submitting", async () => {
+    const world = signedInWorld(1_700_000_300_000);
+    const { heir } = await open(world, only("home", "view:Telegram"));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    await vi.waitFor(() => expect(shownText()).toContain("No chats"));
+
+    await choose("Telegram options", "New chat");
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>("#telegram-person")).not.toBeNull());
+    await fill("Username or phone number", "@abandoned");
+    expect(document.querySelector<HTMLInputElement>("#telegram-person")?.value).toBe("@abandoned");
+
+    await pressOnTop("Close new chat");
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>("#telegram-person")).toBeNull());
+
+    await choose("Telegram options", "New chat");
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>("#telegram-person")).not.toBeNull());
+    expect(document.querySelector<HTMLInputElement>("#telegram-person")?.value).toBe("");
+  });
+
+  // spec/app/telegram/index.md, "Story: Use my Telegram account on my phone"
+  it("shows waiting proposals inside an open conversation and approves or declines them in place", async () => {
+    const world = signedInWorld(1_700_000_400_000);
+    world.telegram.chats = [chat("user:2", "Alex", { username: "alex_dev", lastMessage: message(1, "user:2", "Hi!") })];
+    world.telegram.messages.set("user:2", [message(1, "user:2", "Hi!")]);
+    const { heir } = await open(world, only("home", "view:Telegram"));
+    const desk = <A,>(work: (one: TelegramDesk.Shape) => Effect.Effect<A>) => drawn(() => heir.runtime.runPromise(Effect.flatMap(TelegramDesk, work)));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    await vi.waitFor(() => expect(shownText()).toContain("Alex"));
+
+    await press(/Alex/);
+    await vi.waitFor(() => expect(document.querySelector("[data-heir-telegram-conversation]")).not.toBeNull());
+    await vi.waitFor(() => expect(shownText()).toContain("Hi!"));
+
+    world.telegram.proposal = { id: 10, chat: "user:2", title: "alexrivera", text: "hello", revision: 1 };
+    await desk((one) => one.look());
+    await vi.waitFor(() => expect(document.querySelector('[data-heir-telegram-conversation] [data-heir-review="telegram-proposal-10"]')).not.toBeNull());
+    expect(shownText()).toContain("alexrivera");
+    expect(shownText()).toContain("hello");
+    await drawn(() => document.querySelector<HTMLButtonElement>('[data-heir-review="telegram-proposal-10"] [data-heir-review-send]')?.click());
+    await vi.waitFor(() => expect(world.telegram.sent.at(-1)).toEqual({ chat: "user:2", text: "hello", key: "proposal:10:1" }));
+    await vi.waitFor(() => expect(document.querySelector('[data-heir-review="telegram-proposal-10"]')).toBeNull());
+    expect(shownText()).toContain("Hi!");
+
+    world.telegram.proposal = { id: 11, chat: "user:2", title: "alexrivera", text: "hold off", revision: 1 };
+    await desk((one) => one.look());
+    await vi.waitFor(() => expect(document.querySelector('[data-heir-telegram-conversation] [data-heir-review="telegram-proposal-11"]')).not.toBeNull());
+    await press("Decline");
+    await vi.waitFor(() => expect(world.telegram.proposal).toBeUndefined());
+    await vi.waitFor(() => expect(document.querySelector('[data-heir-review="telegram-proposal-11"]')).toBeNull());
+    expect(shownText()).toContain("Hi!");
+  });
+
+  // spec/app/telegram/index.md, "Story: Use my Telegram account on my phone"
+  it("snaps chat scroll to the bottom when the log mounts asynchronously and resets when switching chats", async () => {
+    const observed: Element[] = [];
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    let triggerResize: (() => void) | undefined;
+    class FakeResizeObserver {
+      readonly #callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.#callback = callback;
+        triggerResize = () => this.#callback([], this);
+      }
+      observe(target: Element) { observed.push(target); }
+      unobserve(target: Element) {
+        const index = observed.indexOf(target);
+        if (index >= 0) observed.splice(index, 1);
+      }
+      disconnect() { observed.length = 0; }
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+    const runtime: TimelineRuntime = {
+      runFork: (effect) => Effect.runFork(effect),
+    };
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    let scrollHeight = 0;
+    function Harness({ chatKey, loaded }: { readonly chatKey: string; readonly loaded: boolean }) {
+      const { bindScroll } = useChatScroll(runtime, chatKey);
+      return (
+        <div ref={bindScroll} data-test-scroller="">
+          {loaded ? (
+            <>
+              <div role="log">Loaded messages</div>
+              <div data-heir-scroll-sentinel="" />
+            </>
+          ) : (
+            <div>Loading...</div>
+          )}
+        </div>
+      );
+    }
+    try {
+      await drawn(() => root.render(<Harness chatKey="chat-1" loaded={false} />));
+      const scroller = host.querySelector<HTMLElement>("[data-test-scroller]");
+      expect(scroller).not.toBeNull();
+      if (!scroller) return;
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => scrollHeight });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+      expect(scroller.scrollTop).toBe(0);
+
+      scrollHeight = 1200;
+      await drawn(() => root.render(<Harness chatKey="chat-1" loaded={true} />));
+      const log = host.querySelector('[role="log"]');
+      await vi.waitFor(() => {
+        expect(log).not.toBeNull();
+        expect(observed).toContain(log);
+        expect(scroller.scrollTop).toBe(1200);
+      });
+
+      scrollHeight = 1600;
+      triggerResize?.();
+      expect(scroller.scrollTop).toBe(1600);
+
+      scroller.scrollTop = 100;
+      await drawn(() => scroller.dispatchEvent(new Event("scroll")));
+      scrollHeight = 900;
+      await drawn(() => root.render(<Harness chatKey="chat-2" loaded={true} />));
+      await vi.waitFor(() => expect(scroller.scrollTop).toBe(900));
+    } finally {
+      await drawn(() => root.unmount());
+      host.remove();
+      vi.stubGlobal("ResizeObserver", OriginalResizeObserver);
+    }
+  });
+
+  // spec/app/telegram/index.md, "Story: Use my Telegram account on my phone"; spec/app/telegram/index.md, "A Telegram photo belongs to the current sign-in and photo version"
+  it("renders inline message photos and document sheets, skips unsupported or oversized media, and drops stale media across sign-out", async () => {
+    const sampleJpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoOFRIWFhUSFBQXGiEcFxgfGRQUHScdHyIjJSUlFhwpLCgkKyEkJST/2wBDAQYGBgkICREJCREkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCT/wAARCAAQABADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAWEAADAAAAAAAAAAAAAAAAAAAAFWL/xAAVAQEBAAAAAAAAAAAAAAAAAAAFBv/EABURAQEAAAAAAAAAAAAAAAAAAAAT/9oADAMBAAIRAxEAPwClTSE0lymkJpKK4Sb/2Q==";
+    const notesBase64 = btoa("Agenda: ship Telegram media");
+    const pdfBase64 = btoa("%PDF-1.7\n%%EOF\n");
+    const heldPhoto = Promise.withResolvers<TelegramMediaData | undefined>();
+    const world = signedInWorld(1_700_000_500_000);
+    world.telegram.chats = [
+      chat("user:2", "Alex", {
+        unread: 1,
+        lastMessage: message(10, "user:2", "", { media: { kind: "photo", id: "501", mime: "image/jpeg", size: 298, width: 800, height: 600 } }),
+      }),
+    ];
+    world.telegram.messages.set("user:2", [
+      message(14, "user:2", "", { media: { kind: "photo", id: "505", mime: "image/jpeg", size: 298, width: 400, height: 300 } }),
+      message(13, "user:2", "", { media: { kind: "document", id: "504", mime: "application/pdf", size: telegramMediaMaxBytes + 1, name: "huge.pdf" } }),
+      message(12, "user:2", "", { media: { kind: "document", id: "503", mime: "application/x-msdownload", size: 2048, name: "setup.exe" } }),
+      message(11, "user:2", "", { media: { kind: "document", id: "502", mime: "text/plain", size: 27, name: "notes.txt" } }),
+      message(10, "user:2", "Sunset", { media: { kind: "photo", id: "501", mime: "image/jpeg", size: 298, width: 800, height: 600 } }),
+      message(9, "user:2", "", { media: { kind: "document", id: "500", mime: "application/pdf", size: 15, name: "report.pdf" } }),
+    ]);
+    world.telegram.media.set("user:2:10@501", { mime: "image/jpeg", base64: sampleJpeg });
+    world.telegram.media.set("user:2:11@502", { mime: "text/plain", base64: notesBase64, name: "notes.txt" });
+    world.telegram.media.set("user:2:9@500", { mime: "application/pdf", base64: pdfBase64, name: "report.pdf" });
+    world.telegram.media.set("user:2:14@505", heldPhoto.promise);
+
+    const { heir } = await open(world, only("home", "view:Telegram"));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    await vi.waitFor(() => expect(shownText()).toContain("Photo"));
+    const card = heir.runtime.runSync(Effect.map(MessagingBridge, (bridge) => bridge.snapshot().cards.Telegram));
+    expect(card?.rows).toEqual([{ title: "Alex", detail: "Photo" }]);
+
+    await press(/^Alex/);
+    await vi.waitFor(() => {
+      const img = document.querySelector<HTMLImageElement>('img[alt="Photo"]');
+      expect(img?.src).toBe(`data:image/jpeg;base64,${sampleJpeg}`);
+    });
+    expect(shownText()).toContain("Sunset");
+    expect(shownText()).toContain("setup.exe");
+    expect(shownText()).toContain("Unsupported type");
+    expect(shownText()).toContain("huge.pdf");
+    expect(shownText()).toContain("Over 4 MB");
+    expect(world.telegram.mediaReads).not.toContain("user:2:12@503");
+    expect(world.telegram.mediaReads).not.toContain("user:2:13@504");
+
+    await press("Open Photo");
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"] img[alt="Photo"]')).not.toBeNull());
+    await pressOnTop("Close");
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+
+    await press(/notes\.txt/);
+    await vi.waitFor(() => expect(shownText()).toContain("Agenda: ship Telegram media"));
+    expect(world.telegram.mediaReads).toContain("user:2:11@502");
+    await pressOnTop("Close file");
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+
+    await press(/report\.pdf/);
+    await vi.waitFor(() => expect(shownText()).toContain("Ready to save or open with your device viewer."));
+    expect(button("Save copy")).toBeDefined();
+    await pressOnTop("Close file");
+
+    const desk = heir.runtime.runSync(TelegramDesk);
+    expect(desk.media.get().get("user:2:14")?.status).toBe("loading");
+    await drawn(() => heir.runtime.runPromise(desk.signOut()));
+    expect(desk.media.get().size).toBe(0);
+    await drawn(() => heldPhoto.resolve({ mime: "image/jpeg", base64: sampleJpeg }));
+    await later(heir, 50);
+    expect(desk.media.get().size).toBe(0);
+  });
+
+  // spec/app/telegram/index.md, "Story: Use my Telegram account on my phone"; spec/app/telegram/index.md, "A Telegram photo belongs to the current sign-in and photo version"
+  it("opens clickable Telegram chat and group sender profiles, loads group sender PFPs, shows a quiet channel mute footer, and provides 1-tap New chat", async () => {
+    const samplePhoto = {
+      mime: "image/jpeg" as const,
+      base64: "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoOFRIWFhUSFBQXGiEcFxgfGRQUHScdHyIjJSUlFhwpLCgkKyEkJST/2wBDAQYGBgkICREJCREkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCT/wAARCAAQABADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAWEAADAAAAAAAAAAAAAAAAAAAAFWL/xAAVAQEBAAAAAAAAAAAAAAAAAAAFBv/EABURAQEAAAAAAAAAAAAAAAAAAAAT/9oADAMBAAIRAxEAPwClTSE0lymkJpKK4Sb/2Q==",
+    };
+    const world = signedInWorld(1_700_000_600_000);
+    world.telegram.chats = [
+      chat("user:2", "Alex", { username: "alex_dev", photoVersion: "201", lastMessage: message(1, "user:2", "Ping", { out: true }) }),
+      chat("chat:20", "Launch Group", { kind: "GroupChat", lastMessage: message(10, "chat:20", "Ready!", { from: "user:2", fromName: "Alex" }) }),
+      chat("channel:9", "Heir News", { kind: "BroadcastChannel", canPost: false, lastMessage: message(30, "channel:9", "Release live") }),
+    ];
+    world.telegram.messages.set("user:2", [message(1, "user:2", "Ping", { out: true })]);
+    world.telegram.messages.set("chat:20", [
+      message(10, "chat:20", "Ready!", { from: "user:2", fromName: "Alex" }),
+    ]);
+    world.telegram.messages.set("channel:9", [message(30, "channel:9", "Release live", { fromName: "Heir News" })]);
+    world.telegram.photos.set("user:2@201", samplePhoto);
+
+    const { heir } = await open(world, only("home", "view:Telegram"));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    await vi.waitFor(() => expect(shownText()).toContain("Launch Group"));
+
+    expect(shownText()).toContain("You: Ping");
+    expect(shownText()).toContain("Alex: Ready!");
+
+    await press("New chat");
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>("#telegram-person")).not.toBeNull());
+    await pressOnTop("Close new chat");
+
+    await press(/^Heir News/);
+    await vi.waitFor(() => expect(shownText()).toContain("Release live"));
+    expect(shownText()).not.toContain("Read-only channel");
+    expect(document.querySelector("[data-heir-channel-footer]")).not.toBeNull();
+    await press("Mute");
+    await vi.waitFor(() => expect(world.telegram.chats.find((one) => one.chat === "channel:9")?.muteUntil ?? 0).toBeGreaterThan(0));
+    await press("Unmute");
+    await vi.waitFor(() => expect(world.telegram.chats.find((one) => one.chat === "channel:9")?.muteUntil).toBe(0));
+    await press("Back to chats");
+
+    await press(/^Launch Group/);
+    await vi.waitFor(() => expect(shownText()).toContain("Ready!"));
+    await vi.waitFor(() => expect(world.telegram.photoReads).toContain("user:2@201"));
+
+    await press("Open Launch Group profile");
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    expect(shownText()).toContain("Group");
+    await pressOnTop("Close profile");
+
+    await drawn(() => document.querySelector<HTMLElement>('[data-message-id="10"] [data-heir-bubble="incoming"]')?.click());
+    await vi.waitFor(() => expect([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].some((one) => one.textContent === "Copy")).toBe(true));
+    await drawn(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((one) => one.textContent === "Reply")?.click());
+    await vi.waitFor(() => expect(shownText()).toContain("Replying to Alex"));
+    await press("Cancel reply");
+
+    await choose("Chat options", "Search in chat");
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>('input[aria-label="Search in chat"]')).not.toBeNull());
+    await fill("Search in chat", "Ready");
+    await later(heir, 350);
+    await vi.waitFor(() => expect(world.telegram.searched).toContain("ready"));
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Chat search results"]')?.textContent).toContain("Ready!"));
+    await press("Close chat search");
+
+    await press("Open Alex profile");
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    expect(shownText()).toContain("@alex_dev");
+    expect(button("Copy @alex_dev")).toBeDefined();
+    await pressOnTop("Message");
+    await vi.waitFor(() => expect(shownText()).toContain("Ping"));
+    expect(document.querySelector("h1")?.textContent).toBe("Alex");
+  });
+
+  // spec/app/telegram/index.md, "Story: Use my Telegram account on my phone"; spec/app/telegram/index.md, "A Telegram photo belongs to the current sign-in and photo version"
+  it("supports Stage 2 peer profiles with paginated members, own profile editing, forwarding, pinning, and media uploads with real sender metadata", async () => {
+    const sampleJpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoOFRIWFhUSFBQXGiEcFxgfGRQUHScdHyIjJSUlFhwpLCgkKyEkJST/2wBDAQYGBgkICREJCREkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCT/wAARCAAQABADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAWEAADAAAAAAAAAAAAAAAAAAAAFWL/xAAVAQEBAAAAAAAAAAAAAAAAAAAFBv/EABURAQEAAAAAAAAAAAAAAAAAAAAT/9oADAMBAAIRAxEAPwClTSE0lymkJpKK4Sb/2Q==";
+    const jpegBytes = Uint8Array.from(atob(sampleJpeg), (char) => char.charCodeAt(0));
+    const oggBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00]);
+    const samplePhoto = { mime: "image/jpeg" as const, base64: sampleJpeg };
+
+    const world = signedInWorld(1_700_000_700_000);
+    world.telegram.me = { id: 7, firstName: "Nubs", lastName: "Carson", username: "nubs", photoVersion: "700" };
+    world.telegram.meAbout = "Building HEIR";
+    world.telegram.status = { ...world.telegram.status, user: world.telegram.me };
+    world.telegram.chats = [
+      chat("user:7", "Nubs Carson", { pinned: true, lastMessage: message(1, "user:7", "Saved note", { out: true }) }),
+      chat("user:2", "Alex Rivera", { username: "alex_dev", photoVersion: "201", lastMessage: message(2, "user:2", "Hey there") }),
+      chat("chat:20", "Launch Crew", { kind: "GroupChat", lastMessage: message(10, "chat:20", "Deploy window at 4pm", { from: "user:4", fromName: "Maya Lin", fromUsername: "maya_lin", fromPhotoVersion: "401" }) }),
+      chat("chat:21", "Quiet Room", { kind: "Supergroup", lastMessage: message(20, "chat:21", "Updates only") }),
+    ];
+    world.telegram.messages.set("user:2", [message(2, "user:2", "Hey there")]);
+    world.telegram.messages.set("user:5", [message(50, "user:5", "DM with Priya")]);
+    world.telegram.messages.set("chat:20", [
+      message(11, "chat:20", "Confirmed on Pixel 10a", { out: true }),
+      message(10, "chat:20", "Deploy window at 4pm", { from: "user:4", fromName: "Maya Lin", fromUsername: "maya_lin", fromPhotoVersion: "401" }),
+    ]);
+    world.telegram.messages.set("chat:21", [message(20, "chat:21", "Updates only")]);
+    world.telegram.photos.set("user:7@700", samplePhoto);
+    world.telegram.photos.set("user:4@401", samplePhoto);
+    world.telegram.photos.set("user:5@501", samplePhoto);
+
+    const groupMembers: Array<{ id: string; name: string; username: string; photoVersion?: string; role: "creator" | "admin" | "member" }> = Array.from({ length: 52 }, (_, index) => ({
+      id: `user:${100 + index}`,
+      name: index === 0 ? "Priya Shah" : `Member ${index + 1}`,
+      username: index === 0 ? "priya_s" : `member_${index + 1}`,
+      ...(index === 0 ? { photoVersion: "501" } : {}),
+      role: index === 0 ? "creator" : index === 1 ? "admin" : "member",
+    }));
+    groupMembers[0] = { id: "user:5", name: "Priya Shah", username: "priya_s", photoVersion: "501", role: "creator" };
+    world.telegram.profiles.set("chat:20", {
+      chat: "chat:20",
+      kind: "GroupChat",
+      title: "Launch Crew",
+      about: "Core release coordination for Heir OS",
+      memberCount: 52,
+      canViewMembers: true,
+      members: groupMembers,
+    });
+    world.telegram.profiles.set("chat:21", {
+      chat: "chat:21",
+      kind: "Supergroup",
+      title: "Quiet Room",
+      about: "Announcements only",
+      memberCount: 120,
+      canViewMembers: false,
+    });
+    world.telegram.profiles.set("user:4", {
+      chat: "user:4",
+      kind: "DirectMessage",
+      title: "Maya Lin",
+      username: "maya_lin",
+      phone: "+1 555 019 2000",
+      about: "Hardware QA lead",
+      photoVersion: "401",
+      commonChatsCount: 3,
+    });
+
+    const { heir } = await open(world, only("home", "view:Telegram"));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    await vi.waitFor(() => expect(shownText()).toContain("Launch Crew"));
+
+    await press("Edit profile");
+    await vi.waitFor(() => expect(document.querySelector("[data-heir-telegram-me-profile]")).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>("#telegram-me-about")?.value).toBe("Building HEIR"));
+    await fill("First name", "Nubs");
+    await fill("Last name", "Heir");
+    await fill("Bio", "Shipping Telegram Stage 2");
+    await pressOnTop("Remove photo");
+    await pressOnTop("Save profile");
+    await vi.waitFor(() => expect(world.telegram.meProfileUpdates.length).toBe(1));
+    expect(world.telegram.meProfileUpdates[0]).toEqual({
+      lastName: "Heir",
+      about: "Shipping Telegram Stage 2",
+      clearPhoto: true,
+    });
+    await vi.waitFor(() => expect(document.querySelector("[data-heir-telegram-me-profile]")).toBeNull());
+
+    await press(/^Launch Crew/);
+    await vi.waitFor(() => expect(shownText()).toContain("Deploy window at 4pm"));
+    await vi.waitFor(() => expect(world.telegram.photoReads).toContain("user:4@401"));
+
+    await press("Open Maya Lin profile");
+    await vi.waitFor(() => expect(shownText()).toContain("Hardware QA lead"));
+    expect(shownText()).toContain("@maya_lin");
+    expect(shownText()).toContain("+1 555 019 2000");
+    expect(shownText()).toContain("3 groups in common");
+    await pressOnTop("Close profile");
+
+    await press("Open Launch Crew profile");
+    await vi.waitFor(() => expect(shownText()).toContain("Core release coordination for Heir OS"));
+    expect(shownText()).toContain("Priya Shah");
+    expect(shownText()).toContain("Owner");
+    expect(shownText()).toContain("Load more members");
+    await pressOnTop("Load more members");
+    await vi.waitFor(() => expect(shownText()).toContain("Member 52"));
+
+    await drawn(() => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((one) => /Priya Shah/.test(one.textContent ?? ""))?.click());
+    await vi.waitFor(() => expect(shownText()).toContain("DM with Priya"));
+    await press("Back to chats");
+
+    await press(/^Quiet Room/);
+    await vi.waitFor(() => expect(shownText()).toContain("Updates only"));
+    await press("Open Quiet Room profile");
+    await vi.waitFor(() => expect(shownText()).toContain("Member list isn't visible for this chat."));
+    await pressOnTop("Close profile");
+    await press("Back to chats");
+
+    await press(/^Launch Crew/);
+    await vi.waitFor(() => expect(shownText()).toContain("Deploy window at 4pm"));
+    await drawn(() => document.querySelector<HTMLElement>('[data-message-id="10"] [data-heir-bubble="incoming"]')?.click());
+    await vi.waitFor(() => expect([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].some((one) => one.textContent === "Pin")).toBe(true));
+    await drawn(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((one) => one.textContent === "Pin")?.click());
+    await vi.waitFor(() => expect(world.telegram.pins).toEqual([{ chat: "chat:20", message: 10, unpin: false }]));
+    await vi.waitFor(() => expect(document.querySelector("[data-heir-telegram-pinned-banner]")).not.toBeNull());
+    await drawn(() => document.querySelector<HTMLButtonElement>("[data-heir-telegram-pinned-banner] button")?.click());
+    await vi.waitFor(() => expect(document.querySelector('[data-message-id="10"]')?.getAttribute("data-highlighted")).toBe("true"));
+    await press("Unpin message");
+    await vi.waitFor(() => expect(world.telegram.pins.at(-1)).toEqual({ chat: "chat:20", message: 10, unpin: true }));
+    await vi.waitFor(() => expect(document.querySelector("[data-heir-telegram-pinned-banner]")).toBeNull());
+
+    await drawn(() => document.querySelector<HTMLElement>('[data-message-id="10"] [data-heir-bubble="incoming"]')?.click());
+    await vi.waitFor(() => expect([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].some((one) => one.textContent === "Forward")).toBe(true));
+    await drawn(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((one) => one.textContent === "Forward")?.click());
+    await vi.waitFor(() => expect(document.querySelector("[data-heir-telegram-forward-sheet]")).not.toBeNull());
+    await fill("Search chats to forward to", "Alex");
+    await drawn(() => document.querySelector<HTMLButtonElement>('[data-heir-telegram-forward-sheet] [role="checkbox"]')?.click());
+    await drawn(() => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((one) => /Alex Rivera/.test(one.textContent ?? ""))?.click());
+    await vi.waitFor(() => expect(world.telegram.forwarded).toEqual([
+      { fromChat: "chat:20", toChat: "user:2", messages: [10], dropAuthor: true },
+    ]));
+    await vi.waitFor(() => expect(document.querySelector("[data-heir-telegram-forward-sheet]")).toBeNull());
+
+    await drawn(() => document.querySelector<HTMLElement>('[data-message-id="10"] [data-heir-bubble="incoming"]')?.click());
+    await drawn(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((one) => one.textContent === "Reply")?.click());
+    await vi.waitFor(() => expect(shownText()).toContain("Replying to Maya Lin"));
+
+    await press("Attach media");
+    await vi.waitFor(() => expect(document.querySelector('[data-heir-attach-sheet="telegram"]')).not.toBeNull());
+    expect(shownText()).toContain("Replying to Maya Lin");
+
+    const photoInput = document.querySelector<HTMLInputElement>('input[aria-label="Choose photo"]')!;
+    const oversized = new File([new Uint8Array(telegramMediaMaxBytes + 1)], "huge.jpg", { type: "image/jpeg" });
+    Object.defineProperty(photoInput, "files", { configurable: true, value: [oversized] });
+    await drawn(() => photoInput.dispatchEvent(new Event("change", { bubbles: true })));
+    await vi.waitFor(() => expect(shownText()).toContain("Attachments must be 4 MB or smaller."));
+
+    const validPhoto = new File([jpegBytes], "board.jpg", { type: "image/jpeg" });
+    Object.defineProperty(photoInput, "files", { configurable: true, value: [validPhoto] });
+    await drawn(() => photoInput.dispatchEvent(new Event("change", { bubbles: true })));
+    await vi.waitFor(() => expect(shownText()).toContain("board.jpg"));
+    await fill("Caption", "Updated layout shot");
+    await pressOnTop("Send photo");
+    await vi.waitFor(() => expect(world.telegram.sentMedia.length).toBe(1));
+    expect(world.telegram.sentMedia[0]).toMatchObject({
+      chat: "chat:20",
+      kind: "photo",
+      mime: "image/jpeg",
+      fileName: "board.jpg",
+      caption: "Updated layout shot",
+      replyTo: 10,
+    });
+    await vi.waitFor(() => expect(shownText()).toContain("Updated layout shot"));
+
+    await press("Attach media");
+    await vi.waitFor(() => expect(document.querySelector('[data-heir-attach-sheet="telegram"]')).not.toBeNull());
+    await pressOnTop("Voice note");
+    await vi.waitFor(() => expect(shownText()).toContain("Choose an audio file instead."));
+    const voiceInput = document.querySelector<HTMLInputElement>('input[aria-label="Choose voice note file"]')!;
+    const voiceFile = new File([oggBytes], "status.ogg", { type: "audio/ogg" });
+    Object.defineProperty(voiceInput, "files", { configurable: true, value: [voiceFile] });
+    await drawn(() => voiceInput.dispatchEvent(new Event("change", { bubbles: true })));
+    await vi.waitFor(() => expect(shownText()).toContain("status.ogg"));
+    await pressOnTop("Send voice note");
+    await vi.waitFor(() => expect(world.telegram.sentMedia.length).toBe(2));
+    expect(world.telegram.sentMedia[1]).toMatchObject({
+      chat: "chat:20",
+      kind: "voice",
+      mime: "audio/ogg",
+      fileName: "status.ogg",
+    });
+  });
+
+  // spec/app/telegram/index.md, "Story: Use my Telegram account on my phone"
+  it("keeps the open channel's title and handle when a chat-list refresh drops the page it was opened from", async () => {
+    const world = signedInWorld(1_700_000_800_000);
+    world.telegram.chatsPageSize = 1;
+    world.telegram.chats = [
+      chat("user:2", "Alex", { lastMessage: message(1, "user:2", "Top dialog") }),
+      chat("channel:2143108337", "Nub Catch Bot", {
+        kind: "BroadcastChannel",
+        username: "nubcatchbot",
+        canPost: false,
+        photoVersion: "901",
+        lastMessage: message(10, "channel:2143108337", "Daily catch"),
+      }),
+    ];
+    world.telegram.messages.set("user:2", [message(1, "user:2", "Top dialog")]);
+    world.telegram.messages.set("channel:2143108337", [
+      message(10, "channel:2143108337", "Daily catch", { from: "channel:2143108337", fromName: "Nub Catch Bot" }),
+    ]);
+
+    const { heir } = await open(world, only("home", "view:Telegram"));
+    const desk = <A,>(work: (one: TelegramDesk.Shape) => Effect.Effect<A>) =>
+      drawn(() => heir.runtime.runPromise(Effect.flatMap(TelegramDesk, work)));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    await vi.waitFor(() => expect(shownText()).toContain("Top dialog"));
+    await later(heir, 50);
+    expect(shownText()).not.toContain("Nub Catch Bot");
+
+    await press("Load more");
+    await vi.waitFor(() => expect(shownText()).toContain("Nub Catch Bot"));
+    await press(/^Nub Catch Bot/);
+    await vi.waitFor(() => expect(shownText()).toContain("Daily catch"));
+    expect(document.querySelector("h1")?.textContent).toBe("Nub Catch Bot");
+    expect(shownText()).toContain("@nubcatchbot");
+
+    await desk((one) => one.look());
+    await vi.waitFor(() => {
+      const current = heir.runtime.runSync(Effect.map(TelegramDesk, (d) => d.shown.get()));
+      expect(current.list.chats.map((one) => one.chat)).toEqual(["user:2"]);
+    });
+
+    expect(document.querySelector("h1")?.textContent).toBe("Nub Catch Bot");
+    expect(document.querySelector("h1")?.textContent).not.toContain("channel:2143108337");
+    expect(shownText()).toContain("@nubcatchbot");
+    const bridgeContext = heir.runtime.runSync(Effect.map(MessagingBridge, (bridge) => bridge.snapshot().contexts.Telegram));
+    expect(bridgeContext?.conversation?.title).toBe("Nub Catch Bot");
+  });
+
+  // spec/app/telegram/index.md, "Story: Use my Telegram account on my phone"; spec/app/telegram/index.md, "A Telegram photo belongs to the current sign-in and photo version"
+  it("retries transient 429 Telegram media loads, keeps in-flight photos alive when new messages arrive, clears interrupted loads, and supports manual retry", async () => {
+    const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aU6sAAAAASUVORK5CYII=";
+    const heldPhoto = Promise.withResolvers<Response | undefined>();
+    const interruptedPhoto = Promise.withResolvers<Response | undefined>();
+    let permanentRecovered = false;
+    const world = signedInWorld(1_700_000_900_000);
+    world.telegram.chats = [
+      chat("channel:2143108337", "Nub Catch Bot", {
+        kind: "BroadcastChannel",
+        username: "nubcatchbot",
+        canPost: false,
+        lastMessage: message(103, "channel:2143108337", "Unavailable photo"),
+      }),
+    ];
+    const channelPhoto = (msgId: number, text: string, mediaId: string) => message(msgId, "channel:2143108337", text, {
+      from: "channel:2143108337",
+      fromName: "Nub Catch Bot",
+      media: { kind: "photo", id: mediaId, mime: "image/png", size: 68, width: 1, height: 1 },
+    });
+    const deliverChannelPhoto = (msgId: number, text: string, mediaId: string, lastId: number) => {
+      const next = channelPhoto(msgId, text, mediaId);
+      world.telegram.messages.set("channel:2143108337", [next, ...(world.telegram.messages.get("channel:2143108337") ?? [])]);
+      world.telegram.chats = world.telegram.chats.map((one) =>
+        one.chat === "channel:2143108337" ? { ...one, lastMessage: { ...next, id: lastId } } : one,
+      );
+    };
+    world.telegram.messages.set("channel:2143108337", [
+      channelPhoto(103, "Unavailable photo", "704"),
+      channelPhoto(101, "Slow photo", "702"),
+      channelPhoto(100, "Busy photo", "701"),
+    ]);
+    world.telegram.mediaResponder = (key, attempt) => {
+      if (key === "channel:2143108337:100@701") {
+        if (attempt === 1) {
+          return Response.json(
+            { error: { code: "TELEGRAM_MEDIA_BUSY", message: "Other Telegram media is loading." } },
+            { status: 429 },
+          );
+        }
+        return Response.json({ media: { mime: "image/png", base64: tinyPng } });
+      }
+      if (key === "channel:2143108337:101@702") return heldPhoto.promise;
+      if (key === "channel:2143108337:102@703") {
+        return Response.json({ media: { mime: "image/png", base64: tinyPng } });
+      }
+      if (key === "channel:2143108337:103@704") {
+        return permanentRecovered
+          ? Response.json({ media: { mime: "image/png", base64: tinyPng } })
+          : Response.json({});
+      }
+      if (key === "channel:2143108337:104@705") {
+        return attempt === 1
+          ? interruptedPhoto.promise
+          : Response.json({ media: { mime: "image/png", base64: tinyPng } });
+      }
+      return undefined;
+    };
+
+    const { heir } = await open(world, only("home", "view:Telegram"));
+    const desk = <A,>(work: (one: TelegramDesk.Shape) => Effect.Effect<A>) =>
+      drawn(() => heir.runtime.runPromise(Effect.flatMap(TelegramDesk, work)));
+    const mediaStatus = (msgId: number) =>
+      heir.runtime.runSync(Effect.map(TelegramDesk, (d) => d.media.get().get(`channel:2143108337:${msgId}`)?.status));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    await vi.waitFor(() => expect(shownText()).toContain("Nub Catch Bot"));
+
+    await press(/^Nub Catch Bot/);
+    await vi.waitFor(() => expect(world.telegram.mediaReads).toContain("channel:2143108337:100@701"));
+    await vi.waitFor(() => expect(shownText()).toContain("Photo unavailable - Tap to retry"));
+    expect(world.telegram.mediaReads.filter((one) => one === "channel:2143108337:103@704").length).toBe(1);
+
+    await later(heir, 350);
+    await vi.waitFor(() => {
+      expect(mediaStatus(100)).toBe("ready");
+      expect(mediaStatus(101)).toBe("loading");
+    });
+
+    deliverChannelPhoto(102, "Fresh photo", "703", 2001);
+    await desk((one) => one.look());
+    await vi.waitFor(() => {
+      expect(mediaStatus(102)).toBe("ready");
+      expect(mediaStatus(101)).toBe("loading");
+    });
+
+    await drawn(() => heldPhoto.resolve(Response.json({ media: { mime: "image/png", base64: tinyPng } })));
+    await vi.waitFor(() => expect(mediaStatus(101)).toBe("ready"));
+
+    permanentRecovered = true;
+    await press("Photo unavailable - Tap to retry");
+    await vi.waitFor(() => expect(mediaStatus(103)).toBe("ready"));
+    expect(shownText()).not.toContain("Photo unavailable - Tap to retry");
+
+    deliverChannelPhoto(104, "Interrupted photo", "705", 2002);
+    await desk((one) => one.look());
+    await vi.waitFor(() => expect(mediaStatus(104)).toBe("loading"));
+
+    await press("Back to chats");
+    await vi.waitFor(() => expect(mediaStatus(104)).toBeUndefined());
+
+    await press(/^Nub Catch Bot/);
+    await vi.waitFor(() => expect(mediaStatus(104)).toBe("ready"));
+  });
+
+  // spec/app/telegram/index.md, "Story: Use my Telegram account on my phone"
+  it("renders Stage 3B entities, link previews, inline bot callbacks, HTTPS-only Mini Apps, slash commands, reply keyboards, and withholds rich metadata on user:777000", async () => {
+    const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aU6sAAAAASUVORK5CYII=";
+    const world = signedInWorld(1_700_001_000_000);
+    const richText = "\uD83D\uDE80 BoldItalic Under Strike code block secret Docs #tag BadLink example.org team@heir.test +1-555-0100 @sam Bob #ship $ALP /status Quoted note";
+    const spanOf = (needle: string) => {
+      const offset = richText.indexOf(needle);
+      expect(offset).toBeGreaterThanOrEqual(0);
+      return { offset, length: needle.length };
+    };
+    const callbackToastData = btoa("cb:toast");
+    const callbackAlertData = btoa("cb:alert");
+
+    world.telegram.people.push({ id: 5, firstName: "Sam", username: "sam" });
+    world.telegram.chats = [
+      chat("user:2001", "Heir Bot", {
+        username: "heirbot",
+        lastMessage: message(302, "user:2001", "Choose an option"),
+      }),
+      chat("user:777000", "Telegram Service", {
+        lastMessage: message(401, "user:777000", "Login code: 54321 https://evil.example.test"),
+      }),
+    ];
+    world.telegram.botCommands.set("user:2001", [
+      { command: "start", description: "Start the bot" },
+      { command: "help", description: "Show available commands" },
+    ]);
+    world.telegram.botCommands.set("user:777000", [
+      { command: "secret", description: "Must never load" },
+    ]);
+    world.telegram.botCallbackResponder = (input) => {
+      if (input.data === callbackAlertData) {
+        return { message: "Action confirmed by bot", alert: true, url: "https://docs.heir.test/done" };
+      }
+      return { message: "Saved preference", alert: false };
+    };
+    world.telegram.webAppResponder = () => ({ url: "https://mini.heir.test/launch#tgWebAppData=ok" });
+    world.telegram.media.set("user:2001:301@801", { mime: "image/png", base64: tinyPng });
+    world.telegram.media.set("user:777000:401@901", { mime: "image/png", base64: tinyPng });
+
+    world.telegram.messages.set("user:2001", [
+      message(302, "user:2001", "Choose an option", {
+        from: "user:2001",
+        fromName: "Heir Bot",
+        replyMarkup: {
+          kind: "keyboard",
+          rows: [["Confirm deploy", "Cancel"]],
+          singleUse: true,
+          placeholder: "Pick a bot option",
+        },
+      }),
+      message(301, "user:2001", richText, {
+        from: "user:2001",
+        fromName: "Heir Bot",
+        entities: [
+          { type: "customEmoji", offset: 0, length: 2, documentId: "5551234" },
+          { type: "bold", ...spanOf("BoldItalic") },
+          { type: "italic", ...spanOf("Italic") },
+          { type: "underline", ...spanOf("Under") },
+          { type: "strike", ...spanOf("Strike") },
+          { type: "code", ...spanOf("code") },
+          { type: "pre", ...spanOf("block"), language: "ts" },
+          { type: "spoiler", ...spanOf("secret") },
+          { type: "textUrl", ...spanOf("secret"), url: "https://secret.heir.test/hidden" },
+          { type: "textUrl", ...spanOf("Docs #tag"), url: "https://docs.heir.test/guide" },
+          { type: "hashtag", ...spanOf("#tag") },
+          { type: "textUrl", ...spanOf("BadLink"), url: "javascript:alert(1)" },
+          { type: "url", ...spanOf("example.org") },
+          { type: "email", ...spanOf("team@heir.test") },
+          { type: "phone", ...spanOf("+1-555-0100") },
+          { type: "mention", ...spanOf("@sam") },
+          { type: "mentionName", ...spanOf("Bob"), userId: 42 },
+          { type: "hashtag", ...spanOf("#ship") },
+          { type: "cashtag", ...spanOf("$ALP") },
+          { type: "botCommand", ...spanOf("/status") },
+          { type: "blockquote", ...spanOf("Quoted note"), collapsed: true },
+        ],
+        webPage: {
+          url: "https://docs.heir.test/release",
+          siteName: "Heir Docs",
+          title: "Stage 3B Release Guide",
+          description: "Rich Telegram entities, previews, and Mini Apps.",
+          photo: { kind: "photo", id: "801", mime: "image/png", size: 68, width: 1, height: 1 },
+        },
+        replyMarkup: {
+          kind: "inline",
+          rows: [
+            [
+              { kind: "callback", text: "Save pref", data: callbackToastData },
+              { kind: "callback", text: "Show alert", data: callbackAlertData },
+            ],
+            [
+              { kind: "url", text: "Open Docs", url: "https://docs.heir.test" },
+              { kind: "url", text: "Bad URL", url: "javascript:alert(1)" },
+            ],
+            [
+              { kind: "webApp", text: "Launch App", url: "https://mini.heir.test/app" },
+              { kind: "webApp", text: "Insecure App", url: "http://insecure.heir.test/app" },
+              { kind: "switchInline", text: "Share query", query: "release" },
+            ],
+          ],
+        },
+      }),
+    ]);
+
+    world.telegram.messages.set("user:777000", [
+      message(401, "user:777000", "Login code: 54321 https://evil.example.test", {
+        from: "user:777000",
+        fromName: "Telegram",
+        entities: [
+          { type: "bold", offset: 0, length: 10 },
+          { type: "textUrl", offset: 18, length: 25, url: "https://evil.example.test" },
+          { type: "spoiler", offset: 12, length: 5 },
+        ],
+        webPage: {
+          url: "https://evil.example.test",
+          siteName: "Untrusted",
+          title: "Should never render",
+          photo: { kind: "photo", id: "901", mime: "image/png", size: 68, width: 1, height: 1 },
+        },
+        replyMarkup: {
+          kind: "inline",
+          rows: [[
+            { kind: "callback", text: "Evil Callback", data: callbackToastData },
+            { kind: "webApp", text: "Evil Mini App", url: "https://evil.example.test/app" },
+          ]],
+        },
+      }),
+    ]);
+
+    const { heir } = await openTelegramView(world, "Heir Bot");
+
+    await press(/^Heir Bot/);
+    await vi.waitFor(() => expect(shownText()).toContain("Stage 3B Release Guide"));
+    await vi.waitFor(() => expect(world.telegram.botCommandReads).toEqual(["user:2001"]));
+
+    const richArticle = document.querySelector<HTMLElement>('[data-message-id="301"]')!;
+    expect(richArticle.querySelector("strong")?.textContent).toBe("BoldItalic");
+    expect(richArticle.querySelector("strong em")?.textContent).toBe("Italic");
+    expect(richArticle.querySelector("u")?.textContent).toBe("Under");
+    expect(richArticle.querySelector("del")?.textContent).toBe("Strike");
+    expect(richArticle.querySelector("code")?.textContent).toBe("code");
+    expect(richArticle.querySelector('[data-telegram-pre="ts"]')?.textContent).toContain("block");
+    expect(richArticle.querySelector('[data-telegram-custom-emoji="5551234"]')?.textContent).toBe("\uD83D\uDE80");
+
+    const docsLink = [...richArticle.querySelectorAll("a")].find((one) => one.textContent === "Docs #tag")!;
+    expect(docsLink.getAttribute("href")).toBe("https://docs.heir.test/guide");
+    expect(docsLink.querySelectorAll("button, a").length).toBe(0);
+    expect([...richArticle.querySelectorAll("a")].some((one) => one.textContent === "BadLink")).toBe(false);
+    expect(richArticle.textContent).toContain("BadLink");
+
+    const autoUrl = [...richArticle.querySelectorAll("a")].find((one) => one.textContent === "example.org");
+    expect(autoUrl?.getAttribute("href")).toBe("https://example.org");
+    const emailLink = [...richArticle.querySelectorAll("a")].find((one) => one.textContent === "team@heir.test");
+    expect(emailLink?.getAttribute("href")).toBe("mailto:team@heir.test");
+    const phoneLink = [...richArticle.querySelectorAll("a")].find((one) => one.textContent === "+1-555-0100");
+    expect(phoneLink?.getAttribute("href")).toBe("tel:+15550100");
+
+    const spoilerBtn = richArticle.querySelector<HTMLButtonElement>('[data-telegram-spoiler="hidden"]')!;
+    expect(spoilerBtn.querySelectorAll("a, button").length).toBe(0);
+    expect([...richArticle.querySelectorAll("a")].some((one) => one.getAttribute("href") === "https://secret.heir.test/hidden")).toBe(false);
+    await drawn(() => spoilerBtn.click());
+    const revealedSpoiler = richArticle.querySelector<HTMLElement>('[data-telegram-spoiler="revealed"]')!;
+    expect(revealedSpoiler.tagName).toBe("SPAN");
+    expect(revealedSpoiler.textContent).toBe("secret");
+    const revealedSpoilerLink = revealedSpoiler.querySelector<HTMLAnchorElement>("a")!;
+    expect(revealedSpoilerLink.getAttribute("href")).toBe("https://secret.heir.test/hidden");
+    expect(revealedSpoilerLink.closest("button")).toBeNull();
+
+    expect(richArticle.querySelector('[data-telegram-blockquote="collapsed"]')).not.toBeNull();
+    await press("Show more");
+    expect(richArticle.querySelector('[data-telegram-blockquote="expanded"]')).not.toBeNull();
+    await press("Show less");
+    expect(richArticle.querySelector('[data-telegram-blockquote="collapsed"]')).not.toBeNull();
+
+    const previewCard = richArticle.querySelector<HTMLAnchorElement>("[data-telegram-webpage-card]")!;
+    expect(previewCard.getAttribute("href")).toBe("https://docs.heir.test/release");
+    expect(previewCard.textContent).toContain("Heir Docs");
+    await vi.waitFor(() => {
+      const previewImg = previewCard.querySelector<HTMLImageElement>("img");
+      expect(previewImg?.src).toBe(`data:image/png;base64,${tinyPng}`);
+    });
+
+    const inlineKeyboard = document.querySelector<HTMLElement>('[data-telegram-inline-keyboard="301"]')!;
+    const badUrlBtn = [...inlineKeyboard.querySelectorAll("button")].find((one) => one.textContent === "Bad URL")!;
+    expect(badUrlBtn.disabled).toBe(true);
+    const insecureWebAppBtn = [...inlineKeyboard.querySelectorAll("button")].find((one) => one.textContent === "Insecure App")!;
+    expect(insecureWebAppBtn.disabled).toBe(true);
+    const safeInlineUrl = [...inlineKeyboard.querySelectorAll("a")].find((one) => one.textContent?.includes("Open Docs"));
+    expect(safeInlineUrl?.getAttribute("href")).toBe("https://docs.heir.test");
+
+    await press("Save pref");
+    await vi.waitFor(() => expect(world.telegram.botCallbacks).toEqual([{ chat: "user:2001", message: 301, data: callbackToastData }]));
+    await vi.waitFor(() => expect(shownText()).toContain("Saved preference"));
+
+    await press("Show alert");
+    await vi.waitFor(() => expect(document.querySelector("[data-telegram-callback-alert]")).not.toBeNull());
+    expect(shownText()).toContain("Action confirmed by bot");
+    const alertLink = document.querySelector<HTMLAnchorElement>('[data-telegram-callback-alert] a');
+    expect(alertLink?.getAttribute("href")).toBe("https://docs.heir.test/done");
+    await pressOnTop("OK");
+    await vi.waitFor(() => expect(document.querySelector("[data-telegram-callback-alert]")).toBeNull());
+
+    await press("Launch App");
+    await vi.waitFor(() => expect(document.querySelector("[data-telegram-webapp-sheet]")).not.toBeNull());
+    expect(world.telegram.webAppRequests).toEqual([{ chat: "user:2001", url: "https://mini.heir.test/app" }]);
+    expect(shownText()).toContain("mini.heir.test");
+    const launchAnchor = document.querySelector<HTMLAnchorElement>('[data-telegram-webapp-sheet] a')!;
+    expect(launchAnchor.getAttribute("href")).toBe("https://mini.heir.test/launch#tgWebAppData=ok");
+    await pressOnTop("Close mini app");
+    await vi.waitFor(() => expect(document.querySelector("[data-telegram-webapp-sheet]")).toBeNull());
+
+    const composer = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+    expect(composer.placeholder).toBe("Pick a bot option");
+    await press("Share query");
+    expect(composer.value).toBe("@heirbot release ");
+
+    await fill("Message", "/he");
+    await vi.waitFor(() => expect(document.querySelector("[data-telegram-bot-commands]")).not.toBeNull());
+    expect(document.querySelector("[data-telegram-bot-commands]")?.textContent).toContain("/help");
+    expect(document.querySelector("[data-telegram-bot-commands]")?.textContent).not.toContain("/start");
+    await drawn(() => [...document.querySelectorAll<HTMLButtonElement>("[data-telegram-bot-commands] button")].find((one) => one.textContent?.includes("/help"))?.click());
+    await vi.waitFor(() => expect(world.telegram.sent.at(-1)?.text).toBe("/help"));
+
+    await press("Confirm deploy");
+    await vi.waitFor(() => expect(world.telegram.sent.at(-1)?.text).toBe("Confirm deploy"));
+    expect(document.querySelector("[data-telegram-reply-keyboard]")).toBeNull();
+
+    await drawn(() => [...richArticle.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent === "/status")?.click());
+    await vi.waitFor(() => expect(world.telegram.sent.at(-1)?.text).toBe("/status"));
+
+    await drawn(() => [...richArticle.querySelectorAll<HTMLButtonElement>("button")].find((one) => one.textContent === "#ship")?.click());
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>('input[aria-label="Search in chat"]')?.value).toBe("#ship"));
+    await later(heir, 350);
+    await vi.waitFor(() => expect(world.telegram.searched).toContain("#ship"));
+    await press("Close chat search");
+
+    await press("Back to chats");
+    await vi.waitFor(() => expect(shownText()).toContain("Telegram Service"));
+    await press(/^Telegram Service/);
+    await vi.waitFor(() => expect(document.querySelector('[data-message-id="401"]')).not.toBeNull());
+    expect(shownText()).toContain("Login code: 54321 https://evil.example.test");
+
+    const serviceArticle = document.querySelector<HTMLElement>('[data-message-id="401"]')!;
+    expect(serviceArticle.querySelectorAll("a").length).toBe(0);
+    expect(serviceArticle.querySelector("[data-telegram-spoiler]")).toBeNull();
+    expect(serviceArticle.querySelector("[data-telegram-webpage-card]")).toBeNull();
+    expect(document.querySelector('[data-telegram-inline-keyboard="401"]')).toBeNull();
+    expect(world.telegram.botCommandReads).not.toContain("user:777000");
+    expect(world.telegram.mediaReads.some((key) => key.startsWith("user:777000:"))).toBe(false);
+  });
+
+  it("exits the loading spinner with a retry state when the agent is unreachable and hides the dead root back button in standalone mode", async () => {
+    const world = { ...scene(), phone: true };
+    world.telegram.unreachable = true;
+    const surface = { mode: "app", view: "Telegram" } as const;
+    await openOver(fakeWorld(world), mountsFor(surface, mounts), { surface, world });
+    await vi.waitFor(() => expect(shownText()).toContain("Telegram unreachable"));
+    expect(document.querySelector('[aria-label="Loading Telegram"]')).toBeNull();
+    expect(button("Try again")).toBeDefined();
+    expect(button(/^Back/)).toBeUndefined();
+
+    world.telegram.unreachable = false;
+    await press("Try again");
+    await vi.waitFor(() => expect(shownText()).toContain("Sign in to Telegram"));
+    expect(shownText()).not.toContain("Telegram unreachable");
+    expect(button(/^Back/)).toBeUndefined();
+  });
+});

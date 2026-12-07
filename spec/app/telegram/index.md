@@ -1,0 +1,169 @@
+# Telegram
+
+The owner's Telegram account on the phone. The agent holds it: eliza's
+`@elizaos/plugin-telegram` signs it in with a phone number, a code, a
+two-factor password or a QR code, keeps its session under the agent's
+state, reads and writes chats, raises notices and proposes what the agent
+would send, and its routes answer the phone (`spec/telegram/` in eliza).
+The phone shows it through eliza's Telegram client, its chat list and
+conversation machines (`@elizaos/plugin-telegram-client`), in Heir's
+look: each sign-in step, the chats with their filters, folders, search and
+counts, a conversation with replies, edits, a reviewed delete, reactions
+and mute, a new chat by name, and the proposal that waits for the owner.
+This spec holds only what the phone decides beyond them.
+
+## Story: Use my Telegram account on my phone
+
+> As the owner, I want to sign in once on my phone, then see my chats and
+> each chat's newest messages as they come, with the account and chat
+> photos Telegram makes available while my agent holds the account.
+
+### The chats show only while the agent says the account is signed in, and sign-in shows otherwise
+
+From the ordinary signed-in list in standalone Telegram, Ask Heir can
+press New chat, fill Username or phone number in that sheet, and press
+Close new chat. Closing clears the unsubmitted draft and returns to
+the same mounted list and filter. Only the owner's Open starts a contact
+lookup. The screen offer uses the fixed labels and keeps account identity,
+the draft and chat rows private.
+
+When the owner opens an ordinary direct chat's profile in standalone
+Telegram, Ask Heir can see the fixed Profile title and press Close profile.
+Closing returns to the same chat and timeline and retires any pending profile
+read. Profile details and the provider actions in the sheet stay with the owner.
+
+When the owner opens an attachment in an ordinary direct chat in standalone
+Telegram, Ask Heir can see File and press Close file when no copy is being
+saved. The same message, attachment, chat and timeline remain. The file's name,
+metadata and contents stay private, and the retry and save controls stay with
+the owner.
+
+```quint
+pure def telegramShowsChats(stage: str): bool = stage == "Authenticated"
+pure def lawTelegramChatsNeedTheSignIn(stage: str): bool = telegramShowsChats(stage) implies stage == "Authenticated"
+```
+
+### A Telegram photo belongs to the current sign-in and photo version
+
+Telegram asks its agent for the owner's and displayed chats' current
+photos. It keeps those images in memory while signed in, and clears them
+when the sign-in changes. It shows a photo only when the answer belongs to
+that sign-in and the peer's currently advertised version. When Telegram
+offers no photo, or the image cannot be loaded, the usual avatar remains.
+
+```quint
+pure def telegramPhotoIsCurrent(signedIn: bool, session: int, currentSession: int, version: str, currentVersion: str): bool =
+  signedIn and session == currentSession and version != "" and version == currentVersion
+
+pure def lawTelegramPhotoNeedsCurrentSignInAndVersion(signedIn: bool, session: int, currentSession: int, version: str, currentVersion: str): bool =
+  telegramPhotoIsCurrent(signedIn, session, currentSession, version, currentVersion) implies
+    (signedIn and session == currentSession and currentVersion != "" and version == currentVersion)
+```
+
+### Telegram says it is not on the phone while the agent answers that it has no Telegram, instead of waiting for a sign-in
+
+An agent whose pack does not carry eliza's Telegram module answers the
+account's status as a route it does not have. The phone then says Telegram
+is not on this phone yet, and keeps asking while Telegram is open, so the
+sign-in shows as soon as an agent that carries it answers.
+
+```quint
+pure def telegramOffered(status: int): bool = status != 404
+pure def lawTelegramAbsentOnlyForNoRoute(status: int): bool = not(telegramOffered(status)) implies status == 404
+```
+
+### The open chat is read again when its row in the list names a newer message than the chat shows
+
+The list and the open chat are read again while Telegram is open. When
+the chat's row then names a message newer than the newest the chat shows,
+the chat reads its newest page again; otherwise it is left as the owner
+sees it.
+
+```quint
+pure def telegramChatBehind(listed: int, shown: int): bool = listed > shown
+pure def lawTelegramReadsAgainOnlyForNewer(listed: int, shown: int): bool = telegramChatBehind(listed, shown) implies listed > shown
+```
+
+### A search goes to the agent once typing pauses, and clearing it shows the chats at once
+
+The phone hands eliza's chat list a search typed into Telegram, and asks
+the agent for the messages that match, only once no key has been typed
+for the [typing pause](../../kit/read.md), and only for the newest thing
+typed, so the agent is not asked again for every key. A cleared search,
+or a filter or folder chosen, shows the chats at once: a search waits the
+whole typing pause when something is typed, and not at all when it is
+cleared.
+
+On the standalone linked chat list, Ask Heir can fill Search Telegram
+or press Clear search alongside the public filters. Telegram confirms the
+field and accepted chat-list read in that same account and filter. Clearing
+restores the unfiltered result for that filter and retires older matches.
+The screen offer carries no account, query or results.
+
+On a settled standalone chat list with a next page, Ask Heir can press
+Load more in the current account and filter. The existing page read consumes
+that cursor once. Telegram confirms the press only when that read adds an
+actual displayed chat and preserves the preceding rows in order. Account,
+filter and cursor identities and the chat rows stay with the owner.
+
+In a settled authenticated chat in standalone Telegram, Ask Heir can
+open Chat options, press Search in chat, fill that field, press Clear chat
+search, or press Close chat search. The query uses the open chat's existing
+debounced search. Clearing keeps the same field open, empties it and drops its
+results without another request. Clearing or closing retires the pending
+answer. The same chat and timeline remain open. The screen descriptions
+use the fixed menu, field, clear and close labels. Chat identities, query
+text and results stay with the owner.
+
+```quint
+import read as R from "../../kit/read"
+
+pure def telegramSearchWait(query: str): int = if (query == "") 0 else R::typingPause
+
+pure def telegramSearchGoesOut(typed: int, newest: int): bool = typed == newest
+
+pure def lawTelegramSearchWaitsForTypingOnlyWhenTyped(query: str): bool =
+  (query == "" implies telegramSearchWait(query) == 0) and (query != "" implies telegramSearchWait(query) == R::typingPause)
+```
+
+## Story: Open Telegram from its notice
+
+> As the owner, when I tap a Telegram notice I want Telegram to open on
+> the chat it is about, or on the message my agent proposes to send.
+
+### A Telegram notice opens its chat while the account is signed in and the list holds the chat; any other opens the chats, above which the agent's proposal waits
+
+The agent's notice names a chat, or a proposal of the agent's waiting for
+the owner's approval. Tapping one opens Telegram and reads the sign-in and
+the list again. A chat's notice opens that chat, as the owner would from
+the list, which reads it, while the account is signed in and the list
+holds the chat. A proposal's notice, or a chat's notice otherwise, closes
+the open chat and shows the chats, above which the proposal waiting for
+the owner is shown.
+
+```quint
+type TelegramNoticeOpens = TelegramOpensChats | TelegramOpensChat
+pure def telegramNoticeOpens(signedIn: bool, chat: bool, listed: bool): TelegramNoticeOpens =
+  if (signedIn and chat and listed) TelegramOpensChat else TelegramOpensChats
+pure def lawTelegramNoticeOpensOnlyAListedChat(signedIn: bool, chat: bool, listed: bool): bool =
+  telegramNoticeOpens(signedIn, chat, listed) == TelegramOpensChat implies (signedIn and chat and listed)
+```
+
+## Story: Sign in to Telegram again now that my agent holds it
+
+> As the owner, I want my phone to keep no Telegram session of its own now
+> that my agent holds my account, and to sign in once more through it.
+
+### The phone erases the Telegram session it kept itself, and Telegram asks the owner to sign in through the agent
+
+The phone once kept the exported Telegram session in its own secure store.
+The agent holds the session now, so the phone erases that slot whenever
+Heir starts, which erases nothing once it is gone, and Telegram shows the
+owner the agent's sign-in. The slot an earlier phone shared between Slack
+and Telegram is erased as Slack's spec says
+([Slack](../slack/index.md), "The phone erases the Slack sign-ins it kept
+itself…").
+
+```quint
+pure val retiredTelegramSignIn: str = "messaging-sessions:telegram:v2"
+```

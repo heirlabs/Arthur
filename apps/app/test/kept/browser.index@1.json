@@ -1,0 +1,50 @@
+{
+  "key": "heir/app/browser/index@1",
+  "spec": "spec/app/browser/index.md",
+  "shape": "5a0845d309d41ef8",
+  "sealed": {
+    "shape": "5a0845d309d41ef8",
+    "state": "ddfe19f26e560cab"
+  },
+  "state": {
+    "open": [
+      1,
+      2,
+      3
+    ],
+    "privates": [
+      3
+    ],
+    "selected": 2,
+    "issued": 3,
+    "native": [
+      2
+    ],
+    "kept": [
+      1,
+      2
+    ],
+    "restore": {
+      "status": "Loaded",
+      "ticket": 1
+    },
+    "hydrated": true,
+    "untouched": false,
+    "stale": false,
+    "writing": false,
+    "write": 0,
+    "carried": [
+      1,
+      2
+    ],
+    "began": 0,
+    "failures": 0,
+    "retryAt": 0,
+    "erasing": "Kept",
+    "agent": 0,
+    "layer": "Uncovered"
+  },
+  "kept": [
+    "kept"
+  ]
+}

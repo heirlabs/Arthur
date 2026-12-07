@@ -1,0 +1,34 @@
+// spec/app/shell/index.md, "Story: Move between Home and the apps"
+import { type Whole, whole } from "./reactor.vibe"
+
+/**
+ * The root runtime of `layer`, the platform and the resident machines, from launch to exit, and the runtime of each
+ * area over it. An area's runtime shares the root's services and its memory of what is built: a layer both name is
+ * built once, so no machine is opened a second time. `over(area)` makes the runtime of `area`'s machines, closed over
+ * the root, when a screen is first loaded, and keeps it until Heir closes; `dispose()` closes every area's runtime and
+ * then the root: the process dying, for a test.
+ */
+export function rooted<R, E>(layer: Layer.Layer<R, E>) {
+  const runtime = ManagedRuntime.make(layer)
+  const context = Layer.effectContext(runtime.contextEffect)
+  const areas: Array<ManagedRuntime.ManagedRuntime<never, unknown>> = []
+  let disposed = false
+  return {
+    runtime,
+    over<I, AE>(area: Layer.Layer<I, AE, R | I | Whole>): ManagedRuntime.ManagedRuntime<I | R, E | AE> {
+      if (disposed) return ManagedRuntime.make(Layer.effectDiscard(Effect.interrupt) as unknown as Layer.Layer<I | R, E | AE>)
+      const made = ManagedRuntime.make(Layer.provideMerge(whole(area), context) as Layer.Layer<I | R, E | AE>, { memoMap: runtime.memoMap })
+      areas.push(made)
+      return made
+    },
+    dispose: (): Promise<void> => {
+      disposed = true
+      return runPromise(effect {
+        while (areas.length > 0) {
+          for (const area of areas.splice(0)) try area.disposeEffect
+        }
+        try runtime.disposeEffect
+      })
+    },
+  }
+}

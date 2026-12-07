@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="id" name="heir_floating_pill" />
+    <item type="id" name="heir_floating_sheet" />
+    <item type="id" name="heir_overlay_input" />
+    <item type="id" name="heir_overlay_send" />
+    <item type="id" name="heir_overlay_mic" />
+    <item type="id" name="heir_overlay_see_screen" />
+    <item type="id" name="heir_overlay_messages" />
+    <item type="id" name="heir_overlay_cancel_control" />
+</resources>

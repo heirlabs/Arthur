@@ -1,0 +1,30 @@
+// spec/app/home/index.md, "Story: See the apps on this phone"
+import type { InstalledApp } from "@elizaos/os-bridges"
+import type { Listed } from "../platform/index.vibe"
+import { createShelf } from "../runtime/index.vibe"
+
+/** What Home last read of each installed app beyond its key, which the spec never holds: its label, icon and profile. */
+interface Catalog {
+  readonly apps: ReadonlyMap<string, InstalledApp>
+  readonly unlockedLabels: readonly string[]
+}
+
+const emptyCatalog = (): Catalog => ({ apps: new Map(), unlockedLabels: [] })
+const held = createShelf<Catalog>(emptyCatalog(), { reset: emptyCatalog })
+
+/** The phone's apps as last read, for the screens to draw: an external store, which React reads without an effect. */
+export const catalog = {
+  snapshot: held.snapshot,
+  subscribe: held.subscribe,
+  reset: held.reset,
+  /** Each app of a reading, which comes before the reading is told to Home. */
+  listed(apps: readonly Listed[]): void {
+    held.set({ apps: new Map(apps.map(({ key, app }) => [key, app])), unlockedLabels: apps.flatMap(({ app }) => app.locked ? [] : [app.label]) })
+  },
+  app: (key: string): InstalledApp | undefined => held.snapshot().apps.get(key),
+}
+
+/** The app's label, or its key where it was never read. */
+export function labelOf(key: string): string {
+  return held.snapshot().apps.get(key)?.label ?? key
+}

@@ -1,0 +1,452 @@
+{
+  "schemaVersion": 1,
+  "corePackage": "es.heir.phone",
+  "ipcPermission": "es.heir.phone.permission.AGENT_IPC",
+  "apps": [
+    {
+      "id": "core",
+      "view": null,
+      "surface": "overlay",
+      "applicationId": "es.heir.phone",
+      "allowedAgentRoutePrefixes": [
+        "*"
+      ],
+      "allowedCloudRoutePrefixes": [
+        "*"
+      ],
+      "allowedSecureStoreSlots": [
+        "*"
+      ],
+      "imageOnly": false
+    },
+    {
+      "id": "phone",
+      "view": "Phone",
+      "surface": "app",
+      "applicationId": "es.heir.phone.phone",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": true
+    },
+    {
+      "id": "messages",
+      "view": "Messages",
+      "surface": "app",
+      "applicationId": "es.heir.phone.messages",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/messages/reply-draft",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [
+        "sms-draft:v2:*",
+        "sms-outgoing:v2:device"
+      ],
+      "imageOnly": true
+    },
+    {
+      "id": "contacts",
+      "view": "Contacts",
+      "surface": "app",
+      "applicationId": "es.heir.phone.contacts",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": true
+    },
+    {
+      "id": "browser",
+      "view": "Browser",
+      "surface": "app",
+      "applicationId": "es.heir.phone.browser",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "inbox",
+      "view": "Inbox",
+      "surface": "app",
+      "applicationId": "es.heir.phone.inbox",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [
+        "/api/v1/user",
+        "/api/v1/eliza/google/status",
+        "/api/v1/eliza/google/accounts",
+        "/api/v1/eliza/google/connect/initiate",
+        "/api/v1/eliza/google/disconnect",
+        "/api/v1/eliza/google/gmail/"
+      ],
+      "allowedSecureStoreSlots": [
+        "inbox-saved-bodies"
+      ],
+      "imageOnly": false
+    },
+    {
+      "id": "telegram",
+      "view": "Telegram",
+      "surface": "app",
+      "applicationId": "es.heir.phone.telegram",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/messages/reply-draft",
+        "/api/telegram/account/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [
+        "messaging-sessions:telegram:v2"
+      ],
+      "imageOnly": false
+    },
+    {
+      "id": "slack",
+      "view": "Slack",
+      "surface": "app",
+      "applicationId": "es.heir.phone.slack",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/messages/reply-draft",
+        "/api/slack/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [
+        "messaging-sessions:slack:v2"
+      ],
+      "imageOnly": false
+    },
+    {
+      "id": "calendar",
+      "view": "Calendar",
+      "surface": "app",
+      "applicationId": "es.heir.phone.calendar",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/lifeops/calendar",
+        "/api/approvals",
+        "/api/notes/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [
+        "/api/v1/user",
+        "/api/v1/eliza/google/status",
+        "/api/v1/eliza/google/accounts",
+        "/api/v1/eliza/google/calendar/"
+      ],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "clock",
+      "view": "Clock",
+      "surface": "app",
+      "applicationId": "es.heir.phone.clock",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/heir/clock",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "reminders",
+      "view": "Reminders",
+      "surface": "app",
+      "applicationId": "es.heir.phone.reminders",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/heir/reminders",
+        "/api/scheduled-tasks",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "camera",
+      "view": "Camera",
+      "surface": "app",
+      "applicationId": "es.heir.phone.camera",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "photos",
+      "view": "Photos",
+      "surface": "app",
+      "applicationId": "es.heir.phone.photos",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "maps",
+      "view": "Maps",
+      "surface": "app",
+      "applicationId": "es.heir.phone.maps",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [
+        "/api/v1/user",
+        "/api/v1/maps/"
+      ],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "notes",
+      "view": "Notes",
+      "surface": "app",
+      "applicationId": "es.heir.phone.notes",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/notes/",
+        "/api/heir/notes/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [
+        "notes-draft:*",
+        "notes-folders:*"
+      ],
+      "imageOnly": false
+    },
+    {
+      "id": "files",
+      "view": "Files",
+      "surface": "app",
+      "applicationId": "es.heir.phone.files",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/notes/",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "workflows",
+      "view": "Workflows",
+      "surface": "app",
+      "applicationId": "es.heir.phone.workflows",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/workflow/",
+        "/api/triggers",
+        "/api/scheduled-tasks",
+        "/api/notifications",
+        "/api/approvals",
+        "/api/notes/",
+        "/api/lifeops/calendar",
+        "/api/heir/reminders",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "wallet",
+      "view": "Wallet",
+      "surface": "app",
+      "applicationId": "es.heir.phone.wallet",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/wallet",
+        "/api/approvals",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "settings",
+      "view": "Settings",
+      "surface": "app",
+      "applicationId": "es.heir.phone.settings",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/auth/me",
+        "/api/approvals",
+        "/api/notifications",
+        "/api/conversations",
+        "/api/agents",
+        "/api/turns/",
+        "/api/lifeops/calendar",
+        "/api/heir/local-llm",
+        "/api/views/",
+        "/api/client-devices/"
+      ],
+      "allowedCloudRoutePrefixes": [
+        "/api/v1/user",
+        "/api/v1/referrals",
+        "/api/v1/subscriptions/",
+        "/api/v1/subscription/",
+        "/api/v1/billing/",
+        "/api/v1/eliza/google/"
+      ],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "native_assistant",
+      "view": null,
+      "surface": "native",
+      "applicationId": "es.heir.phone.native.assistant",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/conversations",
+        "/api/chat",
+        "/api/heir/control/state",
+        "/api/heir/notifications/status"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "native_phone",
+      "view": null,
+      "surface": "native",
+      "applicationId": "es.heir.phone.native.phone",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/views/phone/lookup"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "native_messages",
+      "view": null,
+      "surface": "native",
+      "applicationId": "es.heir.phone.native.messages",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "native_notes",
+      "view": null,
+      "surface": "native",
+      "applicationId": "es.heir.phone.native.notes",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/notes/ask"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "os_overlay",
+      "view": null,
+      "surface": "native",
+      "applicationId": "es.heir.phone.os.overlay",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status",
+        "/api/conversations",
+        "/api/chat",
+        "/api/heir/control/state",
+        "/api/heir/control/stop",
+        "/api/heir/notifications/status"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    },
+    {
+      "id": "os_settings",
+      "view": null,
+      "surface": "native",
+      "applicationId": "es.heir.phone.os.settings",
+      "allowedAgentRoutePrefixes": [
+        "/api/health",
+        "/api/status"
+      ],
+      "allowedCloudRoutePrefixes": [],
+      "allowedSecureStoreSlots": [],
+      "imageOnly": false
+    }
+  ]
+}

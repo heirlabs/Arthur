@@ -1,0 +1,100 @@
+@import "@repo/design-system/fonts.css";
+@import "@repo/design-system/theme.css";
+@import "@repo/ui/styles.css";
+
+@custom-variant landscape (&:where([data-heir-landscape], [data-heir-landscape] *));
+@custom-variant portrait (&:where(:not([data-heir-landscape]):not([data-heir-landscape] *)));
+
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+
+:root[data-heir-surface-overlay],
+:root[data-heir-surface-overlay] body {
+  background: transparent !important;
+}
+
+h1[tabindex="-1"]:focus,
+h1[tabindex="-1"]:focus-visible,
+[data-heir-shell-page][tabindex="-1"]:focus,
+[data-heir-shell-page][tabindex="-1"]:focus-visible {
+  outline: none;
+}
+
+html:not([data-heir-keyboard]) [tabindex="-1"]:focus,
+html:not([data-heir-keyboard]) [tabindex="-1"]:focus-visible {
+  outline: none;
+}
+
+[data-heir-surface="app"] [data-heir-comms-dock]:not([data-heir-standalone-draft]) {
+  display: none !important;
+}
+
+[data-heir-surface="app"] {
+  --heir-dock-overlap: 84px !important;
+  --heir-dock-clearance: 84px !important;
+}
+
+[data-heir-surface="app"]:not([data-heir-view="Camera"], [data-heir-view="Maps"]) [data-heir-shell-page],
+[data-heir-surface="app"] [role="dialog"] {
+  padding-bottom: calc(84px + var(--heir-safe-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+:is(html[data-heir-native-keyboard="true"], html[data-heir-covered]) [data-heir-surface="app"] {
+  --heir-dock-overlap: 0px !important;
+  --heir-dock-clearance: 0px !important;
+}
+
+:is(html[data-heir-native-keyboard="true"], html[data-heir-covered]) [data-heir-surface="app"]:not([data-heir-view="Camera"], [data-heir-view="Maps"]) [data-heir-shell-page],
+:is(html[data-heir-native-keyboard="true"], html[data-heir-covered]) [data-heir-surface="app"] [role="dialog"] {
+  padding-bottom: revert-layer;
+}
+
+:root[data-heir-previewed] body {
+  min-height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--background);
+}
+
+[data-heir-desktop-preview] {
+  box-shadow: 0 12px 60px oklch(0% 0 0deg / 13%);
+}
+
+[data-heir-jump-latest] {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  scale: 0.9;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-heir-jump-latest] {
+    transition:
+      visibility 200ms,
+      opacity 200ms ease,
+      scale 200ms ease;
+  }
+}
+
+[data-heir-chat-scroller][data-away-from-bottom="true"] [data-heir-jump-latest] {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+  scale: 1;
+}
+
+@supports (container-type: scroll-state) {
+  [data-heir-chat-scroller] {
+    container-type: scroll-state;
+  }
+
+  @container scroll-state(scrollable: bottom) {
+    [data-heir-jump-latest] {
+      visibility: visible;
+      opacity: 1;
+      pointer-events: auto;
+      scale: 1;
+    }
+  }
+}

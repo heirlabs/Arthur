@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="heir_widget_card_bg">#FAFAFA</color>
+    <color name="heir_widget_dock_bg">#FFFFFF</color>
+    <color name="heir_widget_border">#E3E3E3</color>
+    <color name="heir_widget_fg">#000000</color>
+    <color name="heir_widget_muted">#666666</color>
+    <color name="heir_widget_accent">#0000FF</color>
+
+    <string name="heir_day_widget_label">HEIR Day</string>
+    <string name="heir_day_widget_description">Date and live HEIR summary card</string>
+    <string name="heir_day_widget_default_summary">Ask Arthur</string>
+    <string name="heir_day_widget_default_meta">Tap to view your day</string>
+
+    <string name="heir_search_widget_label">Ask Arthur</string>
+    <string name="heir_search_widget_description">Quick Ask Arthur text and voice bar</string>
+    <string name="heir_search_widget_prompt">Ask Arthur</string>
+    <string name="heir_search_widget_voice_desc">Talk to HEIR</string>
+</resources>

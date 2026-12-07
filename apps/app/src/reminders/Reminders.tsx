@@ -1,0 +1,1195 @@
+// spec/app/reminders/index.md, "Story: Organize reminders across smart views and custom lists"; spec/app/reminders/index.md, "Story: Create, update, move, complete and delete reminders with Undo"
+import type { ReminderItemRecord, ReminderListColor, ReminderListIcon, ReminderListRecord, RemindersSnapshot } from "@repo/launcher-records";
+import {
+  AppHeader,
+  Button,
+  Chip,
+  ConfirmDialog,
+  EmptyState,
+  Input,
+  ListGroup,
+  ListRow,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
+  SearchField,
+  StatusDot,
+  cn,
+  dockClearance,
+  focusRing,
+} from "@repo/ui";
+import {
+  Bell,
+  Calendar,
+  CalendarDays,
+  Check,
+  ChevronLeft,
+  CircleCheck,
+  Clock,
+  Ellipsis,
+  Inbox,
+  ListChecks,
+  Plus,
+  Repeat,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react";
+import { Effect } from "effect";
+import { memo, type RefCallback, use, useCallback, useDeferredValue, useMemo, useRef, useState } from "react";
+import { type DeleteMode, offersDeleteItem, offersToggleComplete, type Priority, type Reminders as RemindersState, type SmartView, type SortKey } from "../../gen/app__reminders.ts";
+import { Machine as RemindersMachine } from "../../gen/app__reminders.effect.vibe";
+import { useMachine as useRemindersMachine } from "../../gen/app__reminders.react.ts";
+import { useMachine as useEditorMachine } from "../../gen/app__reminders__editor.react.ts";
+import { bindScreenFill } from "../assistant/screen-dom.ts";
+import { thinScreenDestination } from "../assistant/thin-web-screen.ts";
+import type { Heir, Resident, Shown } from "../runtime/ui.tsx";
+import { useStore, useTimed } from "../runtime/ui.tsx";
+import { AppBack, launcherFirstHeader, launcherInnerHeader, launcherTop } from "../shell/ui.tsx";
+import { StandaloneView } from "../surface.ts";
+import { beginEditReminder, beginNewReminder } from "./editor.vibe";
+import { DeleteListDialog, ListEditorDialog, type ListEditorReturn } from "./ListEditorDialog.tsx";
+import { advanceDueDate, civilDayFromString, civilDayNumber, formatRelativeDue, quickDatePresets } from "./recurrence.ts";
+import { ReminderEditorPage, reminderDraftLayer } from "./ReminderEditorPage.tsx";
+import {
+  clearCompletedReminders,
+  createReminderItem,
+  createReminderList,
+  deleteReminderItem,
+  deleteReminderList,
+  type RemindersMachines,
+  saveReminderDraft,
+  saveReviewedReminderList,
+  toggleReminderComplete,
+  updateReminderList,
+} from "./reminders.vibe";
+import { RemindersNowShelf, RemindersShelf } from "./shelf.vibe";
+import {
+  computeSmartCounts,
+  DEFAULT_LIST_ID,
+  groupScheduledItems,
+  isItemOverdue,
+  listActiveCount,
+  searchReminders,
+  selectViewItems,
+  sortReminders,
+  specToPriority,
+} from "./store.ts";
+import { ListIcon, listColorBadgeClass, PriorityMark, REPEAT_LABELS } from "./visuals.tsx";
+
+const SMART_META: readonly {
+  readonly view: SmartView;
+  readonly label: string;
+  readonly badgeClass: string;
+}[] = [
+  { view: "TodayView", label: "Today", badgeClass: "bg-heir text-heir-foreground" },
+  { view: "ScheduledView", label: "Scheduled", badgeClass: "bg-info text-primary-foreground" },
+  { view: "AllView", label: "All", badgeClass: "bg-foreground text-background" },
+  { view: "OverdueView", label: "Overdue", badgeClass: "bg-destructive text-destructive-foreground" },
+  { view: "CompletedView", label: "Completed", badgeClass: "bg-ok text-primary-foreground" },
+];
+
+const SORT_KEYS: readonly SortKey[] = ["SortDue", "SortPriority", "SortTitle", "SortCreated"];
+
+const SORT_LABELS: Readonly<Record<SortKey, string>> = {
+  SortDue: "Due date",
+  SortPriority: "Priority",
+  SortTitle: "Title",
+  SortCreated: "Created",
+};
+
+const PRIORITY_FILTERS: readonly { readonly value: Priority; readonly label: string }[] = [
+  { value: "NoPriority", label: "All priorities" },
+  { value: "HighPriority", label: "High priority" },
+  { value: "MediumPriority", label: "Medium priority" },
+  { value: "LowPriority", label: "Low priority" },
+];
+
+function SmartGlyph({ view }: { readonly view: SmartView }) {
+  switch (view) {
+    case "TodayView":
+      return <CalendarDays aria-hidden className="size-4.5" />;
+    case "ScheduledView":
+      return <Calendar aria-hidden className="size-4.5" />;
+    case "AllView":
+      return <Inbox aria-hidden className="size-4.5" />;
+    case "OverdueView":
+      return <Bell aria-hidden className="size-4.5" />;
+    case "CompletedView":
+      return <CircleCheck aria-hidden className="size-4.5" />;
+  }
+}
+
+function smartTitle(view: SmartView): string {
+  return SMART_META.find((entry) => entry.view === view)?.label ?? "Reminders";
+}
+
+/** One reminder: drawn again only when it, its list's name, the time or what may be done with it change. */
+const ReminderRow = memo(function ReminderRow({
+  item,
+  listName,
+  showListBadge,
+  nowMs,
+  canComplete,
+  onToggleComplete,
+  onEdit,
+}: {
+  readonly item: ReminderItemRecord;
+  readonly listName: string;
+  readonly showListBadge: boolean;
+  readonly nowMs: number;
+  readonly canComplete: boolean;
+  readonly onToggleComplete: (id: string) => void;
+  readonly onEdit: (item: ReminderItemRecord) => void;
+}) {
+  const overdue = isItemOverdue(item, nowMs);
+  const dueText = formatRelativeDue(item.dueDate, item.dueMinute, nowMs, overdue);
+  const snoozed = item.snoozedUntilMs !== null && item.snoozedUntilMs > nowMs;
+
+  return (
+    <div className="flex items-start gap-2 px-2 py-2">
+      <button
+        type="button"
+        disabled={!canComplete}
+        aria-label={item.completed ? `Reopen ${item.title}` : `Complete ${item.title}`}
+        aria-pressed={item.completed}
+        onClick={() => onToggleComplete(item.id)}
+        className={cn(focusRing, "group inline-flex size-11 shrink-0 items-center justify-center rounded-full disabled:cursor-not-allowed disabled:opacity-50")}
+      >
+        <span
+          className={cn(
+            "flex size-6 items-center justify-center rounded-full border-2 transition-colors",
+            item.completed
+              ? "border-primary bg-primary text-primary-foreground"
+              : overdue
+                ? "border-destructive text-transparent group-hover:border-primary"
+                : "border-muted-foreground text-transparent group-hover:border-primary",
+          )}
+        >
+          <Check aria-hidden className="size-3.5" />
+        </span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => onEdit(item)}
+        className={cn(focusRing, "flex min-h-11 min-w-0 flex-1 flex-col justify-center gap-1 rounded-md py-1 text-left")}
+      >
+        <span className="flex items-baseline gap-1.5">
+          <PriorityMark priority={item.priority} />
+          <span className={cn("truncate text-base font-medium", item.completed ? "text-muted-foreground line-through" : "text-foreground")}>
+            {item.title}
+          </span>
+        </span>
+
+        {item.notes ? (
+          <span className="line-clamp-1 text-sm text-muted-foreground">{item.notes}</span>
+        ) : null}
+
+        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          {dueText ? (
+            <span className={cn("inline-flex items-center gap-1 font-medium", overdue && "text-destructive")}>
+              <CalendarDays aria-hidden className="size-3" />
+              {dueText}
+            </span>
+          ) : null}
+          {item.recurrence !== "none" ? (
+            <span className="inline-flex items-center gap-1">
+              <Repeat aria-hidden className="size-3" />
+              {REPEAT_LABELS[item.recurrence]}
+            </span>
+          ) : null}
+          {snoozed ? (
+            <span className="inline-flex items-center gap-1 text-warn">
+              <Clock aria-hidden className="size-3" />
+              Snoozed
+            </span>
+          ) : null}
+          {showListBadge ? (
+            <span className="rounded-full bg-secondary px-2 py-0.5 text-secondary-foreground">{listName}</span>
+          ) : null}
+        </span>
+      </button>
+
+    </div>
+  );
+});
+
+function QuickAddBar({
+  nowMs,
+  defaultDate,
+  canCreate,
+  listReady,
+  onAdd,
+}: {
+  readonly nowMs: number;
+  readonly defaultDate: string | null;
+  readonly canCreate: boolean;
+  readonly listReady?: string;
+  readonly onAdd: (title: string, dueDate: string | null) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = useState({ title: "", revision: 0 });
+  const [preset, setPreset] = useState<"default" | "today" | "tomorrow">("default");
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const presets = quickDatePresets(nowMs);
+  const todayStr = presets.today;
+  const tomorrowStr = presets.tomorrow;
+  const resolvedDue = preset === "today" ? todayStr : preset === "tomorrow" ? tomorrowStr : defaultDate;
+  const thin = canCreate && !submitting ? listReady : undefined;
+  const changeTitle = (title: string) => setDraft(({ revision }) => ({ title, revision: revision + 1 }));
+  const bindTitle = (input: HTMLInputElement | null) => {
+    if (input === null || thin === undefined) return;
+    return bindScreenFill(input, (title) => {
+      const list = input.closest<HTMLElement>("[data-heir-thin-layer='reminders-items']");
+      if (list === null) return undefined;
+      const rendered = (expectedTitle: string, revision: number) => list.isConnected && list.contains(input)
+        && list.dataset.heirThinReady === thin && !submittingRef.current
+        && input.value === expectedTitle && input.dataset.heirDraftRevision === String(revision);
+      return rendered(draft.title, draft.revision) ? {
+        apply: () => changeTitle(title),
+        confirmed: () => rendered(title, draft.revision + 1),
+      } : undefined;
+    });
+  };
+
+  async function submit() {
+    const trimmed = draft.title.trim();
+    if (submittingRef.current || !canCreate || trimmed === "") return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      if (await onAdd(trimmed, resolvedDue)) {
+        changeTitle("");
+        setPreset("default");
+      }
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-2 rounded-tile border border-border bg-card p-3">
+      <div className="flex items-center gap-2">
+        <Input
+          ref={thin === undefined ? undefined : bindTitle}
+          aria-label="Quick add reminder"
+          data-heir-thin-control={thin === undefined ? undefined : ""}
+          data-heir-draft-revision={thin === undefined ? undefined : draft.revision}
+          data-screen-value-withheld=""
+          disabled={!canCreate}
+          value={draft.title}
+          placeholder="New reminder…"
+          onChange={(event) => changeTitle(event.target.value)}
+          onKeyDown={(event) => { if (event.key === "Enter") void submit(); }}
+        />
+        <Button type="button" size="sm" className="min-h-11" disabled={!canCreate || submitting || draft.title.trim() === ""} onClick={() => { void submit(); }}>
+          Add
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Chip data-heir-thin-control={thin === undefined ? undefined : ""} disabled={!canCreate}
+          pressed={preset === "today"} onPressedChange={(on) => setPreset(on ? "today" : "default")}>Today</Chip>
+        <Chip data-heir-thin-control={thin === undefined ? undefined : ""} disabled={!canCreate}
+          pressed={preset === "tomorrow"} onPressedChange={(on) => setPreset(on ? "tomorrow" : "default")}>Tomorrow</Chip>
+      </div>
+    </div>
+  );
+}
+
+function ReminderItemsCard({
+  heading,
+  items,
+  listNames,
+  showListBadge,
+  nowMs,
+  canCompleteItem,
+  onToggleComplete,
+  onEdit,
+}: {
+  readonly heading?: string;
+  readonly items: readonly ReminderItemRecord[];
+  readonly listNames: ReadonlyMap<string, string>;
+  readonly showListBadge: boolean;
+  readonly nowMs: number;
+  readonly canCompleteItem: (item: ReminderItemRecord) => boolean;
+  readonly onToggleComplete: (id: string) => void;
+  readonly onEdit: (item: ReminderItemRecord) => void;
+}) {
+  if (items.length === 0) return null;
+  return (
+    <ListGroup heading={heading}>
+      {items.map((item) => (
+        <ReminderRow
+          key={item.id}
+          item={item}
+          listName={listNames.get(item.listId) ?? "Reminders"}
+          showListBadge={showListBadge}
+          nowMs={nowMs}
+          canComplete={canCompleteItem(item)}
+          onToggleComplete={onToggleComplete}
+          onEdit={onEdit}
+        />
+      ))}
+    </ListGroup>
+  );
+}
+
+function RemindersOverview({
+  counts,
+  lists,
+  snapshot,
+  hiddenIds,
+  canCreateList,
+  canRenameList,
+  canDeleteList,
+  thinSmartList,
+  onOpenSmart,
+  onOpenCustomList,
+  onNewList,
+  onRenameList,
+  onDeleteList,
+}: {
+  readonly counts: Readonly<Record<SmartView, number>>;
+  readonly lists: readonly ReminderListRecord[];
+  readonly snapshot: RemindersSnapshot;
+  readonly hiddenIds: ReadonlySet<string>;
+  readonly canCreateList: boolean;
+  readonly canRenameList: (list: ReminderListRecord) => boolean;
+  readonly canDeleteList: (list: ReminderListRecord) => boolean;
+  readonly thinSmartList: (view: SmartView) => { readonly "data-heir-thin-control": "reminders-items"; readonly "data-heir-thin-ready": string } | undefined;
+  readonly onOpenSmart: (view: SmartView) => void;
+  readonly onOpenCustomList: (list: ReminderListRecord) => void;
+  readonly onNewList: () => void;
+  readonly onRenameList: (list: ReminderListRecord) => void;
+  readonly onDeleteList: (list: ReminderListRecord) => void;
+}) {
+  return (
+    <>
+      <section aria-label="Smart lists" className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+        {SMART_META.map((tile) => (
+          <button
+            key={tile.view}
+            type="button"
+            data-screen-label={tile.label}
+            {...thinSmartList(tile.view)}
+            onClick={() => onOpenSmart(tile.view)}
+            className={cn(
+              focusRing,
+              "flex min-h-20 flex-col gap-2 rounded-tile border-0 bg-secondary p-3.5 text-left transition-colors duration-fast ease-standard active:bg-accent",
+            )}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className={cn("flex size-8 items-center justify-center rounded-full", tile.badgeClass)}>
+                <SmartGlyph view={tile.view} />
+              </span>
+              <span className={cn("text-2xl font-semibold tabular-nums", tile.view === "OverdueView" && counts[tile.view] > 0 ? "text-destructive" : "text-foreground")}>{counts[tile.view]}</span>
+            </div>
+            <span className="text-sm font-medium text-muted-foreground">{tile.label}</span>
+          </button>
+        ))}
+      </section>
+
+      <div className="flex items-center justify-between pt-1">
+        <h2 className="text-sm font-semibold tracking-caps text-muted-foreground uppercase">My Lists</h2>
+        <Button type="button" variant="ghost" size="sm" className="min-h-11" data-heir-thin-control="reminders-list-draft" disabled={!canCreateList} onClick={onNewList}>
+          <Plus aria-hidden className="size-4.5" />
+          New list
+        </Button>
+      </div>
+
+      <ListGroup>
+        {lists.map((list) => {
+          const count = listActiveCount(snapshot, hiddenIds, list.id);
+          return (
+            <div key={list.id} data-heir-reminders-list={list.id} className="flex items-center">
+              <div className="min-w-0 flex-1">
+                <ListRow
+                  title={list.name}
+                  leading={(
+                    <span className={cn("flex size-8 items-center justify-center rounded-full", listColorBadgeClass(list.color))}>
+                      <ListIcon icon={list.icon} />
+                    </span>
+                  )}
+                  trailing={<span className="text-sm font-medium tabular-nums text-muted-foreground">{count}</span>}
+                  onClick={() => onOpenCustomList(list)}
+                />
+              </div>
+              {!list.isDefault ? (
+                <div className="pr-2">
+                  <Menu>
+                    <MenuTrigger asChild>
+                      <Button type="button" variant="ghost" size="icon" aria-label={`Manage ${list.name}`}>
+                        <Ellipsis className="size-4.5" />
+                      </Button>
+                    </MenuTrigger>
+                    <MenuContent>
+                      <MenuItem disabled={!canRenameList(list)} onSelect={() => onRenameList(list)}>Rename list</MenuItem>
+                      <MenuItem destructive disabled={!canDeleteList(list)} onSelect={() => onDeleteList(list)}>Delete list</MenuItem>
+                    </MenuContent>
+                  </Menu>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </ListGroup>
+    </>
+  );
+}
+
+function RemindersDetail({
+  viewTag,
+  smartView,
+  activeList,
+  detailItems,
+  lists,
+  listNames,
+  completedCount,
+  defaultQuickDue,
+  quickListReady,
+  nowMs,
+  canCreateItem,
+  canClearCompleted,
+  canCompleteItem,
+  canRenameActive,
+  canDeleteActive,
+  onQuickAdd,
+  onClearCompleted,
+  onToggleComplete,
+  onEdit,
+  onRenameList,
+  onDeleteList,
+}: {
+  readonly viewTag: "Smart" | "CustomList";
+  readonly smartView: SmartView | null;
+  readonly activeList: ReminderListRecord | undefined;
+  readonly detailItems: readonly ReminderItemRecord[];
+  readonly lists: readonly ReminderListRecord[];
+  readonly listNames: ReadonlyMap<string, string>;
+  readonly completedCount: number;
+  readonly defaultQuickDue: string | null;
+  readonly quickListReady?: string;
+  readonly nowMs: number;
+  readonly canCreateItem: boolean;
+  readonly canClearCompleted: boolean;
+  readonly canCompleteItem: (item: ReminderItemRecord) => boolean;
+  readonly canRenameActive: boolean;
+  readonly canDeleteActive: boolean;
+  readonly onQuickAdd: (title: string, dueDate: string | null) => Promise<boolean>;
+  readonly onClearCompleted: () => void;
+  readonly onToggleComplete: (id: string) => void;
+  readonly onEdit: (item: ReminderItemRecord) => void;
+  readonly onRenameList: (list: ReminderListRecord) => void;
+  readonly onDeleteList: (list: ReminderListRecord) => void;
+}) {
+  const isCompletedView = viewTag === "Smart" && smartView === "CompletedView";
+  return (
+    <>
+      {!isCompletedView ? (
+        <QuickAddBar nowMs={nowMs} defaultDate={defaultQuickDue} canCreate={canCreateItem} listReady={quickListReady} onAdd={onQuickAdd} />
+      ) : completedCount > 0 ? (
+        <div className="flex justify-end">
+          <Button type="button" variant="secondary" size="sm" className="min-h-11" disabled={!canClearCompleted} onClick={onClearCompleted}>
+            <Trash2 aria-hidden className="size-4.5" />
+            Clear completed
+          </Button>
+        </div>
+      ) : null}
+
+      {detailItems.length === 0 ? (
+        <EmptyState
+          icon={smartView ? <SmartGlyph view={smartView} /> : <ListChecks aria-hidden />}
+          title={isCompletedView ? "No completed" : "All clear"}
+        />
+      ) : viewTag === "Smart" && smartView === "ScheduledView" ? (
+        groupScheduledItems(detailItems, nowMs).map((bucket) => (
+          <ReminderItemsCard
+            key={bucket.key}
+            heading={bucket.label}
+            items={bucket.items}
+            listNames={listNames}
+            showListBadge
+            nowMs={nowMs}
+            canCompleteItem={canCompleteItem}
+            onToggleComplete={onToggleComplete}
+            onEdit={onEdit}
+          />
+        ))
+      ) : viewTag === "Smart" && smartView === "AllView" ? (
+        lists.map((list) => (
+          <ReminderItemsCard
+            key={list.id}
+            heading={list.name}
+            items={detailItems.filter((item) => item.listId === list.id)}
+            listNames={listNames}
+            showListBadge={false}
+            nowMs={nowMs}
+            canCompleteItem={canCompleteItem}
+            onToggleComplete={onToggleComplete}
+            onEdit={onEdit}
+          />
+        ))
+      ) : (
+        <ReminderItemsCard
+          items={detailItems}
+          listNames={listNames}
+          showListBadge={viewTag === "Smart"}
+          nowMs={nowMs}
+          canCompleteItem={canCompleteItem}
+          onToggleComplete={onToggleComplete}
+          onEdit={onEdit}
+        />
+      )}
+
+      {viewTag === "CustomList" && activeList && !activeList.isDefault ? (
+        <div className="flex justify-end pt-1">
+          <Menu>
+            <MenuTrigger asChild>
+              <Button type="button" variant="ghost" size="sm" className="min-h-11">
+                <Ellipsis aria-hidden className="size-4.5" />
+                List options
+              </Button>
+            </MenuTrigger>
+            <MenuContent>
+              <MenuItem disabled={!canRenameActive} onSelect={() => onRenameList(activeList)}>Rename list</MenuItem>
+              <MenuItem destructive disabled={!canDeleteActive} onSelect={() => onDeleteList(activeList)}>Delete list</MenuItem>
+            </MenuContent>
+          </Menu>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+const sortFilterLayer = "reminders-sort-filter";
+const listMark = ({ owner, view, sort, filter }: Pick<RemindersState, "owner" | "view" | "sort" | "filter">) => JSON.stringify([owner, view, sort, filter]);
+type ThinSortFilter = {
+  readonly mark: string;
+  readonly trigger: RefCallback<HTMLButtonElement>;
+  readonly sort: (key: SortKey) => RefCallback<HTMLDivElement> | undefined;
+  readonly completed: RefCallback<HTMLDivElement>;
+  readonly priority: (key: Priority) => RefCallback<HTMLDivElement> | undefined;
+};
+
+function sortFilterOffer(mark: string, choices: {
+  readonly sort: (key: SortKey) => string | undefined;
+  readonly completed: string;
+  readonly priority: (key: Priority) => string | undefined;
+}): ThinSortFilter {
+  const isMenu = (node: Element | null) => node?.getAttribute("data-heir-thin-layer") === sortFilterLayer
+    && node.getAttribute("data-heir-thin-ready") === mark;
+  const bind = (destination: "menu" | "list", expected: string): RefCallback<HTMLElement> => (element) => {
+    if (!element) return undefined;
+    return thinScreenDestination(element, () => {
+      const app = element.closest("[data-heir-surface='app'][data-heir-view='Reminders']");
+      const listInFront = () => app?.querySelector<HTMLElement>("[data-heir-thin-layer='reminders-items']");
+      const list = listInFront();
+      if (!list || list.dataset.heirThinReady !== mark
+        || (destination === "menu" ? !list.contains(element) : !isMenu(element.closest("[role='menu']")))) return undefined;
+      return (anchor) => listInFront() === list && (destination === "menu"
+        ? list.dataset.heirThinReady === mark && isMenu(anchor)
+        : anchor === list && list.dataset.heirThinReady === expected);
+    }, JSON.stringify([destination, mark, expected]));
+  };
+  const choice = (expected: string | undefined) => expected === undefined ? undefined : bind("list", expected);
+  return {
+    mark,
+    trigger: bind("menu", mark),
+    sort: (key) => choice(choices.sort(key)),
+    completed: bind("list", choices.completed),
+    priority: (key) => choice(choices.priority(key)),
+  };
+}
+
+function SortFilterMenu({
+  sort,
+  showCompleted,
+  priorityFilter,
+  canClearCompleted,
+  thinSortFilter,
+  onSelectSort,
+  onToggleCompleted,
+  onSelectPriority,
+  onClearCompleted,
+}: {
+  readonly sort: SortKey;
+  readonly showCompleted: boolean;
+  readonly priorityFilter: Priority;
+  readonly canClearCompleted: boolean;
+  readonly thinSortFilter?: ThinSortFilter;
+  readonly onSelectSort: (key: SortKey) => void;
+  readonly onToggleCompleted: () => void;
+  readonly onSelectPriority: (priority: Priority) => void;
+  readonly onClearCompleted: () => void;
+}) {
+  return (
+    <Menu>
+      <MenuTrigger asChild>
+        <Button ref={thinSortFilter?.trigger} type="button" variant="ghost" size="icon" aria-label="Sort and filter"
+          data-heir-thin-control={thinSortFilter === undefined ? undefined : sortFilterLayer}>
+          <SlidersHorizontal />
+        </Button>
+      </MenuTrigger>
+      <MenuContent data-heir-thin-layer={thinSortFilter === undefined ? undefined : sortFilterLayer} data-heir-thin-ready={thinSortFilter?.mark}>
+        {SORT_KEYS.map((key) => {
+          const ref = thinSortFilter?.sort(key);
+          return (
+            <MenuItem key={key} ref={ref} data-heir-thin-control={ref === undefined ? undefined : "reminders-items"} onSelect={() => onSelectSort(key)}>
+              <span className="flex-1">Sort by {SORT_LABELS[key]}</span>
+              {sort === key ? <Check aria-hidden className="size-4 text-primary" /> : null}
+            </MenuItem>
+          );
+        })}
+        <MenuItem ref={thinSortFilter?.completed} data-heir-thin-control={thinSortFilter === undefined ? undefined : "reminders-items"} onSelect={onToggleCompleted}>
+          <span className="flex-1">{showCompleted ? "Hide completed" : "Show completed"}</span>
+        </MenuItem>
+        {PRIORITY_FILTERS.map(({ value, label }) => {
+          const ref = thinSortFilter?.priority(value);
+          return (
+            <MenuItem key={value} ref={ref} data-heir-thin-control={ref === undefined ? undefined : "reminders-items"} onSelect={() => onSelectPriority(value)}>
+              <span className="flex-1">{label}</span>
+              {priorityFilter === value ? <Check aria-hidden className="size-4 text-primary" /> : null}
+            </MenuItem>
+          );
+        })}
+        {canClearCompleted ? (
+          <MenuItem destructive onSelect={onClearCompleted}>
+            <Trash2 aria-hidden className="size-4.5" />
+            Clear completed
+          </MenuItem>
+        ) : null}
+      </MenuContent>
+    </Menu>
+  );
+}
+
+function RemindersHeader({
+  heir,
+  drilledIn,
+  searching,
+  activeTitle,
+  canLeave,
+  thinBack,
+  canCreateItem,
+  canClearCompleted,
+  thinSortFilter,
+  sort,
+  showCompleted,
+  priorityFilter,
+  onLeave,
+  onSelectSort,
+  onToggleCompleted,
+  onSelectPriority,
+  onClearCompleted,
+  onNewReminder,
+}: {
+  readonly heir: Heir;
+  readonly drilledIn: boolean;
+  readonly searching: boolean;
+  readonly activeTitle: string;
+  readonly canLeave: boolean;
+  readonly thinBack?: string;
+  readonly canCreateItem: boolean;
+  readonly canClearCompleted: boolean;
+  readonly thinSortFilter?: ThinSortFilter;
+  readonly sort: SortKey;
+  readonly showCompleted: boolean;
+  readonly priorityFilter: Priority;
+  readonly onLeave: () => void;
+  readonly onSelectSort: (key: SortKey) => void;
+  readonly onToggleCompleted: () => void;
+  readonly onSelectPriority: (priority: Priority) => void;
+  readonly onClearCompleted: () => void;
+  readonly onNewReminder: () => void;
+}) {
+  const newReminder = (
+    <Button type="button" variant="ghost" size="icon" aria-label="New reminder" data-heir-thin-control={reminderDraftLayer} disabled={!canCreateItem} onClick={onNewReminder}>
+      <Plus />
+    </Button>
+  );
+  if (drilledIn && !searching) {
+    return (
+      <AppHeader
+        detail
+        title={activeTitle}
+        className={cn("shrink-0", launcherInnerHeader)}
+        leading={(
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Back"
+            data-heir-thin-control={thinBack === undefined ? undefined : "reminders-lists"}
+            data-heir-thin-ready={thinBack}
+            className="rounded-lg"
+            disabled={!canLeave}
+            onClick={onLeave}
+          >
+            <ChevronLeft />
+          </Button>
+        )}
+      >
+        <SortFilterMenu
+          sort={sort}
+          showCompleted={showCompleted}
+          priorityFilter={priorityFilter}
+          canClearCompleted={canClearCompleted}
+          thinSortFilter={thinSortFilter}
+          onSelectSort={onSelectSort}
+          onToggleCompleted={onToggleCompleted}
+          onSelectPriority={onSelectPriority}
+          onClearCompleted={onClearCompleted}
+        />
+        {newReminder}
+      </AppHeader>
+    );
+  }
+  return (
+    <AppHeader
+      title="Reminders"
+      className={cn("shrink-0", launcherFirstHeader)}
+      leading={<AppBack heir={heir} firstPage />}
+    >
+      {newReminder}
+    </AppHeader>
+  );
+}
+
+function RemindersModals({
+  snapshot,
+  hiddenIds,
+  completedCount,
+  listDialog,
+  canSubmitList,
+  listEditorReturn,
+  deletingList,
+  confirmClear,
+  onCloseListDialog,
+  onSubmitList,
+  onCloseDeleteList,
+  onDeleteList,
+  onConfirmClear,
+  onCancelClear,
+}: {
+  readonly snapshot: RemindersSnapshot;
+  readonly hiddenIds: ReadonlySet<string>;
+  readonly completedCount: number;
+  readonly listDialog: { readonly open: boolean; readonly editing: ReminderListRecord | null };
+  readonly canSubmitList: boolean;
+  readonly listEditorReturn?: ListEditorReturn;
+  readonly deletingList: ReminderListRecord | null;
+  readonly confirmClear: boolean;
+  readonly onCloseListDialog: () => void;
+  readonly onSubmitList: (name: string, color: ReminderListColor, icon: ReminderListIcon) => Promise<boolean>;
+  readonly onCloseDeleteList: () => void;
+  readonly onDeleteList: (listId: string, mode: DeleteMode) => void;
+  readonly onConfirmClear: () => void;
+  readonly onCancelClear: () => void;
+}) {
+  return (
+    <>
+      {listDialog.open ? (
+        <ListEditorDialog key={listDialog.editing?.id ?? "new"} open initial={listDialog.editing} canSubmit={canSubmitList} returnTo={listEditorReturn} onClose={onCloseListDialog} onSubmit={onSubmitList} />
+      ) : null}
+      <DeleteListDialog
+        list={deletingList}
+        itemCount={deletingList ? snapshot.items.filter((item) => item.listId === deletingList.id && !hiddenIds.has(item.id)).length : 0}
+        onClose={onCloseDeleteList}
+        onDelete={onDeleteList}
+      />
+      <ConfirmDialog screen="asks" open={confirmClear} title="Clear completed?" confirmLabel="Clear" destructive onConfirm={onConfirmClear} onCancel={onCancelClear}>
+        {`${completedCount} ${completedCount === 1 ? "item" : "items"}`}
+      </ConfirmDialog>
+    </>
+  );
+}
+
+/** The reminders the phone holds and the minute Reminders shows them at, each read from its shelf. */
+function useRemindersShelves(runtime: Shown<Resident | RemindersMachines>["runtime"]) {
+  const store = useMemo(() => runtime.runSync(Effect.map(RemindersShelf, (service) => service.store)), [runtime]);
+  const nowShelf = useMemo(() => runtime.runSync(Effect.map(RemindersNowShelf, (service) => service.shelf)), [runtime]);
+  return { store, storeView: useStore(store), nowMs: useStore(nowShelf) };
+}
+
+function buildRemindersThinOffers(
+  state: NonNullable<ReturnType<typeof useRemindersMachine>["state"]>,
+  can: ReturnType<typeof useRemindersMachine>["can"],
+  readiness: string | undefined,
+  sortableList: boolean,
+  drilledIn: boolean,
+  completedCriteria: NonNullable<ReturnType<typeof useRemindersMachine>["state"]>["filter"],
+  toggleCompleted: { readonly type: "setFilter"; readonly criteria: NonNullable<ReturnType<typeof useRemindersMachine>["state"]>["filter"] },
+  changePriority: (priority: Priority) => { readonly type: "setFilter"; readonly criteria: NonNullable<ReturnType<typeof useRemindersMachine>["state"]>["filter"] },
+) {
+  const thinSortFilter = readiness !== undefined && sortableList && can(toggleCompleted)
+    ? sortFilterOffer(readiness, {
+      sort: (sort) => can({ type: "setSort", sort }) ? listMark({ ...state, sort }) : undefined,
+      completed: listMark({ ...state, filter: completedCriteria }),
+      priority: (priority) => {
+        const change = changePriority(priority);
+        return can(change) ? listMark({ ...state, filter: change.criteria }) : undefined;
+      },
+    }) : undefined;
+  const thinSmartList = (view: SmartView) => readiness !== undefined && !drilledIn && can({ type: "selectSmartView", view })
+    ? { "data-heir-thin-control": "reminders-items" as const, "data-heir-thin-ready": listMark({ ...state, view: { tag: "Smart", view } }) } : undefined;
+  return { thinSortFilter, thinSmartList };
+}
+
+type SearchDraft = { readonly query: string; readonly revision: number };
+
+function overviewSearchBindings(source: SearchDraft, current: (searching: boolean) => boolean, change: (query: string) => void, visit: string) {
+  const layer = "reminders-lists";
+  const capture = (input: HTMLInputElement) => {
+    const root = input.closest(`[data-heir-thin-layer='${layer}']`);
+    const panel = input.closest<HTMLElement>("[data-reminders-search-ready]");
+    if (!root || !panel) return undefined;
+    const drawn = ({ query, revision }: SearchDraft) => {
+      const searching = query.trim() !== "";
+      return root.contains(panel) && panel.contains(input) && current(searching)
+        && input.value === query && input.dataset.heirDraftRevision === String(revision)
+        && panel.dataset.remindersSearchReady === String(revision)
+        && panel.querySelector(searching ? "[data-reminders-search-results]" : "[aria-label='Smart lists']") !== null;
+    };
+    if (!drawn(source)) return undefined;
+    return { root, after: (query: string) => drawn({ query, revision: source.revision + 1 }) };
+  };
+  return {
+    field: (input: HTMLInputElement | null) => {
+      if (input === null) return undefined;
+      return bindScreenFill(input, (query) => {
+        const live = capture(input);
+        return live === undefined ? undefined : {
+          apply: () => change(query),
+          confirmed: () => live.after(query),
+        };
+      });
+    },
+    clear: (button: HTMLButtonElement | null) => {
+      if (button === null || source.query === "") return undefined;
+      return thinScreenDestination(button, () => {
+        const input = button.parentElement?.querySelector<HTMLInputElement>("input[type='search']");
+        const live = input ? capture(input) : undefined;
+        return live === undefined ? undefined : (anchor) => anchor === live.root && !button.isConnected && live.after("");
+      }, JSON.stringify([visit, source.revision]));
+    },
+  };
+}
+
+function RemindersSearchView({ standalone, searchMatches, listNames, nowMs, canCompleteItem, onToggleComplete, onEdit }: {
+  readonly standalone: boolean;
+  readonly searchMatches: ReadonlyArray<ReminderItemRecord>;
+  readonly listNames: ReadonlyMap<string, string>;
+  readonly nowMs: number;
+  readonly canCompleteItem: (item: ReminderItemRecord) => boolean;
+  readonly onToggleComplete: (id: string) => void;
+  readonly onEdit: (item: ReminderItemRecord) => void;
+}) {
+  return (
+    <div data-reminders-search-results="" data-screen-withheld={standalone ? "" : undefined} className="contents">
+      {searchMatches.length > 0 ? (
+        <ReminderItemsCard
+          heading={`${searchMatches.length} ${searchMatches.length === 1 ? "match" : "matches"}`}
+          items={searchMatches}
+          listNames={listNames}
+          showListBadge
+          nowMs={nowMs}
+          canCompleteItem={canCompleteItem}
+          onToggleComplete={onToggleComplete}
+          onEdit={onEdit}
+        />
+      ) : (
+        <EmptyState icon={<Search aria-hidden />} title="No matches" />
+      )}
+    </div>
+  );
+}
+
+function buildRemindersListEditorReturn({
+  runtime, state, store, storeView, standalone, open, ordinaryList, listLayer, marker, editing,
+}: {
+  readonly runtime: Shown<Resident | RemindersMachines>["runtime"];
+  readonly state: RemindersState;
+  readonly store: ReturnType<typeof useRemindersShelves>["store"];
+  readonly storeView: ReturnType<typeof useRemindersShelves>["storeView"];
+  readonly standalone: boolean;
+  readonly open: boolean;
+  readonly ordinaryList: boolean;
+  readonly listLayer: "reminders-items" | "reminders-lists";
+  readonly marker: string;
+  readonly editing: ReminderListRecord | null;
+}): ListEditorReturn | undefined {
+  if (!standalone || !open || !ordinaryList) return undefined;
+  return {
+    layer: listLayer,
+    marker,
+    current: () => {
+      const live = runtime.runSync(Effect.flatMap(RemindersMachine, (machine) => machine.get()));
+      return live.front && !live.searchOpen && live.selectedId === 0 && live.sync.ticket === state.sync.ticket
+        && live.sync.status === state.sync.status && listMark(live) === marker && store.snapshot() === storeView;
+    },
+    ...(state.sync.status === "Loaded" && state.write.outcome !== "Sent" && state.undo.holding !== "Held"
+      ? { save: (name: string, color: ReminderListColor, icon: ReminderListIcon, current: () => Promise<boolean>) =>
+        runtime.runPromise(saveReviewedReminderList(editing, name, color, icon, async () => {
+          if (!await current()) return false;
+          const live = runtime.runSync(Effect.flatMap(RemindersMachine, (machine) => machine.get()));
+          return live.owner === state.owner && live.front && !live.searchOpen && live.selectedId === 0 && listMark(live) === marker;
+        })) }
+      : {}),
+  };
+}
+
+function canCompleteReminderItem(state: RemindersState, store: ReturnType<typeof useRemindersShelves>["store"], nowMs: number, item: ReminderItemRecord): boolean {
+  const specId = store.specIdForItem(item.id);
+  if (specId <= 0) return false;
+  const recurring = !item.completed && item.recurrence !== "none" && item.dueDate !== null;
+  const nextDueDate = recurring && item.dueDate !== null ? advanceDueDate(item.dueDate, item.recurrence) : item.dueDate;
+  const nextDueDay = civilDayFromString(nextDueDate) ?? (civilDayFromString(item.dueDate) ?? civilDayNumber(nowMs)) + 1;
+  return offersToggleComplete(state, specId, nextDueDay);
+}
+
+/** Main Reminders screen: Smart Lists overview, Custom Lists, live search, quick add, sort/filter, and the editor page in their place while it is open. */
+export function Reminders({ heir, runtime }: Shown<Resident | RemindersMachines>) {
+  const { state, can, send } = useTimed(runtime, useRemindersMachine);
+  const editing = useEditorMachine(runtime, (editor) => editor?.open === true).state === true;
+  const { store, storeView, nowMs } = useRemindersShelves(runtime);
+  const standalone = use(StandaloneView) === "Reminders";
+  const [searchDraft, setSearchDraft] = useState<SearchDraft>({ query: "", revision: 0 });
+  const shownSearch = useDeferredValue(searchDraft);
+  const searchQuery = searchDraft.query;
+  const shownQuery = shownSearch.query;
+  const [listDialog, setListDialog] = useState<{ readonly open: boolean; readonly editing: ReminderListRecord | null }>({ open: false, editing: null });
+  const [deletingList, setDeletingList] = useState<ReminderListRecord | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const { snapshot, hiddenIds, syncError } = storeView;
+  const listNames = useMemo(() => new Map(snapshot.lists.map((list) => [list.id, list.name])), [snapshot.lists]);
+  const counts = useMemo(() => computeSmartCounts(snapshot.items, hiddenIds, nowMs), [snapshot.items, hiddenIds, nowMs]);
+  const searchingShown = shownQuery.trim() !== "";
+  const sort = state?.sort;
+  const searchMatches = useMemo(() => (searchingShown && sort !== undefined ? sortReminders(searchReminders(snapshot.items, shownQuery, hiddenIds), sort) : []), [searchingShown, sort, snapshot.items, shownQuery, hiddenIds]);
+  const handleToggleComplete = useCallback((id: string) => { void runtime.runPromise(toggleReminderComplete(id, store.findItem(id)?.revision)); }, [runtime, store]);
+  const openEditEditor = useCallback((item: ReminderItemRecord) => {
+    const specId = store.specIdForItem(item.id);
+    if (specId > 0 && can({ type: "openItem", itemId: specId })) void send({ type: "openItem", itemId: specId });
+    void runtime.runPromise(beginEditReminder(item));
+  }, [store, can, send, runtime]);
+
+  if (!state) return (
+    <section aria-label="Reminders" aria-busy className={cn("flex min-h-0 flex-1 flex-col", launcherTop)}>
+      <AppHeader title="Reminders" className={cn("shrink-0", launcherFirstHeader)} leading={<AppBack heir={heir} firstPage />} />
+    </section>
+  );
+  const activeView = state.view;
+  const drilledIn = activeView.tag !== "Overview";
+  const listLayer = drilledIn ? "reminders-items" : "reminders-lists";
+  const todayStr = quickDatePresets(nowMs).today;
+  const searching = searchQuery.trim() !== "";
+  const changeSearch = (query: string) => {
+    setSearchDraft(({ revision }) => ({ query, revision: revision + 1 }));
+    void send({ type: "setSearchOpen", open: query.trim() !== "" });
+  };
+  const activeList = activeView.tag === "CustomList"
+    ? snapshot.lists.find((list) => store.specIdForList(list.id) === activeView.listId) ?? snapshot.lists[0]
+    : undefined;
+  const activeListId = activeList?.id ?? DEFAULT_LIST_ID;
+  const activeListSpecId = Math.max(1, store.specIdForList(activeListId));
+  const activeTitle = searching
+    ? "Search"
+    : activeView.tag === "Smart"
+      ? smartTitle(activeView.view)
+      : activeList?.name ?? "Reminders";
+  const completedCriteria = { ...state.filter, showCompleted: !state.filter.showCompleted };
+  const toggleCompleted = { type: "setFilter", criteria: completedCriteria } as const;
+  const changePriority = (priority: Priority) => ({ type: "setFilter", criteria: { ...state.filter, priority } } as const);
+  const shownCustomList = activeView.tag === "CustomList" && activeList !== undefined && store.specIdForList(activeList.id) === activeView.listId;
+  const sortableList = shownCustomList || (activeView.tag === "Smart" && activeView.view === "AllView");
+  const ordinaryList = state.front && !state.searchOpen && !searching && !searchingShown && deletingList === null && !confirmClear;
+  const marker = listMark(state);
+  const readiness = ordinaryList && !listDialog.open ? marker : undefined;
+  const listEditorReturn = buildRemindersListEditorReturn({
+    runtime, state, store, storeView, standalone, open: listDialog.open, ordinaryList, listLayer, marker, editing: listDialog.editing,
+  });
+  const searchScoped = standalone && !drilledIn && state.front && state.sync.status === "Loaded" && state.selectedId === 0
+    && !listDialog.open && deletingList === null && !confirmClear;
+  const thinSearch = searchScoped && shownSearch === searchDraft && searching === state.searchOpen
+    ? overviewSearchBindings(searchDraft, (open) => {
+      const live = runtime.runSync(Effect.flatMap(RemindersMachine, (machine) => machine.get()));
+      return live.front && live.searchOpen === open && live.selectedId === 0 && live.sync.status === "Loaded"
+        && live.sync.ticket === state.sync.ticket && listMark(live) === listMark(state) && store.snapshot() === storeView;
+    }, changeSearch, JSON.stringify([listMark(state), state.sync.ticket])) : undefined;
+  const { thinSortFilter, thinSmartList } = buildRemindersThinOffers(
+    state, can, readiness, sortableList, drilledIn, completedCriteria, toggleCompleted, changePriority,
+  );
+
+  const canCreateList = can({ type: "createList" });
+  const canClearCompleted = can({ type: "clearCompleted" });
+  const canCreateItem = can({
+    type: "createItem",
+    spec: { listId: activeListSpecId, hasDue: false, dueDay: 0, hasDueTime: false, dueMinute: 0, repeat: "NoRepeat", priority: "NoPriority" },
+  });
+  const canRenameListRecord = (list: ReminderListRecord): boolean => {
+    const specId = store.specIdForList(list.id);
+    return specId > 0 && can({ type: "renameList", listId: specId });
+  };
+  const canDeleteListRecord = (list: ReminderListRecord): boolean => {
+    const specId = store.specIdForList(list.id);
+    return !list.isDefault && specId > 1 && can({ type: "deleteList", listId: specId, mode: "ReassignToDefault" });
+  };
+  const canCompleteItem = (item: ReminderItemRecord): boolean => canCompleteReminderItem(state, store, nowMs, item);
+  const runVoid = (work: Effect.Effect<unknown, unknown, Resident | RemindersMachines>) => { void runtime.runPromise(work); };
+  const openSmart = (view: SmartView) => { if (can({ type: "selectSmartView", view })) void send({ type: "selectSmartView", view }); };
+  const openCustomList = (list: ReminderListRecord) => {
+    const specId = store.specIdForList(list.id);
+    if (specId > 0 && can({ type: "selectCustomList", listId: specId })) void send({ type: "selectCustomList", listId: specId });
+  };
+  const showLists = () => { if (can({ type: "showLists" })) void send({ type: "showLists" }); };
+  const defaultQuickDue = activeView.tag === "Smart" && (activeView.view === "TodayView" || activeView.view === "ScheduledView") ? todayStr : null;
+  const openNewEditor = () => { if (canCreateItem) runVoid(beginNewReminder(activeListId, { dueDate: defaultQuickDue })); };
+  const handleSaveDraft = () => { runVoid(saveReminderDraft()); };
+  const handleDeleteItem = (id: string): Promise<void> => runtime.runPromise(deleteReminderItem(id, store.findItem(id)?.revision)).then(() => undefined, () => undefined);
+  const handleQuickAdd = (title: string, dueDate: string | null): Promise<boolean> =>
+    runtime.runPromise(createReminderItem({ listId: activeListId, title, dueDate })).then((created) => created !== undefined, () => false);
+  const handleListSubmit = (name: string, color: ReminderListColor, icon: ReminderListIcon): Promise<boolean> =>
+    runtime.runPromise(listDialog.editing ? updateReminderList(listDialog.editing.id, name, color, icon) : createReminderList(name, color, icon)).then((saved) => saved !== undefined, () => false);
+  const handleDeleteList = (listId: string, mode: DeleteMode) => { runVoid(deleteReminderList(listId, mode)); };
+  const wireFilter = { showCompleted: state.filter.showCompleted, priority: specToPriority(state.filter.priority) };
+  const detailItems = activeView.tag !== "Overview" && !searchingShown
+    ? selectViewItems(snapshot.items, activeView.tag === "Smart" ? { kind: "smart", view: activeView.view } : { kind: "list", listId: activeListId }, wireFilter, state.sort, hiddenIds, nowMs)
+    : [];
+
+  if (editing) {
+    return (
+      <ReminderEditorPage
+        runtime={runtime}
+        lists={snapshot.lists}
+        returnLayer={listLayer}
+        canDelete={state.selectedId === 0 || offersDeleteItem(state, state.selectedId)}
+        onSave={handleSaveDraft}
+        onDelete={handleDeleteItem}
+      />
+    );
+  }
+
+  return (
+    <>
+      <section aria-label="Reminders" data-heir-thin-layer={listLayer} data-heir-thin-ready={readiness}
+        className={cn("flex min-h-0 flex-1 flex-col", launcherTop)}>
+        <RemindersHeader
+          heir={heir}
+          drilledIn={drilledIn}
+          searching={searching}
+          activeTitle={activeTitle}
+          canLeave={can({ type: "showLists" })}
+          thinBack={readiness !== undefined && drilledIn ? listMark({ ...state, view: { tag: "Overview" } }) : undefined}
+          canCreateItem={canCreateItem}
+          canClearCompleted={state.view.tag === "Smart" && state.view.view === "CompletedView" && counts.CompletedView > 0 && canClearCompleted}
+          thinSortFilter={thinSortFilter}
+          sort={state.sort}
+          showCompleted={state.filter.showCompleted}
+          priorityFilter={state.filter.priority}
+          onLeave={showLists}
+          onSelectSort={(key) => { if (can({ type: "setSort", sort: key })) void send({ type: "setSort", sort: key }); }}
+          onToggleCompleted={() => { if (can(toggleCompleted)) void send(toggleCompleted); }}
+          onSelectPriority={(priority) => {
+            const change = changePriority(priority);
+            if (can(change)) void send(change);
+          }}
+          onClearCompleted={() => setConfirmClear(true)}
+          onNewReminder={openNewEditor}
+        />
+
+        <div data-reminders-search-ready={searchScoped ? shownSearch.revision : undefined}
+          className={cn("flex min-h-0 flex-1 touch-pan-y flex-col gap-3.5 overflow-y-auto px-4 pt-2", dockClearance)}>
+          {!drilledIn || searching ? (
+            <SearchField
+              ref={thinSearch?.field}
+              aria-label="Search reminders"
+              data-heir-thin-control={thinSearch === undefined ? undefined : ""}
+              data-heir-draft-revision={searchScoped ? searchDraft.revision : undefined}
+              data-screen-value-withheld={standalone ? "" : undefined}
+              placeholder="Search reminders"
+              value={searchQuery}
+              clearButtonProps={thinSearch !== undefined && searchQuery !== ""
+                ? { ref: thinSearch.clear, "data-heir-thin-control": "reminders-lists", "data-consequence": "none" } : undefined}
+              onValueChange={changeSearch}
+            />
+          ) : null}
+
+          {syncError ? (
+            <div role="status" className="flex items-center gap-2 self-start rounded-full bg-secondary px-3 py-1.5 text-xs font-medium text-muted-foreground">
+              <StatusDot status="warn" label={syncError} />
+              <span>{syncError}</span>
+            </div>
+          ) : null}
+
+          {searchingShown ? (
+            <RemindersSearchView standalone={standalone} searchMatches={searchMatches} listNames={listNames} nowMs={nowMs}
+              canCompleteItem={canCompleteItem} onToggleComplete={handleToggleComplete} onEdit={openEditEditor} />
+          ) : activeView.tag === "Overview" ? (
+            <RemindersOverview
+              counts={counts}
+              lists={snapshot.lists}
+              snapshot={snapshot}
+              hiddenIds={hiddenIds}
+              canCreateList={canCreateList}
+              canRenameList={canRenameListRecord}
+              canDeleteList={canDeleteListRecord}
+              thinSmartList={thinSmartList}
+              onOpenSmart={openSmart}
+              onOpenCustomList={openCustomList}
+              onNewList={() => setListDialog({ open: true, editing: null })}
+              onRenameList={(list) => setListDialog({ open: true, editing: list })}
+              onDeleteList={setDeletingList}
+            />
+          ) : (
+            <RemindersDetail
+              viewTag={activeView.tag}
+              smartView={activeView.tag === "Smart" ? activeView.view : null}
+              activeList={activeList}
+              detailItems={detailItems}
+              lists={snapshot.lists}
+              listNames={listNames}
+              completedCount={counts.CompletedView}
+              defaultQuickDue={defaultQuickDue}
+              quickListReady={activeView.tag === "Smart" || shownCustomList ? readiness : undefined}
+              nowMs={nowMs}
+              canCreateItem={canCreateItem}
+              canClearCompleted={canClearCompleted}
+              canCompleteItem={canCompleteItem}
+              canRenameActive={activeList ? canRenameListRecord(activeList) : false}
+              canDeleteActive={activeList ? canDeleteListRecord(activeList) : false}
+              onQuickAdd={handleQuickAdd}
+              onClearCompleted={() => setConfirmClear(true)}
+              onToggleComplete={handleToggleComplete}
+              onEdit={openEditEditor}
+              onRenameList={(list) => setListDialog({ open: true, editing: list })}
+              onDeleteList={setDeletingList}
+            />
+          )}
+        </div>
+      </section>
+
+      <RemindersModals
+        snapshot={snapshot}
+        hiddenIds={hiddenIds}
+        completedCount={counts.CompletedView}
+        listDialog={listDialog}
+        canSubmitList={listDialog.editing ? canRenameListRecord(listDialog.editing) : canCreateList}
+        listEditorReturn={listEditorReturn}
+        deletingList={deletingList}
+        confirmClear={confirmClear}
+        onCloseListDialog={() => setListDialog({ open: false, editing: null })}
+        onSubmitList={handleListSubmit}
+        onCloseDeleteList={() => setDeletingList(null)}
+        onDeleteList={handleDeleteList}
+        onConfirmClear={() => {
+          setConfirmClear(false);
+          runVoid(clearCompletedReminders());
+        }}
+        onCancelClear={() => setConfirmClear(false)}
+      />
+    </>
+  );
+}

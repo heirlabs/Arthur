@@ -1,0 +1,19 @@
+name: Retire merged PR promotion checks
+
+on:
+  workflow_dispatch:
+
+
+permissions: {}
+
+concurrency:
+  group: promotion-refs/pull/${{ github.event.pull_request.number }}/merge
+  cancel-in-progress: true
+
+jobs:
+  merged-pr-retired:
+    name: Retire old PR promotion checks
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1

@@ -1,0 +1,113 @@
+// spec/app/notices/index.md
+package es.heir.phone;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationChannelGroup;
+import android.app.NotificationManager;
+import android.content.Context;
+import android.os.Build;
+import java.util.Objects;
+
+final class HeirNotificationChannels {
+ private HeirNotificationChannels() {}
+ static final String ASSISTANT = "heir.group.assistant", MAIL_AND_BRIEFS = "heir.group.mail-briefs", WORKFLOWS = "heir.group.workflows", ONGOING = "heir.group.ongoing";
+ static final String AGENT_STATUS_CHANNEL = "eliza-agent";
+
+ record Group(String id, int name) {}
+ record Row(String id, int name, int description, String group) {}
+
+ static final Group[] GROUPS = {
+  new Group(ASSISTANT, R.string.heir_channel_group_assistant),
+  new Group(MAIL_AND_BRIEFS, R.string.heir_channel_group_mail_briefs),
+  new Group(WORKFLOWS, R.string.heir_channel_group_workflows),
+  new Group(ONGOING, R.string.heir_channel_group_ongoing),
+ };
+ static final Row[] ROWS = {
+  new Row(AGENT_STATUS_CHANNEL, 0, 0, ASSISTANT),
+  new Row(InboxNoticeDelivery.CHANNEL, R.string.heir_gmail_channel_name, R.string.heir_gmail_channel_description, MAIL_AND_BRIEFS),
+ };
+
+ static NotificationChannel configureAgentStatusChannel(NotificationChannel channel) {
+  return configureAgentStatusChannel(channel, channel.hasUserSetImportance());
+ }
+
+ private static NotificationChannel configureAgentStatusChannel(NotificationChannel channel, boolean preserveImportance) {
+  if (!preserveImportance && channel.getImportance() > NotificationManager.IMPORTANCE_MIN) {
+   channel.setImportance(NotificationManager.IMPORTANCE_MIN);
+  }
+  channel.setShowBadge(false);
+  channel.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+   channel.setBlockable(true);
+  }
+  return channel;
+ }
+
+ static Notification configureAgentStatusNotification(Context context, Notification base) {
+  Notification.Builder builder = Notification.Builder.recoverBuilder(context, base)
+   .setCategory(Notification.CATEGORY_SERVICE)
+   .setVisibility(Notification.VISIBILITY_SECRET)
+   .setLocalOnly(true);
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+   builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED);
+  }
+  return builder.build();
+ }
+
+ private static boolean needsAgentStatusUpgrade(NotificationChannel existing) {
+  boolean unlockNeeded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !existing.isBlockable();
+  boolean quietImportanceNeeded = !existing.hasUserSetImportance() && existing.getImportance() > NotificationManager.IMPORTANCE_MIN;
+  return unlockNeeded || quietImportanceNeeded;
+ }
+
+ static NotificationChannel normalizedChannel(Context context, Row row, NotificationChannel existing) {
+  CharSequence existingName = existing.getName();
+  String currentName = existingName == null ? "" : existingName.toString();
+  String name = row.name() == 0 ? currentName : context.getString(row.name());
+  String description = row.description() == 0 ? existing.getDescription() : context.getString(row.description());
+  String group = existing.getGroup() != null ? existing.getGroup() : row.group();
+  boolean agentStatus = AGENT_STATUS_CHANNEL.equals(row.id());
+  boolean needsQuietUpgrade = agentStatus && needsAgentStatusUpgrade(existing);
+  if (!needsQuietUpgrade && Objects.equals(name, currentName) && Objects.equals(description, existing.getDescription()) && Objects.equals(group, existing.getGroup())) {
+   return null;
+  }
+  NotificationChannel next = new NotificationChannel(row.id(), name, existing.getImportance());
+  next.setDescription(description);
+  next.setGroup(group);
+  if (agentStatus) configureAgentStatusChannel(next, existing.hasUserSetImportance());
+  return next;
+ }
+
+ static void describe(Context context) {
+  try {
+   NotificationManager manager = context.getSystemService(NotificationManager.class);
+   if (manager == null) return;
+   for (Row row : ROWS) {
+    NotificationChannel existing = manager.getNotificationChannel(row.id());
+    if (existing == null) continue;
+    NotificationChannel next = normalizedChannel(context, row, existing);
+    if (next == null) continue;
+    String group = next.getGroup();
+    if (group != null && group.equals(row.group()) && !hasGroup(manager, group)) {
+     manager.createNotificationChannelGroup(new NotificationChannelGroup(group, context.getString(groupName(group))));
+    }
+    manager.createNotificationChannel(next);
+   }
+  } catch (RuntimeException unavailable) {
+   android.util.Log.w("HeirNotificationChannels", "Channel groups unchanged");
+  }
+ }
+
+ private static boolean hasGroup(NotificationManager manager, String id) {
+  for (NotificationChannelGroup group : manager.getNotificationChannelGroups()) {
+   if (id.equals(group.getId())) return true;
+  }
+  return false;
+ }
+
+ private static int groupName(String id) {
+  for (Group group : GROUPS) if (group.id().equals(id)) return group.name();
+  throw new IllegalArgumentException("Unknown channel group");
+ }
+}

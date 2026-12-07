@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="es.heir.phone" />
+        <package android:name="es.heir.phone.os.settings" />
+        <package android:name="es.heir.phone.os.overlay" />
+        <intent>
+            <action android:name="es.heir.phone.ipc.ACTION_AGENT_BROKER" />
+        </intent>
+        <intent>
+            <action android:name="es.heir.phone.ipc.ACTION_CONTEXT_REGISTRY" />
+        </intent>
+    </queries>
+</manifest>

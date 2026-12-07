@@ -1,0 +1,2 @@
+-keep class es.heir.phone.themebridge.HeirThemeBridge { *; }
+-keep class es.heir.phone.themebridge.HeirThemeCatalog { *; }

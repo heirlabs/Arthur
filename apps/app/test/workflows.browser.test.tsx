@@ -1,0 +1,260 @@
+import { Effect } from "effect";
+import { expect, it, onTestFinished } from "vitest";
+import { page, userEvent } from "vitest/browser";
+import { Machine as Conversation } from "../gen/app__assistant.effect.vibe";
+import { Machine as Shell } from "../gen/app__shell.effect.vibe";
+import { Machine as Clock } from "../gen/app__workflows__clock.effect.vibe";
+import assistant from "../src/assistant/index.tsx";
+import { fillElement, seeScreen } from "../src/assistant/screen-dom.ts";
+import workflows from "../src/workflows/index.tsx";
+import { closeAll, coverLifted, only, open, openOver, until } from "./heir.tsx";
+import { holdHomeRole, scene, services } from "./fakes/scene.ts";
+import { textReview } from "./fakes/text-review.ts";
+import { fakeWorld } from "./fakes/world.vibe";
+import { bindDirect, deviceReceipts, proposeDirect, setAskFirst } from "./review-support.tsx";
+import "../src/main.css";
+
+async function openWorkflowControl(id: string, operation: Parameters<typeof textReview>[2]) {
+  const world = { ...scene(), phone: true, image: true };
+  holdHomeRole(world);
+  const review = textReview(world.notes.owner, id, operation);
+  world.telephony.textReview = review;
+  const { heir } = await open(world, only("home", "assistant", "notice", "view:Workflows"));
+  await coverLifted(heir);
+  await heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Workflows" })));
+  return { heir, world, review };
+}
+
+// spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+it('Ask to refresh Workflows from the filter sheet (spec/app/workflows/list.md, "Story: Find a workflow")', async () => {
+  onTestFinished(closeAll);
+  await page.viewport(390, 844);
+  const { heir, world, review } = await openWorkflowControl("press-refresh-workflows", { type: "screen_press", label: "Refresh list" });
+
+  const rows = page.getByRole("list", { name: "Workflows", exact: true });
+  await expect.element(rows.getByText("Desk check", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Filter workflows", exact: true }).click();
+  const filters = page.getByRole("dialog", { name: "Filter workflows", exact: true });
+  await expect.element(filters.getByRole("button", { name: "Refresh list", exact: true })).toBeEnabled();
+  await filters.getByRole("button", { name: "Open conversation" }).click();
+  await filters.getByRole("textbox", { name: "Message Arthur" }).fill("Press Refresh list");
+
+  const prompt = world.workflows.prompts.get("desk-check");
+  if (prompt === undefined) throw new Error("The resident fixture has no desk check");
+  world.workflows.prompts.set(prompt.id, { ...prompt, displayName: "Refreshed desk check" });
+  world.ask.metadata = [];
+  world.ask.nextReplyChunks = ["Refreshing your workflows."];
+  world.ask.nextActions = () => bindDirect(world, review);
+  await filters.getByRole("button", { name: "Send", exact: true }).click();
+  await deviceReceipts(heir, review).toEqual([expect.objectContaining({ outcome: "applied", operationId: "press-refresh-workflows" }) as unknown]);
+  const metadata = world.ask.metadata.at(-1);
+  expect(metadata).toMatchObject({ screen: { view: "workflows", layer: "Filter workflows" } });
+  expect(metadata).toHaveProperty("screen.controls", expect.arrayContaining([
+    expect.objectContaining({ label: "Refresh list", role: "button" }) as unknown,
+  ]) as unknown);
+  expect(metadata).not.toHaveProperty("screen.controls", expect.arrayContaining([
+    expect.objectContaining({ label: "Send" }) as unknown,
+  ]) as unknown);
+  await expect.element(filters).not.toBeInTheDocument();
+  await expect.element(rows.getByText("Refreshed desk check", { exact: true })).toBeVisible();
+  expect({ changes: world.workflows.changes, created: world.workflows.created, run: world.workflows.run }).toEqual({
+    changes: [], created: [], run: false,
+  });
+});
+
+// spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+it('Cancels and discards in the Launcher prompt (spec/app/workflows/generate.md, "Story: Have the agent draft a workflow")', async () => {
+  onTestFinished(closeAll);
+  await page.viewport(390, 844);
+  const world = { ...scene(), phone: true, image: true };
+  holdHomeRole(world);
+  world.workflows.catalogGeneration = 1;
+  const reviews = {
+    Cancel: textReview(world.notes.owner, "launcher-workflow-cancel", { type: "screen_press", label: "Cancel" }),
+    Discard: textReview(world.notes.owner, "launcher-workflow-discard", { type: "screen_press", label: "Discard" }),
+  };
+  world.telephony.textReview = reviews.Cancel;
+  world.workflows.generatedDraft = {
+    version: 1, name: "Private generated name", description: "Private generated description", trigger: { kind: "manual" },
+    steps: [{ id: "private-step", kind: "Read", operation: "supplied_text", text: "Private generated words" }],
+  };
+  const requested = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const replied = Promise.withResolvers<void>();
+  let generationCount = 0;
+  const { agent } = services(world);
+  const { heir } = await openOver(fakeWorld(world, { agent: async (request) => {
+    if (new URL(request.url).pathname === "/api/workflow/phone/generate" && ++generationCount === 1) {
+      const response = await agent(request);
+      requested.resolve();
+      await release.promise;
+      replied.resolve();
+      return response;
+    }
+    return agent(request);
+  } }), only("home", "assistant", "notice", "view:Workflows"), world);
+  await coverLifted(heir);
+  await heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Workflows" })));
+  await page.getByRole("button", { name: "Add to Workflows", exact: true }).click();
+  await page.getByRole("button", { name: "More options", exact: true }).click();
+  await page.getByRole("button", { name: "Steps", exact: true }).click();
+  const name = page.getByRole("textbox", { name: "Name", exact: true });
+  await name.fill("Retained Launcher draft");
+  await page.getByRole("textbox", { name: "Text", exact: true }).fill("Retained supplied text");
+  await page.getByRole("button", { name: "Add step", exact: true }).click();
+  const originalName = name.element();
+  const draftStep = page.getByRole("list", { name: "Workflow steps", exact: true }).getByRole("listitem");
+  await expect.element(draftStep).toHaveTextContent("Supplied text");
+  const originalStep = draftStep.element();
+  const openPrompt = page.getByRole("button", { name: "Describe to Heir", exact: true });
+  const sheet = page.getByRole("dialog", { name: "Describe a workflow", exact: true });
+  const prompt = sheet.getByRole("textbox", { name: "What should it do?", exact: true });
+  const generate = sheet.getByRole("button", { name: "Draft workflow", exact: true });
+  const askToPress = async (label: "Cancel" | "Discard") => {
+    const review = reviews[label];
+    world.telephony.textReview = review;
+    const conversation = sheet.getByRole("button", { name: "Open conversation" });
+    expect(conversation.elements()).toHaveLength(1);
+    await conversation.click();
+    await sheet.getByRole("textbox", { name: "Message Arthur" }).fill(`Press ${label}`);
+    world.ask.metadata = [];
+    world.ask.nextReplyChunks = ["Working on the current prompt."];
+    world.ask.nextActions = () => bindDirect(world, review);
+    await sheet.getByRole("button", { name: "Send", exact: true }).click();
+    await expect.poll(() => world.ask.metadata?.at(-1)).toMatchObject({ screen: { view: "workflows", layer: "Describe a workflow",
+      controls: [{ role: "button", label }] } });
+    expect(JSON.stringify(world.ask.metadata.at(-1))).not.toMatch(/Private|Supplied text|Use draft|What should it do/u);
+    await deviceReceipts(heir, review).toEqual([expect.objectContaining({ outcome: "applied", operationId: review.proposal.id })]);
+  };
+  await openPrompt.click();
+  await prompt.fill("Private prompt retained after cancel");
+  try {
+    await generate.click();
+    await requested.promise;
+    await expect.element(generate).toBeDisabled();
+    await askToPress("Cancel");
+    await expect.element(sheet).not.toBeInTheDocument();
+    expect(name.element()).toBe(originalName);
+    if ((await heir.runtime.runPromise(Shell.use((shell) => shell.get()))).assistant !== "Bar") await heir.back();
+    await until(heir, heir.runtime, Shell, (state) => state.assistant === "Bar");
+    await openPrompt.click();
+    await expect.element(prompt).toHaveValue("Private prompt retained after cancel");
+  } finally {
+    release.resolve();
+  }
+  await replied.promise;
+  await expect.element(generate).toBeEnabled();
+  await generate.click();
+  const useDraft = sheet.getByRole("button", { name: "Use draft", exact: true });
+  await expect.element(useDraft).toBeEnabled();
+  const retainedPrompt = prompt.element();
+  const retainedSheet = sheet.element();
+  await askToPress("Discard");
+  await expect.element(useDraft).not.toBeInTheDocument();
+  expect(sheet.element()).toBe(retainedSheet);
+  expect(prompt.element()).toBe(retainedPrompt);
+  await expect.element(prompt).toHaveValue("Private prompt retained after cancel");
+  await sheet.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.element(sheet).not.toBeInTheDocument();
+  expect(draftStep.element()).toBe(originalStep);
+  expect([generationCount, world.workflows.created, world.workflows.changes, world.workflows.run]).toEqual([2, [], [], false]);
+}, 30_000);
+
+// spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+it('Ask to rename a workflow (spec/app/workflows/index.md, "Story: Change a workflow")', async () => {
+  onTestFinished(closeAll);
+  await page.viewport(390, 844);
+  const { heir, world, review } = await openWorkflowControl("press-workflow-change", { type: "screen_press", label: "Change" });
+
+  const workflow = page.getByRole("list", { name: "Workflows", exact: true }).getByText("Monthly statement", { exact: true });
+  await workflow.click();
+  await page.getByRole("button", { name: "Workflow actions", exact: true }).click();
+  const menu = page.getByRole("dialog", { name: "Workflow actions", exact: true });
+  await menu.getByRole("button", { name: "Open conversation" }).click();
+  await menu.getByRole("textbox", { name: "Message Arthur" }).fill("Press Change");
+
+  world.ask.metadata = [];
+  world.ask.nextReplyChunks = ["Opening the workflow name."];
+  world.ask.nextActions = () => bindDirect(world, review);
+  await menu.getByRole("button", { name: "Send", exact: true }).click();
+  await deviceReceipts(heir, review).toEqual([expect.objectContaining({ outcome: "applied", operationId: "press-workflow-change" }) as unknown]);
+  const metadata = world.ask.metadata.at(-1);
+  expect(metadata).toMatchObject({ screen: { view: "workflows", layer: "Workflow actions" } });
+  expect(metadata).toHaveProperty("screen.controls", expect.arrayContaining([
+    expect.objectContaining({ label: "Change", role: "button" }) as unknown,
+    expect.objectContaining({ label: "Remove workflow", consequence: "destructive" }) as unknown,
+  ]) as unknown);
+  await expect.element(menu).not.toBeInTheDocument();
+  const field = page.getByRole("textbox", { name: "Workflow name" });
+  await expect.element(field).toHaveValue("Monthly statement");
+  if ((await heir.runtime.runPromise(Shell.use((shell) => shell.get()))).assistant !== "Bar") await heir.back();
+  await until(heir, heir.runtime, Shell, (state) => state.assistant === "Bar");
+  await field.click();
+  const target = seeScreen(document)?.controls.find(({ control, near }) => near && control.label === "Workflow name");
+  if (target === undefined) throw new Error("The foreground editor did not expose its name");
+  expect(fillElement(target.element, "April statement")).toBe(true);
+  await expect.element(field).toHaveValue("April statement");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.element(field).not.toBeInTheDocument();
+  expect(world.workflows.changes).toEqual([]);
+});
+
+// spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+it('Ask Arthur drafts a Workflows Clock alarm (spec/app/workflows/clock.md, "Story: Describe an alarm for Clock")', async () => {
+  onTestFinished(closeAll);
+  await page.viewport(390, 844);
+  const label = "Morning focus";
+  const { heir, world, review } = await openWorkflowControl("fill-clock-handoff-label", { type: "screen_fill", label: "Alarm label", value: label });
+  const asking = assistant.runtime(heir);
+  const workflow = workflows.runtime(heir);
+  world.ask.metadata = [];
+  world.settings.clockAnswer = "opened";
+  await setAskFirst(heir, false);
+  await until(heir, asking, Conversation, (state) => state.ready && state.context.showing.tag === "App" && state.context.showing.view === "Workflows");
+
+  await page.getByRole("button", { name: "Add to Workflows", exact: true }).click();
+  const opener = page.getByRole("button", { name: "Clock alarms", exact: true });
+  await opener.click();
+  const clock = page.getByRole("dialog", { name: "Clock alarms", exact: true });
+  const field = clock.getByRole("textbox", { name: "Alarm label", exact: true });
+  const dock = clock.getByRole("region", { name: "Ask Arthur", exact: true });
+  await expect.element(field).toHaveValue("");
+  await dock.getByRole("button", { name: "Open conversation", exact: true }).click();
+  const ask = async (prompt: string, action: () => readonly unknown[]) => {
+    await dock.getByRole("textbox", { name: "Message Arthur" }).fill(prompt);
+    world.ask.nextReplyChunks = ["I can work with this Clock draft."];
+    world.ask.nextActions = action;
+    await dock.getByRole("button", { name: "Send", exact: true }).click();
+    await until(heir, asking, Conversation, (state) => state.turn.reply === "Complete");
+  };
+  const propose = (id: string, name: string) => proposeDirect(world, review, id, { type: "screen_press", label: name });
+  await ask(`Fill Alarm label with ${label}`, () => bindDirect(world, review));
+  await deviceReceipts(heir, review).toEqual([expect.objectContaining({ outcome: "applied", operationId: "fill-clock-handoff-label" }) as unknown]);
+  await expect.element(field).toHaveValue(label);
+  expect(world.ask.metadata.at(-1)).toMatchObject({ screen: { view: "workflows", layer: "Clock alarms", controls: expect.arrayContaining([
+    expect.objectContaining({ label: "Alarm label", role: "field" }) as unknown,
+    expect.objectContaining({ label: "Review Clock request", role: "button" }) as unknown,
+  ]) as unknown } });
+  expect(world.ask.metadata.at(-1)).not.toHaveProperty("screen.controls", expect.arrayContaining([expect.objectContaining({ label: "Add to Workflows" }) as unknown]) as unknown);
+
+  await ask("Press Review Clock request", propose("review-clock-handoff", "Review Clock request"));
+  await deviceReceipts(heir, review).toEqual([
+    expect.objectContaining({ outcome: "applied", operationId: "fill-clock-handoff-label" }) as unknown,
+    expect.objectContaining({ outcome: "applied", operationId: "review-clock-handoff" }) as unknown,
+  ]);
+  const confirmation = clock.getByRole("button", { name: "Confirm Clock request", exact: true });
+  await expect.element(confirmation).toBeVisible();
+  await ask("Press Confirm Clock request", propose("refuse-clock-handoff", "Confirm Clock request"));
+  expect(world.ask.metadata.at(-1)).not.toHaveProperty("screen.controls", expect.arrayContaining([expect.objectContaining({ label: "Confirm Clock request" }) as unknown]) as unknown);
+  expect(review.claims).not.toContain("refuse-clock-handoff");
+  expect((await workflow.runPromise(Clock.use((machine) => machine.get()))).handoff.id).toBe(0);
+  await clock.getByRole("button", { name: "Cancel Clock review", exact: true }).click();
+
+  await dock.getByRole("textbox", { name: "Message Arthur" }).click();
+  await userEvent.keyboard("{Escape}");
+  await until(heir, heir.runtime, Shell, (state) => state.assistant === "Bar");
+  await expect.element(clock).toBeVisible();
+  await heir.back();
+  await expect.element(clock).not.toBeInTheDocument();
+  await expect.element(opener).toHaveFocus();
+});

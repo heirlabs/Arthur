@@ -1,0 +1,135 @@
+// spec/app/photos/viewer.md, "Story: Edit a photo or trim a video"
+module editor {
+  // eslint-disable-next-line boundaries/no-unknown-dependencies -- Vite resolves the worker loader to this directory’s photo worker.
+  import Paint from "./photoCanvas.worker.ts?worker"
+  import { answered, isPhotoAnswer, keptPicture, photoLooks, photoPixels, type BrowserEditFrame, type PhotoAnswer, type PhotoJob, type PhotoTransform } from "./photoDraw.ts"
+
+  const photoBytes = 33_554_432
+
+  export async function photoRefusal(file: Blob, width: number, height: number): Promise<"Animated" | "TooLarge" | "NoEditor" | undefined> {
+    if (file.size > photoBytes || width * height > photoPixels) return "TooLarge"
+    if (file.type === "image/gif") return "Animated"
+    if (file.type === "image/webp" || file.type === "image/png") {
+      const data = new Uint8Array(await file.slice(0, 65_536).arrayBuffer())
+      if (file.type === "image/webp" && data[12] === 86 && data[13] === 80 && data[14] === 56 && data[15] === 88 && ((data[20] ?? 0) & 2) !== 0) return "Animated"
+      if (file.type === "image/png") {
+        const view = new DataView(data.buffer)
+        for (let at = 8; at + 8 <= data.length; at += 12 + view.getUint32(at)) {
+          const type = view.getUint32(at + 4)
+          if (type === 0x6163544c) return "Animated"
+          if (type === 0x49444154) break
+        }
+      }
+    }
+    return typeof createImageBitmap === "undefined" || !file.type.startsWith("image/") ? "NoEditor" : undefined
+  }
+
+  type Job = { readonly kind: "edit"; readonly edit: PhotoTransform } | { readonly kind: "thumbnail" }
+
+  /** One photo's drawing: its jobs, answered from the photo decoded once, and `close` once nothing more is asked. */
+  interface Painter {
+    ask(job: Job): Promise<PhotoAnswer>
+    close(): void
+  }
+
+  /** Draws and encodes in a worker, off the page's thread, wherever the platform has an offscreen canvas; on the page once the worker has stopped. */
+  function workerPainter(file: Blob): Painter {
+    const worker = new Paint()
+    const waiting = new Map<number, { readonly resolve: (answer: PhotoAnswer) => void; readonly reject: (cause: Error) => void }>()
+    let asked = 0
+    let stopped: "failed" | "closed" | undefined
+    let page: Painter | undefined
+    const stop = (why: string, end: "failed" | "closed") => {
+      stopped = end
+      worker.terminate()
+      for (const job of waiting.values()) job.reject(new Error(why))
+      waiting.clear()
+    }
+    worker.onmessage = ({ data }: MessageEvent<unknown>) => {
+      if (!isPhotoAnswer(data)) return stop("The photo editor's answer could not be read.", "failed")
+      waiting.get(data.id)?.resolve(data)
+      waiting.delete(data.id)
+    }
+    worker.onmessageerror = () => stop("The photo editor's answer could not be read.", "failed")
+    worker.onerror = () => stop("The photo editor stopped.", "failed")
+    return {
+      ask: (job) => {
+        if (stopped === "failed") return (page ??= pagePainter(file)).ask(job)
+        if (stopped === "closed") return Promise.reject(new Error("Editing ended."))
+        return new Promise((resolve, reject) => {
+          asked += 1
+          waiting.set(asked, { resolve, reject })
+          worker.postMessage({ ...job, id: asked, file } satisfies PhotoJob)
+        })
+      },
+      close: () => {
+        stop("Editing ended.", "closed")
+        page?.close()
+      },
+    }
+  }
+
+  function pagePainter(file: Blob): Painter {
+    const kept = keptPicture(file)
+    let asked = 0
+    return {
+      ask: (job) => {
+        asked += 1
+        return answered({ ...job, id: asked, file }, kept)
+      },
+      close: () => kept.close(),
+    }
+  }
+
+  const painterOf = (file: Blob): Painter => typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined" ? pagePainter(file) : workerPainter(file)
+
+  async function drawn(painter: Painter, edit: PhotoTransform): Promise<BrowserEditFrame> {
+    const answer = await painter.ask({ kind: "edit", edit })
+    if (answer.kind !== "edit") throw new Error(answer.kind === "failed" ? answer.why : "The photo could not be drawn.")
+    return answer.frame
+  }
+
+  /** The saved camera tile keeps only a small picture, separate from the original. */
+  export async function browserPhotoThumbnail(file: Blob): Promise<string | undefined> {
+    if (!file.type.startsWith("image/") || typeof createImageBitmap === "undefined") return undefined
+    const painter = painterOf(file)
+    try {
+      const answer = await painter.ask({ kind: "thumbnail" })
+      return answer.kind === "thumbnail" ? answer.thumbnail : undefined
+    } finally { painter.close() }
+  }
+
+  function editable(file: Blob, edit: PhotoTransform) {
+    if (![0, 1, 2, 3].includes(edit.turns) || !Object.hasOwn(photoLooks, edit.look) || file.size > photoBytes) throw new Error("This photo cannot be edited.")
+  }
+
+  /** The Blob in a successful preview is also the Blob made durable by Save. */
+  export async function renderBrowserPhoto(file: Blob, edit: PhotoTransform): Promise<BrowserEditFrame> {
+    editable(file, edit)
+    const painter = painterOf(file)
+    try { return await drawn(painter, edit) } finally { painter.close() }
+  }
+
+  let editing: { readonly file: Blob; readonly painter: Painter } | undefined
+
+  /** As `renderBrowserPhoto`, keeping `file` decoded for all the edits that follow until `forgetEditedPhoto`, so each look or turn only draws and encodes. */
+  export function renderEditedPhoto(file: Blob, edit: PhotoTransform): Promise<BrowserEditFrame> {
+    editable(file, edit)
+    if (editing?.file !== file) {
+      forgetEditedPhoto()
+      editing = { file, painter: painterOf(file) }
+    }
+    return drawn(editing.painter, edit)
+  }
+
+  /** Lets go of the photo the editor keeps decoded between its edits, once editing ends. */
+  export function forgetEditedPhoto(): void {
+    const kept = editing
+    editing = undefined
+    kept?.painter.close()
+  }
+}
+import { browserPhotoThumbnail, forgetEditedPhoto, photoRefusal, renderBrowserPhoto, renderEditedPhoto } from editor
+export { browserPhotoThumbnail, forgetEditedPhoto, photoRefusal, renderBrowserPhoto, renderEditedPhoto }
+export { photoLooks } from "./photoDraw.ts"
+export type { BrowserEditFrame, PhotoLook, PhotoTransform } from "./photoDraw.ts"

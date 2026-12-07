@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Protected custody comparison only; not production enrollment",
+  "sourceRecord": "07cd55b72cdc609c2707a4a89209a2b2b408bde3",
+  "osCertificateSha256": {
+    "releasekey": "b35940f556ec9d6f11e2e2c9395aae386295aac7837bc67c6f2c692701723eec",
+    "platform": "161b63245e12f16f03ba57767dc62892f3674234f206c9d8a826ce1cf75beec0",
+    "shared": "e9a2f1e9292c0b3737a91f5250d92ab67ac46b3172ee043f570ee9f14fcee337",
+    "media": "1e48e70ea950c0566b2101580b49cdf66fcf939e8d06cf75d300a5b25733d094",
+    "networkstack": "bfb2d1141306514ef8c294ababf1cbae832dc6b26f1ff7e782b1bba40e95d5ac",
+    "sdk_sandbox": "91ff45d548bcdeed77c2f57e65a12282294926fd0c22e3452c67298a6d6b956c",
+    "bluetooth": "45df44379d77e4b7e4c1197fd509d156db6f86646099a680feb28d5c826a234d",
+    "nfc": "29936948ca8f1e6ea0cdb736a910eac5fe06f25970f27bc25a290ac23c63b68f",
+    "apex": "e1e9264cba382f9d1b1a3c1dd940a70250a42a6f39d8be750d0d33a179bbd1d1"
+  },
+  "avbPublicKeySha256": "75867afe932adbcb132d7f8c437255de77bf62815aa995b06daaecaee189314c",
+  "appSignerSha256": "a976168a80fc1f163d3986fbbcdc93117713061700675773313f4eb7f805cdfa"
+}

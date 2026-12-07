@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android" android:duration="460" android:shareInterpolator="true">
+ <pathInterpolator android:controlX1="0.19" android:controlY1="1" android:controlX2="0.22" android:controlY2="1" />
+ <heir android:fromHeir="0" android:toHeir="1" />
+ <translate android:fromYDelta="3.5%p" android:toYDelta="0" />
+</set>

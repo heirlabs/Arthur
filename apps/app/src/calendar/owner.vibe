@@ -1,0 +1,155 @@
+// spec/app/calendar/index.md, "Story: See only my own account's calendar"; spec/app/calendar/index.md, "A changed owner clears the agent's rows, closes the open event and the Calendars sheet, and takes that owner's hidden calendars"; spec/app/calendar/editor.md, "Another owner signing in closes the editor; the old owner's slot keeps its edits"; spec/app/calendar/link.md, "A result shows only for the owner it ran for; another owner signing in ends setup and refuses its late answers"; spec/app/calendar/link.md, "Cloud overload is unavailable and retryable, never a changed account"; spec/app/calendar/deletions.md, "Another owner signing in drops a waiting deletion unsent, and says the event was not deleted"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import { CloudError } from "@elizaos/cloud"
+import * as Shell from "../../gen/app__shell.effect.vibe"
+import * as View from "../../gen/app__calendar.effect.vibe"
+import * as Editor from "../../gen/app__calendar__editor.effect.vibe"
+import { inFlight } from "../../gen/app__calendar__editor.ts"
+import * as Link from "../../gen/app__calendar__link.effect.vibe"
+import * as Held from "../../gen/app__calendar__deletions.effect.vibe"
+import { Agent, Cloud, Refused, ask } from "../platform/index.vibe"
+import { fromAreas } from "../home/cards.vibe"
+import { contained, started, together } from "../runtime/index.vibe"
+import { LinkCache } from "./link.vibe"
+import { Requests, Shown } from "./stores.vibe"
+
+const ownersKey = "heir.calendar.owners"
+
+/** Where `owner`'s hidden calendars are kept: each owner's choice in a slot of their own. */
+function hiddenKey(owner: number): string {
+  return `heir.calendar.hidden.${owner}`
+}
+
+const decodeIds = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)))
+const decodeHidden = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.Number)))
+
+/** The agent's calendar list, which says whether its calendar is connected and the summary each calendar goes by (eliza's `LifeOpsCalendarSummary`). */
+export schema Calendars {
+  readonly calendars: ReadonlyArray<{
+    readonly calendarId: string
+    readonly summary?: string
+    readonly primary?: boolean
+    readonly provider?: string
+    readonly grantId?: string
+    readonly accountEmail?: string | null
+  }>
+}
+
+/** The number `account` keeps on this phone across restarts, which names its draft and hidden-calendar slots: 0 for no account. */
+effect function numberOf(account: string): number!!KeyValueStore.KeyValueStore {
+  if (account === "") return 0
+  const store = try KeyValueStore.KeyValueStore
+  const text = store.get(ownersKey) catch () => undefined
+  const known: ReadonlyArray<string> = text === undefined ? [] : (decodeIds(text) catch () => [])
+  const at = known.indexOf(account)
+  if (at >= 0) return at + 1
+  try ignore(store.set(ownersKey, JSON.stringify([...known, account])))
+  return known.length + 1
+}
+
+/** The calendars `owner` hid, as kept on this phone. */
+effect function hiddenOf(owner: number): ReadonlyArray<number>!!KeyValueStore.KeyValueStore {
+  const text = (try KeyValueStore.KeyValueStore).get(hiddenKey(owner)) catch () => undefined
+  return text === undefined ? [] : (decodeHidden(text) catch () => [])
+}
+
+/** The account the cloud session is signed in to: "" when signed out, nothing when the cloud could not say. */
+effect function account(): (string | undefined)!!Cloud {
+  const { client } = try Cloud
+  return effect {
+    const signed = try tryPromise({ try: () => client.account(), catch: (cause) => cause })
+    return signed.id
+  } catch (failed) => (failed instanceof CloudError && failed.failure.tag === "CloudCredentialInvalid" ? "" : undefined)
+}
+
+/** The agent's connection and calendar names, kept only while the account that requested them is still signed in. A transient failure preserves the last connection. */
+effect function probeConnected(owner: string): (boolean | undefined)!!(Agent | Cloud | Shown) {
+  const listed = ask(Agent, HttpClientRequest.get("/api/lifeops/calendar/calendars"), Calendars) catch (failure) =>
+    failure instanceof Refused && !Link.cloudRetryable(failure.status) ? { calendars: [] } : undefined
+  if (listed === undefined || (try account()) !== owner) return undefined
+  // spec/app/calendar/presentation.md, "The agent's calendar goes by the name the agent lists for it"
+  ;(try Shown).listed(listed.calendars)
+  return listed.calendars.length > 0
+}
+
+/** Settled once Calendar has read who is signed in on start, so cold-start drafts never open under owner 0 before owner 1 arrives. */
+export service OwnerReady {
+  wait(): void!!
+  mark(): void!!
+}
+
+const ownerReady = Layer.effect(OwnerReady, effect {
+  const settled = try Deferred.make<void>()
+  return {
+    wait: () => Deferred.await(settled),
+    mark: () => Effect.asVoid(Deferred.succeed(settled, undefined)),
+  }
+})
+
+// spec/app/calendar/index.md, "Google's rows are only ever an owner's who is signed in and connected"; spec/app/calendar/index.md, "Connecting an account reads the day from Google; disconnecting takes its rows away at once"; spec/app/calendar/link.md, "Cloud overload is unavailable and retryable, never a changed account"
+/** Tell Calendar's machines who is signed in: the view, the form, the deletions and the Google link change owner together, and whether the agent has Google. */
+effect function tellOwner(settled?: () => void!!) {
+  const who = try account()
+  if (who === undefined) {
+    if (settled !== undefined) try settled()
+    return
+  }
+  const owner = try numberOf(who)
+  const hidden = try hiddenOf(owner)
+  const view = try View.Machine
+  const before = try view.get()
+  const changed = before.owner !== owner
+  if (changed) {
+    (try Shown).drop("Google")
+    // spec/app/calendar/presentation.md, "The agent's calendar goes by the name the agent lists for it"
+    ;(try Shown).listed([])
+    ;(try Requests).clear(owner)
+    ;(try LinkCache).invalidate()
+  }
+  try contained(view.send({ type: "ownerChanged", owner, hidden: [...hidden] }), "telling Calendar who is signed in")
+  try contained((try Held.Machine).send({ type: "ownerChanged", owner }), "telling the deletions who is signed in")
+  try contained((try Editor.Machine).send({ type: "ownerChanged", owner }), "telling the form who is signed in")
+  try contained((try Link.Machine).send({ type: "ownerChanged", owner }), "telling the Google link who is signed in")
+  if (settled !== undefined) try settled()
+  if (owner === 0) return
+  if (!changed && before.connected) return
+  const connected = try probeConnected(who)
+  if (connected !== undefined) try contained(view.send({ type: "googleChanged", connected }), "telling Calendar of the agent's account")
+}
+
+// spec/app/calendar/index.md, "Story: See only my own account's calendar"
+/** Who is signed in, read when Calendar is built and again each time the shell brings Calendar forward, so a sign-in, a sign-out, a switch of account or a change of Google made elsewhere is followed. */
+const session = started(effect {
+  const gate = try OwnerReady
+  try Effect.ensuring(tellOwner(() => gate.mark()), gate.mark())
+  const forward = Stream.filter(Stream.changes(Stream.map((try Shell.Machine).changes, (shell) => Shell.showing(shell, "Calendar"))), (front) => front)
+  try Stream.runForEach(forward, () => contained(tellOwner(), "reading who is signed in"))
+}, "reading who is signed in")
+
+// spec/app/calendar/editor.md, "Another owner signing in closes the editor; the old owner's slot keeps its edits"
+/** If `Editor.Machine` had a write in flight when the owner changed, retry `ownerChanged` as soon as the write settles. */
+const editorOwner = started(effect {
+  const view = try View.Machine
+  const editor = try Editor.Machine
+  const watched = Stream.map(Stream.zipLatest(view.changes, editor.changes), ([v, e]) => ({ target: v.owner, current: e.owner, busy: inFlight(e) }))
+  try Stream.runForEach(
+    Stream.changesWith(watched, (a, b) => a.target === b.target && a.current === b.current && a.busy === b.busy),
+    effect ({ target, current, busy }) => {
+      if (!busy && current !== target) try contained(editor.send({ type: "ownerChanged", owner: target }), "retrying Editor owner switch after write settled")
+    },
+  )
+}, "synchronizing Editor owner after in-flight writes")
+
+// spec/app/calendar/index.md, "A switch of the Calendars sheet hides or shows one calendar"; spec/app/calendar/presentation.md, "A hidden calendar's rows show neither in Calendar nor on Home"
+/** Keep the calendars the owner hid in that owner's own slot, each time they change, and tell Home which they are. */
+const remembered = started(effect {
+  const view = try View.Machine
+  const store = try KeyValueStore.KeyValueStore
+  try Stream.runForEach(Stream.changesWith(view.changes, (a, b) => a.owner === b.owner && JSON.stringify(a.hidden) === JSON.stringify(b.hidden)), effect (s) => {
+    if (s.owner > 0) try ignore(store.set(hiddenKey(s.owner), JSON.stringify(s.hidden)))
+    fromAreas.hidden(s.hidden)
+  })
+}, "keeping the hidden calendars")
+
+/** Who Calendar reads for: told to every machine of the area, and the hidden calendars kept per owner. */
+export const owners = Layer.provideMerge(together(session, editorOwner, remembered), ownerReady)

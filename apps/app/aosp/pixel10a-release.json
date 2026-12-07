@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "description": "Heir's release descriptor for Pixel 10a (stallion) on Android 17: what `pnpm aosp sign` signs with and `pnpm aosp stage --target pixel10a` checks a production stage against. It names the pinned source lock by digest, the platform and release certificates, the verified-boot key and the update channel. Values are reviewed public identities only; no key material belongs here.",
+  "product": "heir_stallion_phone",
+  "target": "pixel10a",
+  "device": {
+    "codename": "stallion",
+    "androidRelease": "17"
+  },
+  "lunch": {
+    "development": "heir_stallion_phone-cp2a-userdebug",
+    "production": "heir_stallion_phone-cp2a-user"
+  },
+  "sourceLock": {
+    "catalogSha256": "0828ab59edc6cc65aeec37d14c2360797d82151e47670a1d017d5fb70e0a0f0f",
+    "file": "@elizaos/os/aosp/sources/pixel10a-stallion.json",
+    "sha256": "b7041cce4faf186f5c6e410694b52d8ee4ef2edab8edbef58119e943089d2ce3"
+  },
+  "signer": {
+    "apkDescriptor": "aosp/signing/release-signer.json",
+    "applicationCertificateSha256": "a976168a80fc1f163d3986fbbcdc93117713061700675773313f4eb7f805cdfa",
+    "platformCertificateSha256": "161b63245e12f16f03ba57767dc62892f3674234f206c9d8a826ce1cf75beec0",
+    "releaseCertificates": {
+      "shared": "e9a2f1e9292c0b3737a91f5250d92ab67ac46b3172ee043f570ee9f14fcee337",
+      "media": "1e48e70ea950c0566b2101580b49cdf66fcf939e8d06cf75d300a5b25733d094",
+      "networkstack": "bfb2d1141306514ef8c294ababf1cbae832dc6b26f1ff7e782b1bba40e95d5ac",
+      "sdk_sandbox": "91ff45d548bcdeed77c2f57e65a12282294926fd0c22e3452c67298a6d6b956c",
+      "bluetooth": "45df44379d77e4b7e4c1197fd509d156db6f86646099a680feb28d5c826a234d",
+      "nfc": "29936948ca8f1e6ea0cdb736a910eac5fe06f25970f27bc25a290ac23c63b68f",
+      "apex": "e1e9264cba382f9d1b1a3c1dd940a70250a42a6f39d8be750d0d33a179bbd1d1",
+      "adservices_api": "4462338618069b374370ddad6f903a046f541017055f0ec143128f0cfa891312",
+      "appsearch": "4637c6550471b9e33f6a8dfc933d34d94f0c56be72a70c503d257b5e6c45dd76",
+      "connectivity_resources": "039da22aefa4138761d9dfa6de3b802f9bb049ddf5a199e1824959a942752b03",
+      "federatedcompute": "9d3836f3982cf5e16508b82a3d8026d49d867a6720a23f7c451abf1737735a3d",
+      "healthconnect_backuprestore": "ee7bba5a1e80e4b109f1a7c51e5021e012e582d0137076559fbb5d624f179541",
+      "healthconnect_controller": "95ff48c90f59849cfb55b4f415ee1d55c9b6834c83f088c191ba42a813a6c590",
+      "hotspot2_osulogin": "d9ea0779c52495ff21df61abb717d4690a8e3ac2d53d666946d75a463dcc5ecc",
+      "safetycenter_resources": "5f25ad456b8478f196114cabc27469ffc65dc13c720d4cd49875f9a3cd344a75",
+      "telecom_resources": "63fc94446e3bb00f2a6b8adf66cb2beea405df4d231ddd1a16a6ac2c10df9f40",
+      "telecom_ui": "3a0aaf199c1795392fb67b2074a18940bbc81792f4b0870da45577e5ba69e0ab",
+      "uwb_resources": "569c47046ffe536555855f057ad093ad52cb7d32b3e2a9fd1d4a4412899ab46e",
+      "webapp": "a650056e07f8ad70c68c2518eae107906b7ebf3d9a831d949250d5d587ede863",
+      "wifi_dialog": "0742bbf15ff2bda277955c73972eb31946d9e253f0497ef3a2bc965e080cd11e",
+      "wifi_resources": "fbfdc8c62fd729bca9a872c21c42e48049fed789de7b0fe1648d2c7828a99e18"
+    },
+    "decision": "A-06",
+    "apexPayloadAvbPublicKeySha256": "77a6798e4db1dff2a732d4dc2a95f5c50b1b1fbff8f4f73df878825f8d2fe410"
+  },
+  "avb": {
+    "algorithm": "SHA256_RSA4096",
+    "vbmetaKey": "avb.pem",
+    "chainedPartitions": [
+      "boot",
+      "init_boot",
+      "vbmeta_system",
+      "vbmeta_vendor"
+    ],
+    "publicKeyMetadata": "avb_pkmd.bin",
+    "publicKeySha256": "75867afe932adbcb132d7f8c437255de77bf62815aa995b06daaecaee189314c"
+  },
+  "ota": {
+    "channel": "aosp/pixel10a-ota-channel.json"
+  },
+  "releaseQualified": false,
+  "deviceAcceptanceVerified": false
+}

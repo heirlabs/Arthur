@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "testKeys": false,
+  "keys": [
+    {
+      "name": "releasekey",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "b35940f556ec9d6f11e2e2c9395aae386295aac7837bc67c6f2c692701723eec",
+      "subject": "C = SG, O = HEIR, OU = Release, CN = releasekey"
+    },
+    {
+      "name": "platform",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "161b63245e12f16f03ba57767dc62892f3674234f206c9d8a826ce1cf75beec0",
+      "subject": "C = SG, O = HEIR, OU = Release, CN = platform"
+    },
+    {
+      "name": "shared",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "e9a2f1e9292c0b3737a91f5250d92ab67ac46b3172ee043f570ee9f14fcee337",
+      "subject": "C = SG, O = HEIR, OU = Release, CN = shared"
+    },
+    {
+      "name": "media",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "1e48e70ea950c0566b2101580b49cdf66fcf939e8d06cf75d300a5b25733d094",
+      "subject": "C = SG, O = HEIR, OU = Release, CN = media"
+    },
+    {
+      "name": "networkstack",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "bfb2d1141306514ef8c294ababf1cbae832dc6b26f1ff7e782b1bba40e95d5ac",
+      "subject": "C = SG, O = HEIR, OU = Release, CN = networkstack"
+    },
+    {
+      "name": "sdk_sandbox",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "91ff45d548bcdeed77c2f57e65a12282294926fd0c22e3452c67298a6d6b956c",
+      "subject": "C = SG, O = HEIR, OU = Release, CN = sdk_sandbox"
+    },
+    {
+      "name": "bluetooth",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "45df44379d77e4b7e4c1197fd509d156db6f86646099a680feb28d5c826a234d",
+      "subject": "C = SG, O = HEIR, OU = Release, CN = bluetooth"
+    },
+    {
+      "name": "nfc",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "29936948ca8f1e6ea0cdb736a910eac5fe06f25970f27bc25a290ac23c63b68f",
+      "subject": "C = SG, O = HEIR, OU = Release, CN = nfc"
+    },
+    {
+      "name": "apex",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "e1e9264cba382f9d1b1a3c1dd940a70250a42a6f39d8be750d0d33a179bbd1d1",
+      "subject": "C = SG, O = HEIR, OU = Release, CN = apex"
+    },
+    {
+      "name": "apex_payload",
+      "kind": "avb-rsa",
+      "bits": 4096,
+      "avbPublicKeySha256": "77a6798e4db1dff2a732d4dc2a95f5c50b1b1fbff8f4f73df878825f8d2fe410"
+    },
+    {
+      "name": "avb",
+      "kind": "avb-rsa",
+      "bits": 4096,
+      "avbPublicKeySha256": "75867afe932adbcb132d7f8c437255de77bf62815aa995b06daaecaee189314c"
+    },
+    {
+      "name": "heiros_app",
+      "kind": "x509-pk8",
+      "bits": 4096,
+      "certificateSha256": "a976168a80fc1f163d3986fbbcdc93117713061700675773313f4eb7f805cdfa",
+      "subject": "O = HEIR, CN = heirOS Release"
+    }
+  ]
+}

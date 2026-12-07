@@ -1,0 +1,666 @@
+locals {
+  instance_path      = "projects/${local.project}/zones/${local.zone}/instances/${local.name}"
+  disk_path          = "projects/${local.project}/zones/${local.zone}/disks/${local.name}"
+  image_path         = "projects/${local.project}/global/images/heir-pixel-builder-"
+  bake_instance_path = "projects/${local.project}/zones/${local.zone}/instances/${local.bake}-"
+  bake_disk_path     = "projects/${local.project}/zones/${local.zone}/disks/${local.bake}-"
+  object_path        = "projects/_/buckets/${local.artifact_bucket}/objects"
+  build_path         = "${local.object_path}/pixel-builds/"
+  ota_path           = "${local.object_path}/signed/os-ota/"
+  guest_files = {
+    build = ["receipt.json", "target-files.zip", "physical-product.json", "enrollment.json"]
+    sign  = ["receipt.json", "release-record.json", "signed-target-files.zip", "fastboot-image.zip", "avb_pkmd.bin"]
+  }
+  guest_objects = {
+    for lane, files in local.guest_files : lane => format(
+      "resource.name.startsWith('%s') && (%s)",
+      local.build_path,
+      join(" || ", [for file in files : "resource.name.endsWith('/${lane}/${file}')"]),
+    )
+  }
+  qualification_files = {
+    build = local.guest_files.build
+    sign  = concat(local.guest_files.sign, ["ota.zip", "qualification-manifest.json"])
+  }
+  qualification_path = "projects/_/buckets/${google_storage_bucket.qualification.name}/objects/pixel-qualification/"
+  qualification_objects = {
+    for lane, files in local.qualification_files : lane => format(
+      "resource.name.startsWith('%s') && (%s)",
+      local.qualification_path,
+      join(" || ", [for file in files : "resource.name.endsWith('/${lane}/${file}')"]),
+    )
+  }
+  signer_outputs = {
+    for scope, outputs in {
+      production    = { prefix = local.build_path, lanes = local.guest_files }
+      qualification = { prefix = local.qualification_path, lanes = local.qualification_files }
+      } : scope => format(
+      "resource.name.startsWith('%s') && (%s)",
+      outputs.prefix,
+      join(" || ", flatten([for lane, files in outputs.lanes : [
+        for file in files : "resource.name.endsWith('/${lane}/${file}')"
+      ]])),
+    )
+  }
+  resolution_path = "projects/_/buckets/${google_storage_bucket.qualification.name}/objects/owner-resolutions"
+  resolution_objects = {
+    requests   = "resource.type == 'storage.googleapis.com/Object' && resource.name.startsWith('${local.resolution_path}/requests/') && resource.name.endsWith('.txt')"
+    signatures = "resource.type == 'storage.googleapis.com/Object' && resource.name.startsWith('${local.resolution_path}/signatures/') && resource.name.endsWith('.sig')"
+  }
+  delivered_objects = "resource.name.startsWith('${local.object_path}/delivered/') && resource.name.endsWith('.apk')"
+  staged_product    = "resource.name.startsWith('${local.build_path}') && resource.name.endsWith('/build/physical-product.json')"
+  ota_objects       = "resource.name.startsWith('${local.ota_path}') && resource.name.endsWith('/ota.zip')"
+  guest_read_objects = {
+    qa-build = [local.delivered_objects]
+    build    = [local.delivered_objects, local.guest_objects.build]
+    sign     = [local.signer_outputs.production, local.ota_objects]
+  }
+  guest_write_objects = {
+    build = [local.guest_objects.build]
+    sign  = [local.guest_objects.sign, local.ota_objects]
+  }
+}
+
+resource "google_service_account" "dispatch" {
+  project      = local.project
+  account_id   = "heir-pixel-dispatch"
+  display_name = "Heir Pixel release workflow"
+  depends_on   = [google_project_service.release]
+}
+
+resource "google_service_account" "sign_dispatch" {
+  project      = local.project
+  account_id   = "heir-pixel-sign-dispatch"
+  display_name = "Heir independently enrolled Pixel signer dispatch"
+  depends_on   = [google_project_service.release]
+}
+
+resource "google_service_account" "guest" {
+  for_each = toset(["build", "sign", "qa-build", "qa-sign"])
+
+  project      = local.project
+  account_id   = "heir-pixel-${each.key}"
+  display_name = "Heir Pixel release ${each.key} VM"
+  depends_on   = [google_project_service.release]
+}
+
+resource "google_iam_workload_identity_pool" "release" {
+  project                   = local.project
+  workload_identity_pool_id = local.name
+  display_name              = "Heir Pixel releases"
+  depends_on                = [google_project_service.release]
+}
+
+resource "google_iam_workload_identity_pool_provider" "github" {
+  project                            = local.project
+  workload_identity_pool_id          = google_iam_workload_identity_pool.release.workload_identity_pool_id
+  workload_identity_pool_provider_id = "github-main"
+  display_name                       = "Protected main Pixel workflow"
+
+  attribute_mapping = {
+    "google.subject"          = "assertion.sub"
+    "attribute.repository_id" = "assertion.repository_id"
+  }
+  attribute_condition = join(" && ", [
+    "assertion.repository_id == '${local.repository_id}'",
+    "assertion.repository_owner_id == '${local.owner_id}'",
+    "assertion.ref == 'refs/heads/main'",
+    "assertion.environment == 'pixel-build'",
+    "assertion.workflow_ref == '${local.workflow_ref}'",
+    "assertion.event_name == 'workflow_dispatch'",
+  ])
+
+  oidc {
+    issuer_uri = "https://token.actions.githubusercontent.com"
+  }
+}
+
+resource "google_service_account_iam_member" "github_dispatch" {
+  service_account_id = google_service_account.dispatch.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.release.name}/attribute.repository_id/${local.repository_id}"
+  depends_on         = [google_iam_workload_identity_pool_provider.github]
+}
+
+resource "google_iam_workload_identity_pool_provider" "signer" {
+  project                            = local.project
+  workload_identity_pool_id          = google_iam_workload_identity_pool.release.workload_identity_pool_id
+  workload_identity_pool_provider_id = "github-signer"
+  display_name                       = "Immutable Heir Pixel signer"
+
+  attribute_mapping = {
+    "google.subject"             = "assertion.sub"
+    "attribute.pixel_signer_sha" = "assertion.job_workflow_sha"
+  }
+  attribute_condition = join(" && ", [
+    "assertion.repository_id == '${local.repository_id}'",
+    "assertion.repository_owner_id == '${local.owner_id}'",
+    "assertion.ref == 'refs/heads/main'",
+    "assertion.event_name == 'workflow_dispatch'",
+    "assertion.environment == 'release'",
+    "assertion.workflow_ref == '${local.workflow_ref}'",
+    "assertion.job_workflow_ref == 'heirlabs/arthur/.github/workflows/pixel-sign.yml@${local.signer_commit}'",
+    "assertion.job_workflow_sha == '${local.signer_commit}'",
+  ])
+
+  oidc {
+    issuer_uri = "https://token.actions.githubusercontent.com"
+  }
+}
+
+resource "google_service_account_iam_member" "github_sign_dispatch" {
+  service_account_id = google_service_account.sign_dispatch.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.release.name}/attribute.pixel_signer_sha/${local.signer_commit}"
+  depends_on         = [google_iam_workload_identity_pool_provider.signer]
+}
+
+resource "google_service_account_iam_member" "dispatch_act_as" {
+  for_each = google_service_account.guest
+
+  service_account_id = each.value.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = endswith(each.key, "sign") ? google_service_account.sign_dispatch.member : google_service_account.dispatch.member
+}
+
+resource "google_project_iam_custom_role" "dispatch_compute" {
+  project     = local.project
+  role_id     = "heirPixelDispatchCompute"
+  title       = "Heir Pixel dispatch compute"
+  description = "Dispatch release VMs and inspect their boot disks and SSH identity."
+  permissions = [
+    "compute.disks.create",
+    "compute.disks.get",
+    "compute.instances.create",
+    "compute.instances.delete",
+    "compute.instances.get",
+    "compute.instances.getGuestAttributes",
+    "compute.instances.osAdminLogin",
+    "compute.instances.osLogin",
+    "compute.instances.setMetadata",
+    "compute.instances.setServiceAccount",
+    "compute.machineTypes.get",
+    "compute.projects.get",
+    "compute.zoneOperations.get",
+    "compute.zones.get",
+    "resourcemanager.projects.get",
+  ]
+}
+
+resource "google_project_iam_member" "dispatch_compute" {
+  for_each = local.dispatchers
+  project  = local.project
+  role     = google_project_iam_custom_role.dispatch_compute.name
+  member   = each.value
+
+  condition {
+    title       = "heir_pixel_release_${each.key}_compute"
+    description = "Release instance and boot disk names plus project-level creation and operation checks."
+    expression  = <<-CEL
+      (resource.type == 'compute.googleapis.com/Instance' && resource.name.startsWith('${local.instance_path}-${each.key}-')) ||
+      (resource.type == 'compute.googleapis.com/Disk' && resource.name.startsWith('${local.disk_path}-${each.key}-')) ||
+      (resource.type != 'compute.googleapis.com/Instance' && resource.type != 'compute.googleapis.com/Disk')
+    CEL
+  }
+}
+
+resource "google_project_iam_custom_role" "dispatch_subnet" {
+  project     = local.project
+  role_id     = "heirPixelDispatchSubnet"
+  title       = "Heir Pixel dispatch subnet"
+  description = "Use the private release subnet without external IP addresses."
+  permissions = ["compute.subnetworks.get", "compute.subnetworks.use"]
+}
+
+resource "google_compute_subnetwork_iam_member" "dispatch_subnet" {
+  for_each   = local.dispatchers
+  project    = local.project
+  region     = local.region
+  subnetwork = google_compute_subnetwork.release.name
+  role       = google_project_iam_custom_role.dispatch_subnet.name
+  member     = each.value
+}
+
+resource "google_project_iam_member" "dispatch_image" {
+  project = local.project
+  role    = "roles/compute.imageUser"
+  member  = google_service_account.dispatch.member
+
+  condition {
+    title       = "heir_pixel_host_images"
+    description = "Boot only the Pixel host images that the main pixel-host workflow bakes."
+    expression  = "resource.type == 'compute.googleapis.com/Image' && resource.name.startsWith('${local.image_path}')"
+  }
+}
+
+resource "google_project_iam_member" "signer_image" {
+  project = local.project
+  role    = "roles/compute.imageUser"
+  member  = google_service_account.sign_dispatch.member
+
+  condition {
+    title       = "heir_pixel_owner_enrolled_signer"
+    description = "Boot only the separately owner-created image for the exact enrolled signer software."
+    expression  = "resource.type == 'compute.googleapis.com/Image' && resource.name == 'projects/${local.project}/global/images/heir-pixel-signer-${local.signer_commit}'"
+  }
+}
+
+resource "google_service_account" "bake" {
+  project      = local.project
+  account_id   = local.bake
+  display_name = "Heir Pixel host image bake"
+  depends_on   = [google_project_service.release]
+}
+
+resource "google_iam_workload_identity_pool_provider" "host" {
+  project                            = local.project
+  workload_identity_pool_id          = google_iam_workload_identity_pool.release.workload_identity_pool_id
+  workload_identity_pool_provider_id = "github-host"
+  display_name                       = "Protected main Pixel host bake"
+
+  attribute_mapping = {
+    "google.subject"         = "assertion.sub"
+    "attribute.host_repo_id" = "assertion.repository_id"
+  }
+  attribute_condition = join(" && ", [
+    "assertion.repository_id == '${local.repository_id}'",
+    "assertion.repository_owner_id == '${local.owner_id}'",
+    "assertion.ref == 'refs/heads/main'",
+    "assertion.environment == 'pixel-build'",
+    "(assertion.workflow_ref == '${local.host_workflow}' || (assertion.workflow_ref == '${local.workflow_ref}' && 'job_workflow_ref' in assertion && assertion.job_workflow_ref == '${local.host_workflow}'))",
+    "assertion.event_name in ['push', 'workflow_dispatch']",
+  ])
+
+  oidc {
+    issuer_uri = "https://token.actions.githubusercontent.com"
+  }
+}
+
+resource "google_service_account_iam_member" "github_bake" {
+  service_account_id = google_service_account.bake.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.release.name}/attribute.host_repo_id/${local.repository_id}"
+}
+
+resource "google_project_iam_custom_role" "bake_compute" {
+  project     = local.project
+  role_id     = "heirPixelHostBake"
+  title       = "Heir Pixel host bake"
+  description = "Bake Pixel host images from the reviewed input snapshot on credential-free VMs, and prune old ones."
+  permissions = [
+    "compute.disks.create",
+    "compute.disks.delete",
+    "compute.disks.get",
+    "compute.disks.setLabels",
+    "compute.disks.use",
+    "compute.disks.useReadOnly",
+    "compute.globalOperations.get",
+    "compute.images.create",
+    "compute.images.get",
+    "compute.images.getFromFamily",
+    "compute.images.list",
+    "compute.instances.create",
+    "compute.instances.delete",
+    "compute.instances.get",
+    "compute.instances.getGuestAttributes",
+    "compute.instances.setLabels",
+    "compute.instances.setMetadata",
+    "compute.instances.stop",
+    "compute.machineTypes.get",
+    "compute.projects.get",
+    "compute.snapshots.get",
+    "compute.snapshots.list",
+    "compute.snapshots.useReadOnly",
+    "compute.zoneOperations.get",
+    "compute.zones.get",
+    "resourcemanager.projects.get",
+  ]
+}
+
+resource "google_project_iam_member" "bake_compute" {
+  project = local.project
+  role    = google_project_iam_custom_role.bake_compute.name
+  member  = google_service_account.bake.member
+
+  condition {
+    title       = "heir_pixel_host_bake"
+    description = "Bake instance, disk and host image names plus project-level checks."
+    expression  = <<-CEL
+      (resource.type == 'compute.googleapis.com/Instance' && resource.name.startsWith('${local.bake_instance_path}')) ||
+      (resource.type == 'compute.googleapis.com/Disk' && resource.name.startsWith('${local.bake_disk_path}')) ||
+      (resource.type == 'compute.googleapis.com/Image' && resource.name.startsWith('${local.image_path}')) ||
+      (resource.type != 'compute.googleapis.com/Instance' && resource.type != 'compute.googleapis.com/Disk' && resource.type != 'compute.googleapis.com/Image')
+    CEL
+  }
+}
+
+resource "google_project_iam_custom_role" "prune_builder" {
+  project     = local.project
+  role_id     = "heirPixelPruneBuilder"
+  title       = "Remove expired Heir Pixel compiler images"
+  permissions = ["compute.images.delete"]
+}
+
+resource "google_project_iam_member" "prune_builder" {
+  project = local.project
+  role    = google_project_iam_custom_role.prune_builder.name
+  member  = google_service_account.bake.member
+
+  condition {
+    title      = "heir_pixel_builder_image_retention"
+    expression = "resource.type == 'compute.googleapis.com/Image' && resource.name.startsWith('${local.image_path}')"
+  }
+}
+
+resource "google_compute_subnetwork_iam_member" "bake_subnet" {
+  project    = local.project
+  region     = local.region
+  subnetwork = google_compute_subnetwork.bake.name
+  role       = google_project_iam_custom_role.dispatch_subnet.name
+  member     = google_service_account.bake.member
+}
+
+resource "google_project_iam_member" "dispatch_iap" {
+  for_each = local.dispatchers
+  project  = local.project
+  role     = "roles/iap.tunnelResourceAccessor"
+  member   = each.value
+
+  condition {
+    title       = "heir_pixel_release_${each.key}_iap"
+    description = "SSH only to this release role's private VM address."
+    expression  = "destination.port == 22 && destination.ip == '${local.guest_ips[each.key]}'"
+  }
+}
+
+resource "google_project_iam_custom_role" "read_object" {
+  project     = local.project
+  role_id     = "heirPixelReadObject"
+  title       = "Heir Pixel read artifact"
+  permissions = ["storage.objects.get"]
+}
+
+resource "google_project_iam_custom_role" "create_object" {
+  project     = local.project
+  role_id     = "heirPixelCreateObject"
+  title       = "Heir Pixel create artifact"
+  permissions = ["storage.objects.create"]
+}
+
+data "google_storage_bucket" "artifacts" {
+  name = local.artifact_bucket
+
+  lifecycle {
+    postcondition {
+      condition     = self.uniform_bucket_level_access
+      error_message = "Enable uniform bucket-level access on ${local.artifact_bucket}: its IAM bindings here carry conditions, which need it."
+    }
+  }
+}
+
+resource "google_storage_bucket_iam_member" "guest_read_objects" {
+  for_each = local.guest_read_objects
+
+  bucket = data.google_storage_bucket.artifacts.name
+  role   = google_project_iam_custom_role.read_object.name
+  member = google_service_account.guest[each.key].member
+
+  condition {
+    title       = "heir_pixel_${each.key}_read_objects"
+    description = "Read approved artifact paths by exact name and generation."
+    expression  = "resource.type == 'storage.googleapis.com/Object' && ((${join(") || (", each.value)}))"
+  }
+}
+
+resource "google_storage_bucket_iam_member" "guest_create_objects" {
+  for_each = local.guest_write_objects
+
+  bucket = data.google_storage_bucket.artifacts.name
+  role   = google_project_iam_custom_role.create_object.name
+  member = google_service_account.guest[each.key].member
+
+  condition {
+    title       = "heir_pixel_${each.key}_create_objects"
+    description = "Create release artifacts in the paths owned by this VM."
+    expression  = "resource.type == 'storage.googleapis.com/Object' && ((${join(") || (", each.value)}))"
+  }
+}
+
+resource "google_storage_bucket_iam_member" "qa_read_objects" {
+  for_each = var.qa_readers
+
+  bucket = data.google_storage_bucket.artifacts.name
+  role   = google_project_iam_custom_role.read_object.name
+  member = each.value
+
+  condition {
+    title       = "heir_pixel_qa_read_objects"
+    description = "Read named launcher APKs, staging records and signed Pixel hardware qualification artifacts."
+    expression  = "resource.type == 'storage.googleapis.com/Object' && ((${join(") || (", [local.delivered_objects, local.staged_product, local.guest_objects.sign, local.ota_objects])}))"
+  }
+}
+
+resource "google_service_account" "publisher" {
+  project      = local.project
+  account_id   = "heir-pixel-publish"
+  display_name = "Heir Pixel download publisher"
+  depends_on   = [google_project_service.release]
+}
+
+resource "google_iam_workload_identity_pool_provider" "publisher" {
+  project                            = local.project
+  workload_identity_pool_id          = google_iam_workload_identity_pool.release.workload_identity_pool_id
+  workload_identity_pool_provider_id = "github-publish"
+  display_name                       = "Protected Pixel publication"
+
+  attribute_mapping = {
+    "google.subject"            = "assertion.sub"
+    "attribute.publish_repo_id" = "assertion.repository_id"
+  }
+  attribute_condition = join(" && ", [
+    "assertion.repository_id == '${local.repository_id}'",
+    "assertion.repository_owner_id == '${local.owner_id}'",
+    "assertion.ref == 'refs/heads/main'",
+    "assertion.environment == 'release'",
+    "assertion.event_name == 'workflow_dispatch'",
+    "assertion.workflow_ref == 'heirlabs/arthur/.github/workflows/release-os-ota-publish.yml@refs/heads/main'",
+  ])
+
+  oidc {
+    issuer_uri = "https://token.actions.githubusercontent.com"
+  }
+}
+
+resource "google_service_account_iam_member" "publisher_identity" {
+  service_account_id = google_service_account.publisher.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.release.name}/attribute.publish_repo_id/${local.repository_id}"
+  depends_on         = [google_iam_workload_identity_pool_provider.publisher]
+}
+
+resource "google_storage_bucket_iam_member" "publisher_downloads" {
+  bucket = data.google_storage_bucket.artifacts.name
+  role   = google_project_iam_custom_role.read_object.name
+  member = google_service_account.publisher.member
+
+  condition {
+    title       = "read_production_pixel_downloads"
+    description = "Read the approved launcher, signed OTA, fastboot image, AVB key and signed release record."
+    expression = join(" ", [
+      "resource.type == 'storage.googleapis.com/Object' &&",
+      "((${local.delivered_objects}) || (${local.ota_objects}) ||",
+      "(resource.name.startsWith('${local.build_path}') &&",
+      "(resource.name.endsWith('/sign/fastboot-image.zip') || resource.name.endsWith('/sign/avb_pkmd.bin') || resource.name.endsWith('/sign/release-record.json'))))",
+    ])
+  }
+}
+
+resource "google_project_iam_custom_role" "stable_publication_receipts" {
+  project     = local.project
+  role_id     = "heirPixelStableHistory"
+  title       = "Heir Pixel stable publication history"
+  permissions = ["storage.objects.create", "storage.objects.get"]
+}
+
+resource "google_storage_bucket_iam_member" "publisher_history" {
+  bucket = data.google_storage_bucket.artifacts.name
+  role   = google_project_iam_custom_role.stable_publication_receipts.name
+  member = google_service_account.publisher.member
+
+  condition {
+    title = "append_stable_pixel_publication_receipts"
+    expression = join(" ", [
+      "resource.type == 'storage.googleapis.com/Object' &&",
+      "resource.name.startsWith('${local.object_path}/pixel-stable-publications/v1/') && resource.name.endsWith('.json')",
+    ])
+  }
+}
+
+resource "google_storage_bucket" "qualification" {
+  project                     = local.project
+  name                        = "${local.project}-pixel-qualification"
+  location                    = local.region
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+
+  versioning {
+    enabled = true
+  }
+}
+
+resource "google_storage_bucket_iam_member" "qualification_create" {
+  for_each = local.qualification_objects
+
+  bucket = google_storage_bucket.qualification.name
+  role   = google_project_iam_custom_role.create_object.name
+  member = google_service_account.guest["qa-${each.key}"].member
+
+  condition {
+    title      = "create_qualification_${each.key}_outputs"
+    expression = "resource.type == 'storage.googleapis.com/Object' && (${each.value})"
+  }
+}
+
+resource "google_storage_bucket_iam_member" "qualification_read" {
+  for_each = {
+    build = [local.qualification_objects.build]
+    sign  = [local.signer_outputs.qualification]
+  }
+
+  bucket = google_storage_bucket.qualification.name
+  role   = google_project_iam_custom_role.read_object.name
+  member = google_service_account.guest["qa-${each.key}"].member
+
+  condition {
+    title      = "read_qualification_${each.key}_inputs"
+    expression = "resource.type == 'storage.googleapis.com/Object' && ((${join(") || (", each.value)}))"
+  }
+}
+
+resource "google_storage_bucket_iam_member" "qualification_operator" {
+  for_each = var.qualification_readers
+
+  bucket = google_storage_bucket.qualification.name
+  role   = google_project_iam_custom_role.read_object.name
+  member = each.value
+
+  condition {
+    title      = "read_signed_spare_qualification_objects"
+    expression = "resource.type == 'storage.googleapis.com/Object' && (${local.qualification_objects.sign})"
+  }
+}
+
+resource "google_service_account" "resolution" {
+  project      = local.project
+  account_id   = "heir-pixel-resolution"
+  display_name = "Heir Pixel owner decision workflow"
+  depends_on   = [google_project_service.release]
+}
+
+resource "google_iam_workload_identity_pool_provider" "resolution" {
+  project                            = local.project
+  workload_identity_pool_id          = google_iam_workload_identity_pool.release.workload_identity_pool_id
+  workload_identity_pool_provider_id = "github-resolution"
+  display_name                       = "Protected Pixel owner decisions"
+
+  attribute_mapping = {
+    "google.subject"               = "assertion.sub"
+    "attribute.resolution_repo_id" = "assertion.repository_id"
+  }
+  attribute_condition = join(" && ", [
+    "assertion.repository_id == '${local.repository_id}'",
+    "assertion.repository_owner_id == '${local.owner_id}'",
+    "assertion.environment == 'release'",
+    "assertion.event_name == 'workflow_dispatch'",
+    "assertion.ref == 'refs/heads/main'",
+    "assertion.workflow_ref == 'heirlabs/arthur/.github/workflows/release-pixel-resolution.yml@refs/heads/main'",
+  ])
+
+  oidc {
+    issuer_uri = "https://token.actions.githubusercontent.com"
+  }
+}
+
+resource "google_service_account_iam_member" "resolution_identity" {
+  service_account_id = google_service_account.resolution.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.release.name}/attribute.resolution_repo_id/${local.repository_id}"
+  depends_on         = [google_iam_workload_identity_pool_provider.resolution]
+}
+
+resource "google_storage_bucket_iam_member" "resolution_workflow" {
+  for_each = {
+    requests   = google_project_iam_custom_role.read_object.name
+    signatures = google_project_iam_custom_role.create_object.name
+  }
+
+  bucket = google_storage_bucket.qualification.name
+  role   = each.value
+  member = google_service_account.resolution.member
+
+  condition {
+    title      = "pixel_owner_workflow_${each.key}"
+    expression = local.resolution_objects[each.key]
+  }
+}
+
+resource "google_storage_bucket_iam_member" "resolution_submitter" {
+  for_each = var.resolution_operators
+
+  bucket = google_storage_bucket.qualification.name
+  role   = google_project_iam_custom_role.create_object.name
+  member = each.value
+
+  condition {
+    title      = "submit_private_phone_challenge"
+    expression = local.resolution_objects.requests
+  }
+}
+
+resource "google_storage_bucket_iam_member" "resolution_operator_read" {
+  for_each = var.resolution_operators
+
+  bucket = google_storage_bucket.qualification.name
+  role   = google_project_iam_custom_role.read_object.name
+  member = each.value
+
+  condition {
+    title      = "read_private_owner_decisions"
+    expression = "(${local.resolution_objects.requests}) || (${local.resolution_objects.signatures})"
+  }
+}
+
+moved {
+  from = google_project_iam_member.dispatch_compute
+  to   = google_project_iam_member.dispatch_compute["build"]
+}
+
+moved {
+  from = google_project_iam_member.dispatch_iap
+  to   = google_project_iam_member.dispatch_iap["build"]
+}
+
+moved {
+  from = google_compute_subnetwork_iam_member.dispatch_subnet
+  to   = google_compute_subnetwork_iam_member.dispatch_subnet["build"]
+}

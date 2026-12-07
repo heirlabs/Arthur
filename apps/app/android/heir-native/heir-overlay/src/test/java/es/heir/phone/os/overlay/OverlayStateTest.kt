@@ -1,0 +1,1414 @@
+package es.heir.phone.os.overlay
+
+import android.content.Intent
+import es.heir.phone.notifications.NotificationPrivacyFilter
+import es.heir.phone.os.overlay.ipc.HeirOverlayAgentClient
+import es.heir.phone.os.overlay.ipc.HeirOverlayBrokerProtocol
+import es.heir.phone.os.overlay.ipc.OverlayChatTransport
+import es.heir.phone.os.overlay.ipc.OverlayHudTransport
+import es.heir.phone.os.overlay.model.ActiveAppContext
+import es.heir.phone.os.overlay.model.AntiSlopPolicy
+import es.heir.phone.os.overlay.model.AssistSheetReducer
+import es.heir.phone.os.overlay.model.AssistSheetState
+import es.heir.phone.os.overlay.model.AssistToolReceipt
+import es.heir.phone.os.overlay.model.AssistTurn
+import es.heir.phone.os.overlay.model.ControlLadderTier
+import es.heir.phone.os.overlay.model.DigestBundle
+import es.heir.phone.os.overlay.model.ExecutionSurface
+import es.heir.phone.os.overlay.model.HudLifecycleState
+import es.heir.phone.os.overlay.model.HudSheetTab
+import es.heir.phone.os.overlay.model.NotificationDigestEntry
+import es.heir.phone.os.overlay.model.NotificationPrivacyState
+import es.heir.phone.os.overlay.model.PhoneUseHudReducer
+import es.heir.phone.os.overlay.model.PhoneUseHudState
+import es.heir.phone.os.overlay.model.StepReadbackStatus
+import es.heir.phone.os.overlay.model.TakeoverTrigger
+import es.heir.phone.os.overlay.storage.InMemoryOverlayStore
+import es.heir.phone.os.overlay.storage.OverlayReceiptStore
+import es.heir.phone.os.overlay.voice.VoiceCapturePhase
+import es.heir.phone.os.overlay.voice.VoiceCaptureReducer
+import es.heir.phone.os.overlay.voice.VoiceCaptureState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Unit tests for Heir OS native overlay state machines, live Binder protocol framing,
+ * notification privacy filtering, and anti-slop invariants.
+ */
+class OverlayStateTest {
+
+    private fun runningVirtualDisplayFixture(
+        targetAppName: String = "Browser",
+        targetPackage: String = "org.example.browser",
+        maxOps: Int = 6,
+        initialSnapId: Int = 10,
+        virtualDisplayId: Int = PhoneUseHudState.DEFAULT_VIRTUAL_DISPLAY_ID,
+    ): PhoneUseHudState = PhoneUseHudState.idleState(brokerConnected = true).copy(
+        sessionId = 1,
+        targetAppName = targetAppName,
+        targetPackage = targetPackage,
+        surface = ExecutionSurface.VIRTUAL_DISPLAY,
+        displayId = virtualDisplayId,
+        activeTier = ControlLadderTier.CONTROL_BRIDGE_V2,
+        lifecycle = HudLifecycleState.RUNNING,
+        usedOps = 0,
+        maxOps = maxOps,
+        latestSnapId = initialSnapId,
+    )
+
+    @Test
+    fun phoneUseHud_idleDefaultHasNoFakeSessionOrSampleDigestAndNeverSimulatesTakeover() {
+        val idle = PhoneUseHudState.idleState()
+        assertEquals(HudLifecycleState.IDLE, idle.lifecycle)
+        assertFalse(idle.brokerConnected)
+        assertFalse(idle.canStop)
+        assertFalse(idle.digestLoaded)
+        assertEquals("", idle.targetAppName)
+        assertEquals("", idle.targetPackage)
+        assertTrue(idle.steps.isEmpty())
+        assertTrue(idle.digestEntries.isEmpty())
+        assertEquals("Phone Use - Disconnected", idle.statusPillTitle)
+        assertEquals("Heir Core is not connected", idle.statusPillSubtitle)
+
+        val connectedIdle = PhoneUseHudReducer.setBrokerConnected(idle, true)
+        assertEquals("Phone Use - Idle", connectedIdle.statusPillTitle)
+        assertEquals("No active Phone Use lease", connectedIdle.statusPillSubtitle)
+
+        val toggleOnIdle = PhoneUseHudReducer.toggleTakeoverCard(connectedIdle)
+        assertEquals(HudLifecycleState.IDLE, toggleOnIdle.lifecycle)
+        assertFalse(toggleOnIdle.takeoverCardExpanded)
+
+        val running = runningVirtualDisplayFixture()
+        val toggleOnRunning = PhoneUseHudReducer.toggleTakeoverCard(running)
+        assertEquals(HudLifecycleState.RUNNING, toggleOnRunning.lifecycle)
+        assertEquals(TakeoverTrigger.NONE, toggleOnRunning.takeoverTrigger)
+        assertFalse(toggleOnRunning.takeoverCardExpanded)
+
+        val digestTab = PhoneUseHudReducer.selectTab(connectedIdle, HudSheetTab.NOTIFICATION_DIGEST)
+        assertEquals(HudSheetTab.NOTIFICATION_DIGEST, digestTab.activeTab)
+        assertTrue(digestTab.digestEntries.isEmpty())
+    }
+
+    @Test
+    fun phoneUseHud_executesLiveStopResumeAndDigestOverHudTransportWithoutFakeLocalResume() = runBlocking {
+        var current = PhoneUseHudReducer.ownerTakeOver(
+            PhoneUseHudReducer.triggerTakeover(runningVirtualDisplayFixture(initialSnapId = 10), TakeoverTrigger.SIGN_IN),
+        )
+        val offlineTransport = object : OverlayHudTransport {
+            override suspend fun fetchControlState(timeoutMs: Long): HeirOverlayBrokerProtocol.BrokerControlSnapshot? = null
+            override suspend fun sendControlStop(reason: String, timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerControlActionOutcome.Unavailable("Heir Core is not connected.")
+            override suspend fun sendControlResume(timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerControlActionOutcome.Unavailable("Heir Core is not connected. Cannot resume session.")
+            override suspend fun fetchNotificationsFeed(limit: Int, timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerNotificationsFeedOutcome.Unavailable("Heir Core is not connected.")
+        }
+
+        PhoneUseHudReducer.executeControlResume(offlineTransport) { reduce -> current = reduce(current) }
+        assertEquals(HudLifecycleState.PAUSED_FOR_TAKEOVER, current.lifecycle)
+        assertTrue(current.ownerInControl)
+        assertEquals("Heir Core is not connected. Cannot resume session.", current.actionError)
+
+        val resumedSnapshot = HeirOverlayBrokerProtocol.BrokerControlSnapshot(
+            leaseActive = true,
+            leaseId = 7,
+            packageName = "org.example.browser",
+            usedOps = 2,
+            maxOps = 6,
+            latestSnapId = 15,
+            surface = ExecutionSurface.VIRTUAL_DISPLAY,
+            displayId = 2,
+            tier = ControlLadderTier.CONTROL_BRIDGE_V2,
+            takeoverPaused = false,
+            takeoverTrigger = TakeoverTrigger.NONE,
+            needsReconcile = false,
+        )
+        val stoppedSnapshot = resumedSnapshot.copy(
+            leaseActive = false,
+            leaseRevoked = true,
+            killed = true,
+            surface = ExecutionSurface.FOREGROUND,
+            displayId = 0,
+        )
+        val liveEntry = NotificationDigestEntry.redactedOtp("otp-live", "Messages", "Verification alert", "Just now")
+        val liveTransport = object : OverlayHudTransport {
+            override suspend fun fetchControlState(timeoutMs: Long) = resumedSnapshot
+            override suspend fun sendControlStop(reason: String, timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerControlActionOutcome.Accepted(stoppedSnapshot)
+            override suspend fun sendControlResume(timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerControlActionOutcome.Accepted(resumedSnapshot)
+            override suspend fun fetchNotificationsFeed(limit: Int, timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerNotificationsFeedOutcome.Loaded(listOf(liveEntry))
+        }
+
+        PhoneUseHudReducer.executeControlResume(liveTransport, { "Browser" }) { reduce -> current = reduce(current) }
+        assertEquals(HudLifecycleState.RUNNING, current.lifecycle)
+        assertFalse(current.ownerInControl)
+        assertNull(current.actionError)
+        assertEquals(ExecutionSurface.VIRTUAL_DISPLAY, current.surface)
+
+        PhoneUseHudReducer.refreshNotificationsDigest(liveTransport) { reduce -> current = reduce(current) }
+        assertTrue(current.digestLoaded)
+        assertNull(current.digestError)
+        assertEquals(1, current.digestEntries.size)
+        assertTrue(current.digestEntries.single().isPrivacyRedacted)
+
+        PhoneUseHudReducer.executeControlStop(liveTransport, resolveAppLabel = { "Browser" }) { reduce -> current = reduce(current) }
+        assertEquals(HudLifecycleState.STOPPED, current.lifecycle)
+        assertFalse(current.canStop)
+        assertNull(current.actionError)
+
+        var rejectedState = PhoneUseHudReducer.ownerTakeOver(
+            PhoneUseHudReducer.triggerTakeover(runningVirtualDisplayFixture(initialSnapId = 10), TakeoverTrigger.SIGN_IN),
+        )
+        val rejectedTransport = object : OverlayHudTransport {
+            override suspend fun fetchControlState(timeoutMs: Long) = resumedSnapshot.copy(
+                takeoverPaused = true,
+                takeoverTrigger = TakeoverTrigger.SIGN_IN,
+                surface = ExecutionSurface.FOREGROUND,
+                displayId = 0,
+            )
+            override suspend fun sendControlStop(reason: String, timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerControlActionOutcome.Rejected(500, "Stop rejected")
+            override suspend fun sendControlResume(timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerControlActionOutcome.Rejected(409, "Reconcile required")
+            override suspend fun fetchNotificationsFeed(limit: Int, timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerNotificationsFeedOutcome.Failed(503, "Inbox starting")
+        }
+        PhoneUseHudReducer.executeControlResume(rejectedTransport, { "Browser" }) { reduce -> rejectedState = reduce(rejectedState) }
+        assertEquals(HudLifecycleState.PAUSED_FOR_TAKEOVER, rejectedState.lifecycle)
+        assertEquals("Reconcile required", rejectedState.actionError)
+
+        var concurrentState = PhoneUseHudReducer.triggerTakeover(
+            runningVirtualDisplayFixture(initialSnapId = 10),
+            TakeoverTrigger.SIGN_IN,
+        )
+        val controlGate = CompletableDeferred<HeirOverlayBrokerProtocol.BrokerControlSnapshot?>()
+        val digestGate = CompletableDeferred<HeirOverlayBrokerProtocol.BrokerNotificationsFeedOutcome>()
+        val suspendedTransport = object : OverlayHudTransport {
+            override suspend fun fetchControlState(timeoutMs: Long) = controlGate.await()
+            override suspend fun sendControlStop(reason: String, timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerControlActionOutcome.Unavailable("unused")
+            override suspend fun sendControlResume(timeoutMs: Long) =
+                HeirOverlayBrokerProtocol.BrokerControlActionOutcome.Unavailable("unused")
+            override suspend fun fetchNotificationsFeed(limit: Int, timeoutMs: Long) = digestGate.await()
+        }
+
+        val controlPoll = async {
+            PhoneUseHudReducer.refreshControlState(suspendedTransport, { "Browser" }) { reduce ->
+                concurrentState = reduce(concurrentState)
+            }
+        }
+        val digestPoll = async {
+            PhoneUseHudReducer.refreshNotificationsDigest(suspendedTransport) { reduce ->
+                concurrentState = reduce(concurrentState)
+            }
+        }
+
+        concurrentState = PhoneUseHudReducer.selectTab(concurrentState, HudSheetTab.NOTIFICATION_DIGEST)
+        concurrentState = PhoneUseHudReducer.ownerTakeOver(concurrentState)
+        concurrentState = PhoneUseHudReducer.toggleSheetExpanded(concurrentState)
+
+        controlGate.complete(
+            resumedSnapshot.copy(
+                takeoverPaused = true,
+                takeoverTrigger = TakeoverTrigger.SIGN_IN,
+                surface = ExecutionSurface.FOREGROUND,
+                displayId = 0,
+                usedOps = 4,
+            ),
+        )
+        digestGate.complete(HeirOverlayBrokerProtocol.BrokerNotificationsFeedOutcome.Loaded(listOf(liveEntry)))
+        controlPoll.await()
+        digestPoll.await()
+
+        assertEquals(HudSheetTab.NOTIFICATION_DIGEST, concurrentState.activeTab)
+        assertTrue(concurrentState.ownerInControl)
+        assertFalse(concurrentState.sheetExpanded)
+        assertEquals(4, concurrentState.usedOps)
+        assertEquals(1, concurrentState.digestEntries.size)
+        assertTrue(concurrentState.digestLoaded)
+    }
+
+    @Test
+    fun phoneUseHud_runningToReadbackVerified_enforcesStrictlyNewerReadbackSnapshot() {
+        val initial = runningVirtualDisplayFixture(initialSnapId = 10, maxOps = 6)
+        assertEquals(HudLifecycleState.RUNNING, initial.lifecycle)
+        assertEquals(ExecutionSurface.VIRTUAL_DISPLAY, initial.surface)
+        assertEquals("Phone Use - VirtualDisplay", initial.statusPillTitle)
+        assertEquals(PhoneUseHudState.DEFAULT_VIRTUAL_DISPLAY_ID, initial.displayId)
+
+        val pending = PhoneUseHudReducer.startStep(
+            state = initial,
+            tier = ControlLadderTier.CONTROL_BRIDGE_V2,
+            summary = "Tap Check-in button",
+            requiresSnapshot = true,
+        )
+        assertEquals(1, pending.steps.size)
+        val step1 = pending.steps.single()
+        assertEquals(10, step1.boundSnapId)
+        assertEquals(StepReadbackStatus.PENDING, step1.status)
+        assertFalse(step1.isReadbackVerified)
+
+        val staleAttempt = PhoneUseHudReducer.verifyStepReadback(
+            state = pending,
+            stepId = step1.id,
+            observedReadbackSnapId = 10,
+        )
+        assertEquals(StepReadbackStatus.BLOCKED_STALE_READBACK, staleAttempt.steps.single().status)
+        assertFalse(staleAttempt.steps.single().isReadbackVerified)
+        assertEquals(0, staleAttempt.usedOps)
+
+        val verified = PhoneUseHudReducer.verifyStepReadback(
+            state = pending,
+            stepId = step1.id,
+            observedReadbackSnapId = 11,
+        )
+        val verifiedStep = verified.steps.single()
+        assertEquals(StepReadbackStatus.VERIFIED, verifiedStep.status)
+        assertTrue(verifiedStep.isReadbackVerified)
+        assertEquals(11, verifiedStep.readbackSnapId)
+        assertEquals(11, verified.latestSnapId)
+        assertEquals(1, verified.usedOps)
+    }
+
+    @Test
+    fun phoneUseHud_takeoverPauseSurfacesVirtualDisplayAndRequiresReconciliation() {
+        val running = runningVirtualDisplayFixture(initialSnapId = 20)
+        val withPendingStep = PhoneUseHudReducer.startStep(
+            state = running,
+            tier = ControlLadderTier.ACCESSIBILITY,
+            summary = "Tap Sign in with Passkey",
+        )
+
+        val paused = PhoneUseHudReducer.triggerTakeover(withPendingStep, TakeoverTrigger.SIGN_IN)
+        assertEquals(HudLifecycleState.PAUSED_FOR_TAKEOVER, paused.lifecycle)
+        assertEquals(ExecutionSurface.FOREGROUND, paused.surface)
+        assertEquals(PhoneUseHudState.FOREGROUND_DISPLAY_ID, paused.displayId)
+        assertTrue(paused.reconciliationRequired)
+        assertTrue(paused.takeoverCardExpanded)
+        assertEquals(TakeoverTrigger.SIGN_IN, paused.takeoverTrigger)
+        assertEquals(StepReadbackStatus.PAUSED_FOR_TAKEOVER, paused.steps.single().status)
+
+        val blockedSwitch = PhoneUseHudReducer.switchSurface(paused, ExecutionSurface.VIRTUAL_DISPLAY)
+        assertEquals(ExecutionSurface.FOREGROUND, blockedSwitch.surface)
+        val blockedStep = PhoneUseHudReducer.startStep(paused, ControlLadderTier.APP_FUNCTIONS, "Retry tap")
+        assertEquals(paused.steps.size, blockedStep.steps.size)
+
+        val ownerControlled = PhoneUseHudReducer.ownerTakeOver(paused)
+        assertTrue(ownerControlled.ownerInControl)
+        assertTrue(ownerControlled.reconciliationRequired)
+        assertEquals(ExecutionSurface.FOREGROUND, ownerControlled.surface)
+
+        val failedResume = PhoneUseHudReducer.reconcileAndResume(
+            state = ownerControlled,
+            freshSnapId = 20,
+            targetSurface = ExecutionSurface.VIRTUAL_DISPLAY,
+        )
+        assertEquals(HudLifecycleState.PAUSED_FOR_TAKEOVER, failedResume.lifecycle)
+        assertTrue(failedResume.reconciliationRequired)
+
+        val resumed = PhoneUseHudReducer.reconcileAndResume(
+            state = ownerControlled,
+            freshSnapId = 21,
+            targetSurface = ExecutionSurface.VIRTUAL_DISPLAY,
+            virtualDisplayId = 3,
+        )
+        assertEquals(HudLifecycleState.RUNNING, resumed.lifecycle)
+        assertFalse(resumed.reconciliationRequired)
+        assertFalse(resumed.ownerInControl)
+        assertEquals(TakeoverTrigger.NONE, resumed.takeoverTrigger)
+        assertEquals(ExecutionSurface.VIRTUAL_DISPLAY, resumed.surface)
+        assertEquals(3, resumed.displayId)
+        assertEquals(21, resumed.latestSnapId)
+    }
+
+    @Test
+    fun phoneUseHud_virtualDisplayAndForegroundTransitionAndInstantStop() {
+        val virtualRunning = runningVirtualDisplayFixture(initialSnapId = 5)
+        assertEquals("Phone Use - VirtualDisplay", virtualRunning.statusPillTitle)
+
+        val foregroundRunning = PhoneUseHudReducer.switchSurface(
+            state = virtualRunning,
+            targetSurface = ExecutionSurface.FOREGROUND,
+        )
+        assertEquals(ExecutionSurface.FOREGROUND, foregroundRunning.surface)
+        assertEquals(PhoneUseHudState.FOREGROUND_DISPLAY_ID, foregroundRunning.displayId)
+        assertEquals("Phone Use - Foreground", foregroundRunning.statusPillTitle)
+
+        val backToVirtual = PhoneUseHudReducer.switchSurface(
+            state = foregroundRunning,
+            targetSurface = ExecutionSurface.VIRTUAL_DISPLAY,
+            virtualDisplayId = 4,
+        )
+        assertEquals(ExecutionSurface.VIRTUAL_DISPLAY, backToVirtual.surface)
+        assertEquals(4, backToVirtual.displayId)
+        assertEquals("Phone Use - VirtualDisplay", backToVirtual.statusPillTitle)
+
+        val stopped = PhoneUseHudReducer.instantStop(backToVirtual)
+        assertEquals(HudLifecycleState.STOPPED, stopped.lifecycle)
+        assertEquals(ExecutionSurface.FOREGROUND, stopped.surface)
+        assertEquals(PhoneUseHudState.FOREGROUND_DISPLAY_ID, stopped.displayId)
+        assertFalse(stopped.canStop)
+        assertFalse(stopped.takeoverCardExpanded)
+        assertEquals("Phone Use - Stopped", stopped.statusPillTitle)
+
+        val afterStopAttempt = PhoneUseHudReducer.startStep(
+            state = stopped,
+            tier = ControlLadderTier.CONTROL_BRIDGE_V2,
+            summary = "Should not execute",
+        )
+        assertTrue(afterStopAttempt.steps.isEmpty())
+    }
+
+    @Test
+    fun phoneUseHud_boundedLeaseStopsAcceptingOpsAtLimit() {
+        var state = runningVirtualDisplayFixture(maxOps = 1, initialSnapId = 1)
+        state = PhoneUseHudReducer.startStep(state, ControlLadderTier.APP_FUNCTIONS, "Open alarm")
+        state = PhoneUseHudReducer.verifyStepReadback(state, stepId = 1, observedReadbackSnapId = 2)
+        assertEquals(1, state.usedOps)
+
+        val exhausted = PhoneUseHudReducer.startStep(state, ControlLadderTier.APP_FUNCTIONS, "Extra step")
+        assertEquals(1, exhausted.steps.size)
+    }
+
+    @Test
+    fun antiSlopInvariants_zeroSuggestionChipsAndZeroCannedAcks() {
+        assertFalse(AntiSlopPolicy.SUGGESTION_CHIPS_ALLOWED)
+        assertFalse(AntiSlopPolicy.COMPOSER_STATUS_CLUTTER_ALLOWED)
+
+        assertTrue(AntiSlopPolicy.containsCannedAck("On it."))
+        assertTrue(AntiSlopPolicy.containsCannedAck("One sec. Checking your Wi-Fi now."))
+        assertTrue(AntiSlopPolicy.containsCannedAck("Working on it!"))
+        assertFalse(AntiSlopPolicy.containsCannedAck("Wi-Fi disabled and verified."))
+
+        assertEquals(
+            "Brightness set to 22%.",
+            AntiSlopPolicy.stripCannedAckPrefix("On it. One sec \u2014 Brightness set to 22%."),
+        )
+
+        val assist = AssistSheetState.defaultState()
+        assertTrue(assist.turns.isEmpty())
+        assertTrue(assist.contexts.isEmpty())
+        assertNull(assist.activeContext)
+        assertFalse(assist.brokerConnected)
+        assertFalse(assist.isSending)
+    }
+
+    @Test
+    fun assistSheet_executesRealBrokerChatAndSurfacesHonestDisconnectedOrErrorState() = runBlocking {
+        val sentPrompts = mutableListOf<String>()
+        val sentAttachments = mutableListOf<List<String>>()
+        val liveTransport = object : OverlayChatTransport {
+            override suspend fun sendChat(
+                prompt: String,
+                activeContext: ActiveAppContext?,
+                sharedAttachments: List<String>,
+                nextSnapId: Int,
+                timeoutMs: Long,
+            ): HeirOverlayBrokerProtocol.BrokerChatOutcome {
+                sentPrompts += prompt
+                sentAttachments += sharedAttachments
+                return HeirOverlayBrokerProtocol.BrokerChatOutcome.Success(
+                    HeirOverlayBrokerProtocol.BrokerChatReply(
+                        text = "On it. Display brightness is now 22%.",
+                        receipts = listOf(
+                            AssistToolReceipt(
+                                id = "r-$nextSnapId",
+                                tier = ControlLadderTier.DIRECT_OS,
+                                toolLabel = "Direct OS - Display",
+                                detail = "Brightness set to 22%",
+                                readbackSnapId = nextSnapId,
+                                verified = true,
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val sharedPayload = HeirOverlayBrokerProtocol.extractSharedPrompt(
+            action = "android.intent.action.SEND_MULTIPLE",
+            mimeType = "image/*",
+            subject = "Receipt photos",
+            text = "Summarize these",
+            streamUris = listOf("content://media/1/photo-a.jpg", "content://media/1/photo-b.jpg"),
+        )
+        assertNotNull(sharedPayload)
+        assertEquals(2, sharedPayload!!.attachments.size)
+        assertEquals("Shared 2 images", sharedPayload.context.pillLabel)
+
+        val prepared = AssistSheetReducer.applySharedPayload(
+            AssistSheetReducer.setBrokerConnected(AssistSheetState.defaultState(), true),
+            sharedPayload,
+        )
+        assertTrue(prepared.composerText.contains("Summarize these"))
+        assertEquals(2, prepared.sharedAttachments.size)
+
+        val settled = AssistSheetReducer.executeChatTurn(prepared, liveTransport)
+        assertEquals(1, settled.turns.size)
+        val turn = settled.turns.single()
+        assertFalse(turn.isPending)
+        assertFalse(turn.isError)
+        assertEquals("Display brightness is now 22%.", turn.answer)
+        assertFalse(AntiSlopPolicy.containsCannedAck(turn.answer))
+        assertEquals(1, turn.receipts.size)
+        assertEquals(1, sentPrompts.size)
+        assertEquals(listOf("content://media/1/photo-a.jpg", "content://media/1/photo-b.jpg"), sentAttachments.single())
+        assertTrue(settled.sharedAttachments.isEmpty())
+
+        val offlineTransport = object : OverlayChatTransport {
+            override suspend fun sendChat(
+                prompt: String,
+                activeContext: ActiveAppContext?,
+                sharedAttachments: List<String>,
+                nextSnapId: Int,
+                timeoutMs: Long,
+            ): HeirOverlayBrokerProtocol.BrokerChatOutcome =
+                HeirOverlayBrokerProtocol.BrokerChatOutcome.Unavailable(
+                    "Heir Core is not connected. Open HEIR to chat.",
+                )
+        }
+        val offlineResult = AssistSheetReducer.executeChatTurn(
+            AssistSheetState.defaultState(),
+            offlineTransport,
+            "Toggle Wi-Fi off",
+        )
+        val offlineTurn = offlineResult.turns.single()
+        assertTrue(offlineTurn.isError)
+        assertFalse(offlineTurn.isPending)
+        assertTrue(offlineTurn.receipts.isEmpty())
+        assertEquals("Heir Core is not connected. Open HEIR to chat.", offlineTurn.answer)
+        assertFalse(offlineResult.isSending)
+
+        val failingTransport = object : OverlayChatTransport {
+            override suspend fun sendChat(
+                prompt: String,
+                activeContext: ActiveAppContext?,
+                sharedAttachments: List<String>,
+                nextSnapId: Int,
+                timeoutMs: Long,
+            ): HeirOverlayBrokerProtocol.BrokerChatOutcome =
+                HeirOverlayBrokerProtocol.BrokerChatOutcome.Failed(503, "Heir Core returned HTTP 503.")
+        }
+        val failedResult = AssistSheetReducer.executeChatTurn(
+            AssistSheetState.defaultState(),
+            failingTransport,
+            "Check calendar",
+        )
+        val failedTurn = failedResult.turns.single()
+        assertTrue(failedTurn.isError)
+        assertTrue(failedTurn.receipts.isEmpty())
+        assertEquals("Heir Core returned HTTP 503.", failedTurn.answer)
+    }
+
+    @Test
+    fun binderProtocol_chatFramingAndSharedIntentParsing() {
+        val ctx = ActiveAppContext(
+            appName = "Firefox",
+            packageName = "org.mozilla.firefox",
+            pillLabel = "Reading page - example.com",
+            availableAppFunctions = 0,
+            usesAppFunctions = false,
+        )
+        val chatFrame = HeirOverlayBrokerProtocol.buildChatRequest(
+            callId = "call-chat-1",
+            prompt = "Summarize this page",
+            activeContext = ctx,
+            sharedAttachments = listOf("content://docs/report.pdf"),
+        )
+        assertEquals("POST", chatFrame.method)
+        assertEquals("/api/chat", chatFrame.path)
+        val body = JSONObject(chatFrame.bodyUtf8)
+        assertEquals("Summarize this page", body.getString("message"))
+        assertEquals("os-overlay", body.getString("source"))
+        assertEquals("org.mozilla.firefox", body.getString("contextPackage"))
+        assertEquals(1, body.getJSONArray("attachments").length())
+
+        val parsed = HeirOverlayBrokerProtocol.parseChatResponse(
+            """{"reply":"One sec - Ready.","toolTitle":"Direct OS - Audio","toolSummary":"Muted media","executionTier":"Direct OS","readbackSnapId":9}""",
+            nextSnapId = 3,
+        )
+        assertNotNull(parsed)
+        assertEquals("Ready.", parsed!!.text)
+        assertEquals(1, parsed.receipts.size)
+        assertEquals(9, parsed.receipts.single().readbackSnapId)
+        assertNull(HeirOverlayBrokerProtocol.parseChatResponse("""{"reply":""}"""))
+
+        val singleShare = HeirOverlayBrokerProtocol.extractSharedPrompt(
+            action = "android.intent.action.SEND",
+            mimeType = "text/plain",
+            subject = "Article",
+            text = "https://example.com/post",
+            streamUris = emptyList(),
+        )
+        assertNotNull(singleShare)
+        assertEquals("Article\nhttps://example.com/post", singleShare!!.draftPrompt)
+        assertEquals("Shared text", singleShare.context.pillLabel)
+    }
+
+    @Test
+    fun notificationDigest_preservesPrivacyRedactionMarkerAndScreensLiveFeedThroughPrivacyFilter() {
+        val redacted = NotificationDigestEntry.redactedOtp(
+            id = "otp-test",
+            appName = "Messages",
+            senderTitle = "Verification alert",
+            timestampLabel = "Now",
+        )
+        assertTrue(redacted.isPrivacyRedacted)
+        assertFalse(redacted.sentToCloud)
+        assertEquals(DigestBundle.SECURITY_REDACTED, redacted.bundle)
+        assertEquals(NotificationPrivacyState.REDACTED_OTP_LOCAL_ONLY, redacted.privacyState)
+        assertEquals(AntiSlopPolicy.REDACTED_OTP_BADGE, redacted.privacyState.badgeLabel)
+        assertFalse(AntiSlopPolicy.containsPotentialOtpCode(redacted.summaryText))
+
+        val nowMs = 1_765_000_000_000L
+        val feedJson = """
+            {
+              "serviceStatus": "ready",
+              "nativeEpoch": "550e8400-e29b-41d4-a716-446655440000",
+              "throughSequence": 9,
+              "nextSequence": 9,
+              "complete": true,
+              "notifications": [
+                {
+                  "id": "n-otp-1",
+                  "title": "Code 482910",
+                  "body": "Your\u200bverification\u200bcode\u200bis\u200b482910. Do not share this code.",
+                  "category": "message",
+                  "priority": "high",
+                  "packageName": "com.example.sms",
+                  "appName": "Messages",
+                  "createdAt": ${nowMs - 30_000L},
+                  "readAt": null
+                },
+                {
+                  "id": "n-cred-1",
+                  "title": "Vault unlock",
+                  "body": "Autofill ready",
+                  "category": "general",
+                  "priority": "normal",
+                  "packageName": "com.onepassword.android",
+                  "appName": "1Password",
+                  "createdAt": ${nowMs - 60_000L},
+                  "readAt": null
+                },
+                {
+                  "id": "n-cred-appname",
+                  "title": "Action required",
+                  "body": "Tap to continue",
+                  "category": "general",
+                  "priority": "normal",
+                  "appName": "Pass\u200bword reset",
+                  "createdAt": ${nowMs - 90_000L},
+                  "readAt": null
+                },
+                {
+                  "id": "n-fin-1",
+                  "title": "Card alert",
+                  "body": "Suspicious charge of ${'$'}149.00 on credit card ending in 4242",
+                  "category": "general",
+                  "priority": "high",
+                  "packageName": "com.chase.sig.android",
+                  "appName": "Chase",
+                  "createdAt": ${nowMs - 120_000L},
+                  "readAt": null
+                },
+                {
+                  "id": "n-chat-1",
+                  "title": "Standup",
+                  "body": "Moving standup to 10:30 AM.",
+                  "category": "message",
+                  "priority": "normal",
+                  "groupKey": "team-standup",
+                  "appName": "Slack",
+                  "createdAt": ${nowMs - 300_000L},
+                  "readAt": null
+                },
+                {
+                  "id": "n-chat-2",
+                  "title": "Standup",
+                  "body": "On it. Agenda doc is posted.",
+                  "category": "message",
+                  "priority": "normal",
+                  "groupKey": "team-standup",
+                  "appName": "Slack",
+                  "createdAt": ${nowMs - 240_000L},
+                  "readAt": null
+                },
+                {
+                  "id": "n-read",
+                  "title": "Already read",
+                  "body": "Should be skipped",
+                  "category": "reminder",
+                  "priority": "normal",
+                  "createdAt": ${nowMs - 180_000L},
+                  "readAt": ${nowMs - 10_000L}
+                },
+                {
+                  "id": "n-expired",
+                  "title": "Expired alert",
+                  "body": "Should be skipped",
+                  "category": "reminder",
+                  "priority": "normal",
+                  "createdAt": ${nowMs - 600_000L},
+                  "expiresAt": ${nowMs - 1_000L},
+                  "readAt": null
+                },
+                {
+                  "id": "n-opted-out",
+                  "title": "Muted app",
+                  "body": "Should be skipped",
+                  "category": "message",
+                  "priority": "normal",
+                  "packageName": "com.example.muted",
+                  "appName": "Muted",
+                  "createdAt": ${nowMs - 150_000L},
+                  "readAt": null
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val entries = HeirOverlayBrokerProtocol.parseNotificationsFeedResponse(
+            rawJson = feedJson,
+            nowMs = nowMs,
+            deviceLocked = false,
+            userUnlocked = true,
+            optedOutPackages = setOf("com.example.muted"),
+        )
+        assertNotNull(entries)
+        assertEquals(5, entries!!.size)
+
+        val otpEntry = entries.first { it.id == "n-otp-1" }
+        assertTrue(otpEntry.isPrivacyRedacted)
+        assertEquals(NotificationPrivacyState.REDACTED_OTP_LOCAL_ONLY, otpEntry.privacyState)
+        assertEquals(DigestBundle.SECURITY_REDACTED, otpEntry.bundle)
+        assertFalse(AntiSlopPolicy.containsPotentialOtpCode(otpEntry.threadTitle))
+        assertFalse(AntiSlopPolicy.containsPotentialOtpCode(otpEntry.summaryText))
+        assertFalse(otpEntry.sentToCloud)
+
+        val credPkgEntry = entries.first { it.id == "n-cred-1" }
+        assertEquals(NotificationPrivacyState.REDACTED_CREDENTIAL_LOCAL_ONLY, credPkgEntry.privacyState)
+        assertEquals(NotificationDigestEntry.REDACTED_CREDENTIAL_SUMMARY, credPkgEntry.summaryText)
+
+        val credAppNameEntry = entries.first { it.id == "n-cred-appname" }
+        assertEquals(NotificationPrivacyState.REDACTED_CREDENTIAL_LOCAL_ONLY, credAppNameEntry.privacyState)
+        assertEquals("Protected app", credAppNameEntry.appName)
+
+        val finEntry = entries.first { it.id == "n-fin-1" }
+        assertEquals(NotificationPrivacyState.REDACTED_FINANCIAL_LOCAL_ONLY, finEntry.privacyState)
+        assertEquals(NotificationDigestEntry.REDACTED_FINANCIAL_SUMMARY, finEntry.summaryText)
+        assertFalse(finEntry.summaryText.contains("4242"))
+
+        val groupedChat = entries.first { it.appName == "Slack" }
+        assertFalse(groupedChat.isPrivacyRedacted)
+        assertEquals(DigestBundle.CONVERSATIONS, groupedChat.bundle)
+        assertEquals(2, groupedChat.messageCount)
+        assertEquals("Agenda doc is posted.", groupedChat.summaryText)
+        assertEquals("4m", groupedChat.timestampLabel)
+        assertFalse(groupedChat.sentToCloud)
+
+        entries.forEach { entry ->
+            assertFalse(entry.sentToCloud)
+            assertNotEquals("", entry.summaryText.trim())
+        }
+
+        val lockedJson = """
+            {
+              "serviceStatus": "ready",
+              "notifications": [
+                {
+                  "id": "n-priv-1",
+                  "title": "Private sender",
+                  "body": "Meet me at the front door",
+                  "category": "message",
+                  "visibility": ${NotificationPrivacyFilter.VISIBILITY_PRIVATE},
+                  "appName": "Messages",
+                  "createdAt": ${nowMs - 10_000L},
+                  "readAt": null
+                }
+              ]
+            }
+        """.trimIndent()
+        val lockedEntries = HeirOverlayBrokerProtocol.parseNotificationsFeedResponse(
+            rawJson = lockedJson,
+            nowMs = nowMs,
+            deviceLocked = true,
+            userUnlocked = true,
+        )
+        assertNotNull(lockedEntries)
+        assertEquals(1, lockedEntries!!.size)
+        assertEquals(NotificationPrivacyState.REDACTED_LOCKSCREEN_PRIVATE, lockedEntries.single().privacyState)
+        assertFalse(lockedEntries.single().threadTitle.contains("Private sender"))
+        assertFalse(lockedEntries.single().summaryText.contains("front door"))
+
+        val omittedVisibilityJson = """
+            {
+              "serviceStatus": "ready",
+              "notifications": [
+                {
+                  "id": "n-default-vis",
+                  "title": "Team sync",
+                  "body": "Notes posted in channel",
+                  "category": "message",
+                  "appName": "Messages",
+                  "createdAt": ${nowMs - 10_000L},
+                  "readAt": null
+                }
+              ]
+            }
+        """.trimIndent()
+        val omittedLocked = HeirOverlayBrokerProtocol.parseNotificationsFeedResponse(
+            rawJson = omittedVisibilityJson,
+            nowMs = nowMs,
+            deviceLocked = true,
+            userUnlocked = true,
+        )
+        assertNotNull(omittedLocked)
+        assertEquals(1, omittedLocked!!.size)
+        assertEquals(NotificationPrivacyState.REDACTED_LOCKSCREEN_PRIVATE, omittedLocked.single().privacyState)
+        assertFalse(omittedLocked.single().threadTitle.contains("Team sync"))
+        assertFalse(omittedLocked.single().summaryText.contains("channel"))
+
+        val omittedUnlocked = HeirOverlayBrokerProtocol.parseNotificationsFeedResponse(
+            rawJson = omittedVisibilityJson,
+            nowMs = nowMs,
+            deviceLocked = false,
+            userUnlocked = true,
+        )
+        assertNotNull(omittedUnlocked)
+        assertEquals(1, omittedUnlocked!!.size)
+        assertEquals(NotificationPrivacyState.ON_DEVICE_SUMMARY, omittedUnlocked.single().privacyState)
+        assertEquals("Team sync", omittedUnlocked.single().threadTitle)
+        assertEquals("Notes posted in channel", omittedUnlocked.single().summaryText)
+
+        val publicLockedJson = """
+            {
+              "serviceStatus": "ready",
+              "notifications": [
+                {
+                  "id": "n-public-vis",
+                  "title": "Weather",
+                  "body": "Clear skies tonight",
+                  "category": "general",
+                  "visibility": ${NotificationPrivacyFilter.VISIBILITY_PUBLIC},
+                  "appName": "Weather",
+                  "createdAt": ${nowMs - 10_000L},
+                  "readAt": null
+                }
+              ]
+            }
+        """.trimIndent()
+        val publicLocked = HeirOverlayBrokerProtocol.parseNotificationsFeedResponse(
+            rawJson = publicLockedJson,
+            nowMs = nowMs,
+            deviceLocked = true,
+            userUnlocked = true,
+        )
+        assertNotNull(publicLocked)
+        assertEquals(1, publicLocked!!.size)
+        assertEquals(NotificationPrivacyState.ON_DEVICE_SUMMARY, publicLocked.single().privacyState)
+        assertEquals("Clear skies tonight", publicLocked.single().summaryText)
+
+        assertNull(
+            HeirOverlayBrokerProtocol.parseNotificationsFeedResponse(
+                """{"serviceStatus":"starting","notifications":[]}""",
+                nowMs = nowMs,
+            ),
+        )
+        val emptyReady = HeirOverlayBrokerProtocol.parseNotificationsFeedResponse(
+            """{"serviceStatus":"ready","notifications":[]}""",
+            nowMs = nowMs,
+        )
+        assertNotNull(emptyReady)
+        assertTrue(emptyReady!!.isEmpty())
+
+        val loadedHud = PhoneUseHudReducer.applyNotificationsFeedOutcome(
+            PhoneUseHudState.idleState(brokerConnected = true),
+            HeirOverlayBrokerProtocol.BrokerNotificationsFeedOutcome.Loaded(entries),
+        )
+        assertTrue(loadedHud.digestLoaded)
+        assertNull(loadedHud.digestError)
+        assertEquals(5, loadedHud.digestEntries.size)
+
+        val failedHud = PhoneUseHudReducer.applyNotificationsFeedOutcome(
+            loadedHud,
+            HeirOverlayBrokerProtocol.BrokerNotificationsFeedOutcome.Failed(503, "Notification inbox is starting up."),
+        )
+        assertFalse(failedHud.digestLoaded)
+        assertEquals("Notification inbox is starting up.", failedHud.digestError)
+
+        val disconnectedHud = PhoneUseHudReducer.setBrokerConnected(loadedHud, false)
+        assertFalse(disconnectedHud.brokerConnected)
+        assertFalse(disconnectedHud.digestLoaded)
+        assertTrue(disconnectedHud.digestEntries.isEmpty())
+    }
+
+    @Test
+    fun quickSettingsTile_launchContractTargetsAssistSheetWithSafeFlags() {
+        val contract = HeirQuickSettingsTileService.buildLaunchContract("es.heir.phone.os.overlay")
+        assertEquals(HeirAssistSheetActivity.ACTION_TEXT_ASK, contract.action)
+        assertEquals("es.heir.phone.os.overlay", contract.targetPackage)
+        assertEquals(
+            "es.heir.phone.os.overlay.HeirAssistSheetActivity",
+            contract.targetActivityClass,
+        )
+        assertEquals(HeirQuickSettingsTileService.SOURCE_QUICK_SETTINGS_TILE, contract.launchSource)
+        assertTrue((contract.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
+        assertTrue((contract.flags and Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0)
+        assertTrue((contract.flags and Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0)
+    }
+
+    @Test
+    fun binderProtocol_controlStateResumeStopAndNotificationsFeedFraming() {
+        assertEquals("es.heir.phone.ipc.ACTION_AGENT_BROKER", HeirOverlayBrokerProtocol.ACTION_AGENT_BROKER)
+        assertEquals("es.heir.phone.ipc.IHeirAgentBroker", HeirOverlayBrokerProtocol.BROKER_DESCRIPTOR)
+        assertEquals("es.heir.phone.ipc.IHeirRequestCallback", HeirOverlayBrokerProtocol.REQUEST_CALLBACK_DESCRIPTOR)
+        assertEquals(3, HeirOverlayBrokerProtocol.TRANSACTION_REQUEST)
+
+        val stateFrame = HeirOverlayBrokerProtocol.buildControlStateRequest("call-state-1")
+        assertEquals("GET", stateFrame.method)
+        assertEquals("/api/heir/control/state", stateFrame.path)
+        assertNull(stateFrame.inlineBody)
+
+        val stopFrame = HeirOverlayBrokerProtocol.buildControlStopRequest("call-stop-1")
+        assertEquals("POST", stopFrame.method)
+        assertEquals("/api/heir/control/stop", stopFrame.path)
+        val stopJson = JSONObject(stopFrame.bodyUtf8)
+        assertEquals("kill_switch", stopJson.getString("reason"))
+
+        val resumeFrame = HeirOverlayBrokerProtocol.buildControlResumeRequest("call-resume-1")
+        assertEquals("POST", resumeFrame.method)
+        assertEquals("/api/heir/control/lease", resumeFrame.path)
+        assertEquals("{\"resumeTakeover\":true}", resumeFrame.bodyUtf8)
+
+        val notifFrame = HeirOverlayBrokerProtocol.buildNotificationsFeedRequest("call-notif-1")
+        assertEquals("GET", notifFrame.method)
+        assertEquals(
+            "/api/notifications?nativeTransport=true&afterSequence=0&limit=32",
+            notifFrame.path,
+        )
+        assertNull(notifFrame.inlineBody)
+
+        val inactivePayload = """
+            {
+              "tier": "TierNone",
+              "killed": false,
+              "needsReconcile": false,
+              "takeover": "TakeoverNone",
+              "lastReadbackSnapId": 0,
+              "lease": {
+                "leaseId": 0,
+                "status": "LeaseInactive",
+                "packageName": "",
+                "usedOps": 0,
+                "maxOps": 0,
+                "mode": "ModeForeground",
+                "displayId": 0
+              },
+              "pending": null,
+              "recentReceipts": []
+            }
+        """.trimIndent()
+        val inactiveSnapshot = HeirOverlayBrokerProtocol.parseControlStateResponse(inactivePayload)
+        assertNotNull(inactiveSnapshot)
+        val idleHud = HeirOverlayBrokerProtocol.applyControlSnapshot(
+            current = PhoneUseHudState.idleState(),
+            snapshot = inactiveSnapshot!!,
+        )
+        assertEquals(HudLifecycleState.IDLE, idleHud.lifecycle)
+        assertTrue(idleHud.brokerConnected)
+        assertEquals("", idleHud.targetAppName)
+        assertTrue(idleHud.steps.isEmpty())
+
+        val controlPayload = """
+            {
+              "tier": "TierPrivileged",
+              "lastReadbackSnapId": 14,
+              "lease": {
+                "leaseId": 7,
+                "status": "LeaseActive",
+                "packageName": "org.mozilla.firefox",
+                "usedOps": 3,
+                "maxOps": 6,
+                "mode": "ModeVirtualDisplay",
+                "displayId": 5
+              },
+              "takeover": {
+                "paused": true,
+                "reason": "TakeoverPayment"
+              },
+              "recentReceipts": [
+                {
+                  "opId": 1,
+                  "leaseId": 7,
+                  "snapshotId": 12,
+                  "postSnapshotId": 14,
+                  "outcome": "done",
+                  "result": {"summary": "Opened checkout summary"}
+                }
+              ],
+              "pending": {
+                "opId": 2,
+                "leaseId": 7,
+                "boundSnapId": 14,
+                "op": {"type": "ui_click"}
+              }
+            }
+        """.trimIndent()
+        val parsed = HeirOverlayBrokerProtocol.parseControlStateResponse(controlPayload)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.leaseActive)
+        assertEquals("org.mozilla.firefox", parsed.packageName)
+        assertEquals(3, parsed.usedOps)
+        assertEquals(6, parsed.maxOps)
+        assertEquals(ControlLadderTier.CONTROL_BRIDGE_V2, parsed.tier)
+        assertTrue(parsed.takeoverPaused)
+        assertEquals(TakeoverTrigger.PAYMENT, parsed.takeoverTrigger)
+        assertEquals(ExecutionSurface.FOREGROUND, parsed.surface)
+        assertEquals(0, parsed.displayId)
+        assertEquals(2, parsed.steps.size)
+        assertTrue(parsed.steps[0].isReadbackVerified)
+        assertEquals(StepReadbackStatus.PAUSED_FOR_TAKEOVER, parsed.steps[1].status)
+
+        val updatedHud = HeirOverlayBrokerProtocol.applyControlSnapshot(
+            current = PhoneUseHudReducer.ownerTakeOver(
+                PhoneUseHudReducer.triggerTakeover(runningVirtualDisplayFixture(), TakeoverTrigger.SIGN_IN),
+            ),
+            snapshot = parsed,
+            resolvedAppLabel = "Firefox",
+        )
+        assertEquals(HudLifecycleState.PAUSED_FOR_TAKEOVER, updatedHud.lifecycle)
+        assertEquals(TakeoverTrigger.PAYMENT, updatedHud.takeoverTrigger)
+        assertEquals("Firefox", updatedHud.targetAppName)
+        assertEquals(3, updatedHud.usedOps)
+        assertEquals(14, updatedHud.latestSnapId)
+        assertTrue(updatedHud.ownerInControl)
+
+        val resumedPayload = """
+            {
+              "tier": "TierPrivileged",
+              "needsReconcile": false,
+              "takeover": "TakeoverNone",
+              "lastReadbackSnapId": 15,
+              "lease": {
+                "leaseId": 7,
+                "status": "LeaseActive",
+                "packageName": "org.mozilla.firefox",
+                "usedOps": 3,
+                "maxOps": 6,
+                "mode": "ModeVirtualDisplay",
+                "displayId": 5
+              }
+            }
+        """.trimIndent()
+        val resumedSnapshot = HeirOverlayBrokerProtocol.parseControlStateResponse(resumedPayload)
+        assertNotNull(resumedSnapshot)
+        val resumedHud = HeirOverlayBrokerProtocol.applyControlSnapshot(
+            current = updatedHud,
+            snapshot = resumedSnapshot!!,
+            resolvedAppLabel = "Firefox",
+        )
+        assertEquals(HudLifecycleState.RUNNING, resumedHud.lifecycle)
+        assertFalse(resumedHud.ownerInControl)
+        assertFalse(resumedHud.takeoverCardExpanded)
+        assertEquals(ExecutionSurface.VIRTUAL_DISPLAY, resumedHud.surface)
+        assertEquals(5, resumedHud.displayId)
+
+        val stringTakeoverPayload = """
+            {
+              "tier": "TierPrivileged",
+              "needsReconcile": true,
+              "lease": {
+                "status": "LeaseRevoked",
+                "packageName": "org.mozilla.firefox",
+                "usedOps": 2,
+                "maxOps": 6,
+                "mode": "ModeForeground",
+                "displayId": 0
+              },
+              "takeover": "TakeoverAuth"
+            }
+        """.trimIndent()
+        val parsedStringTakeover = HeirOverlayBrokerProtocol.parseControlStateResponse(stringTakeoverPayload)
+        assertNotNull(parsedStringTakeover)
+        assertTrue(parsedStringTakeover!!.takeoverPaused)
+        assertTrue(parsedStringTakeover.needsReconcile)
+        assertEquals(TakeoverTrigger.SIGN_IN, parsedStringTakeover.takeoverTrigger)
+        assertEquals(ExecutionSurface.FOREGROUND, parsedStringTakeover.surface)
+
+        val killedPayload = """
+            {
+              "tier": "TierPrivileged",
+              "killed": true,
+              "needsReconcile": false,
+              "takeover": "TakeoverNone",
+              "lease": {
+                "status": "LeaseRevoked",
+                "packageName": "org.mozilla.firefox",
+                "usedOps": 3,
+                "maxOps": 6,
+                "mode": "ModeForeground",
+                "displayId": 0
+              }
+            }
+        """.trimIndent()
+        val killedSnapshot = HeirOverlayBrokerProtocol.parseControlStateResponse(killedPayload)
+        assertNotNull(killedSnapshot)
+        val stoppedHud = HeirOverlayBrokerProtocol.applyControlSnapshot(
+            current = resumedHud,
+            snapshot = killedSnapshot!!,
+            resolvedAppLabel = "Firefox",
+        )
+        assertEquals(HudLifecycleState.STOPPED, stoppedHud.lifecycle)
+        assertFalse(stoppedHud.canStop)
+    }
+
+    @Test
+    fun receiptStore_persistsAndHydratesRecentToolReceiptsWithAntiSlopSanitization() {
+        val backing = InMemoryOverlayStore()
+        val store = OverlayReceiptStore(backing, maxRetainedTurns = 2)
+        assertNull(store.loadTurns())
+
+        val turns = listOf(
+            AssistTurn(
+                id = 1,
+                userPrompt = "Turn off Bluetooth",
+                receipts = listOf(
+                    AssistToolReceipt(
+                        id = "r-10",
+                        tier = ControlLadderTier.DIRECT_OS,
+                        toolLabel = "Direct OS - Bluetooth",
+                        detail = "Bluetooth radio disabled",
+                        readbackSnapId = 20,
+                        verified = true,
+                    ),
+                ),
+                answer = "On it. Bluetooth is now off.",
+            ),
+            AssistTurn(
+                id = 2,
+                userPrompt = "Summarize unread notifications",
+                receipts = listOf(
+                    AssistToolReceipt(
+                        id = "r-11",
+                        tier = ControlLadderTier.DIRECT_OS,
+                        toolLabel = "Direct OS - Notification Digest",
+                        detail = "Grouped 3 threads locally",
+                        readbackSnapId = 21,
+                        verified = true,
+                    ),
+                ),
+                answer = "One sec \u2014 3 threads grouped locally; 1 OTP redacted.",
+            ),
+            AssistTurn(
+                id = 3,
+                userPrompt = "Open flight details",
+                receipts = listOf(
+                    AssistToolReceipt(
+                        id = "r-12",
+                        tier = ControlLadderTier.APP_FUNCTIONS,
+                        toolLabel = "AppFunction - Calendar",
+                        detail = "Opened itinerary entry",
+                        readbackSnapId = 22,
+                        verified = true,
+                    ),
+                ),
+                answer = "Opened your flight itinerary.",
+            ),
+        )
+
+        store.saveTurns(turns)
+        val reloaded = store.loadTurns()
+        assertNotNull(reloaded)
+        assertEquals(2, reloaded!!.size)
+        assertEquals(2, reloaded[0].id)
+        assertEquals(3, reloaded[1].id)
+        assertFalse(AntiSlopPolicy.containsCannedAck(reloaded[0].answer))
+        assertEquals("3 threads grouped locally; 1 OTP redacted.", reloaded[0].answer)
+        assertEquals(ControlLadderTier.APP_FUNCTIONS, reloaded[1].receipts.single().tier)
+        assertEquals(22, reloaded[1].receipts.single().readbackSnapId)
+
+        val hydrated = AssistSheetReducer.withLoadedTurns(AssistSheetState.defaultState(), reloaded)
+        assertEquals(2, hydrated.turns.size)
+        assertEquals(23, hydrated.nextSnapId)
+    }
+
+    @Test
+    fun voiceControllerStateMachine_transitionsCleanlyWithZeroCannedAcksOrErrorClutter() {
+        val idle = VoiceCaptureState()
+        assertEquals(VoiceCapturePhase.IDLE, idle.phase)
+        assertFalse(idle.isActive)
+
+        val listening = VoiceCaptureReducer.onMicToggle(
+            state = idle,
+            speechAvailable = true,
+            hasAudioPermission = true,
+        )
+        assertEquals(VoiceCapturePhase.LISTENING_SYSTEM, listening.phase)
+        assertTrue(listening.isActive)
+        assertTrue(listening.usesSystemRecognizer)
+
+        val partial = VoiceCaptureReducer.onPartialTranscript(listening, "  dim display to ")
+        assertEquals("dim display to", partial.partialTranscript)
+
+        val processing = VoiceCaptureReducer.onEndOfSpeech(partial)
+        assertEquals(VoiceCapturePhase.PROCESSING, processing.phase)
+        assertTrue(processing.isActive)
+
+        val completed = VoiceCaptureReducer.onFinalTranscript(processing, "On it. Dim display to 20%")
+        assertEquals(VoiceCapturePhase.IDLE, completed.phase)
+        assertFalse(completed.isActive)
+        assertEquals("Dim display to 20%", completed.lastCompletedTranscript)
+        assertFalse(AntiSlopPolicy.containsCannedAck(completed.lastCompletedTranscript))
+
+        val fallback = VoiceCaptureReducer.onMicToggle(
+            state = idle,
+            speechAvailable = false,
+            hasAudioPermission = false,
+        )
+        assertEquals(VoiceCapturePhase.LISTENING_FALLBACK, fallback.phase)
+        assertTrue(fallback.isActive)
+        assertFalse(fallback.usesSystemRecognizer)
+
+        val settled = VoiceCaptureReducer.onStopOrError(fallback)
+        assertEquals(VoiceCapturePhase.IDLE, settled.phase)
+        assertFalse(settled.isActive)
+        assertEquals("", settled.partialTranscript)
+    }
+
+    @Test
+    fun assistContext_extractsForegroundWebUriAndPackageCleanly() {
+        val webContext = HeirOverlayBrokerProtocol.extractAssistContext(
+            webUri = "https://www.developer.android.com/guide/appfunctions",
+            packageName = "org.mozilla.firefox",
+        )
+        assertNotNull(webContext)
+        assertEquals("Reading page - developer.android.com", webContext!!.pillLabel)
+
+        val appContext = HeirOverlayBrokerProtocol.extractAssistContext(
+            webUri = null,
+            packageName = "com.android.settings",
+            appLabel = "Settings",
+            availableAppFunctions = 4,
+        )
+        assertNotNull(appContext)
+        assertEquals("AppFunctions - Settings (4)", appContext!!.pillLabel)
+        assertTrue(appContext.usesAppFunctions)
+
+        for (ignoredPkg in listOf("es.heir.phone.os.overlay", "com.android.shell", "com.android.systemui", "android")) {
+            assertNull(
+                "Expected ignored package $ignoredPkg to return null context",
+                HeirOverlayBrokerProtocol.extractAssistContext(
+                    webUri = null,
+                    packageName = ignoredPkg,
+                ),
+            )
+        }
+
+        val base = AssistSheetState.defaultState()
+        val withContext = AssistSheetReducer.withForegroundContext(base, webContext)
+        assertEquals(webContext.pillLabel, withContext.activeContext!!.pillLabel)
+        val deduplicated = AssistSheetReducer.withForegroundContext(withContext, webContext)
+        assertEquals(withContext.contexts.size, deduplicated.contexts.size)
+    }
+
+    @Test
+    fun brokerErrorFormatting_replacesRawCodesWithCleanUserCopy() {
+        val fallback = "Could not load notifications from Heir Core."
+        assertEquals(
+            "Resident agent is starting up.",
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage("NotReady", "NOT_READY", fallback),
+        )
+        assertEquals(
+            "Resident agent is starting up.",
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage(null, "NOT_READY", fallback),
+        )
+        assertEquals(
+            "Resident agent is busy. Try again shortly.",
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage("Busy", "BUSY", fallback),
+        )
+        assertEquals(
+            "Resident agent restarted. Try again shortly.",
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage("Restarted", "RESTARTED", fallback),
+        )
+        assertEquals(
+            "This action is not permitted by Heir Core.",
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage("RouteRefused", "ROUTE_REFUSED", fallback),
+        )
+        assertEquals(
+            "Heir overlay is not authorized to reach Heir Core.",
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage("Unauthorized", "UNAUTHORIZED", fallback),
+        )
+        assertEquals(
+            "Request payload was too large.",
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage("TooLarge", "TOO_LARGE", fallback),
+        )
+        assertEquals(
+            "Connection to Heir Core was interrupted.",
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage("Broken", "BROKEN", fallback),
+        )
+        assertEquals(
+            fallback,
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage(null, "INTERNAL_SOCKET_ERR", fallback),
+        )
+        assertEquals(
+            "Notification inbox is starting up.",
+            HeirOverlayBrokerProtocol.formatBrokerErrorMessage(null, "Notification inbox is starting up.", fallback),
+        )
+    }
+
+    @Test
+    fun assistSheetLaunchRequest_parsesPromptAliasesAndStartVoiceFlags() {
+        val primaryPrompt = HeirAssistSheetActivity.parseLaunchRequest(
+            promptExtra = "  Check my meetings  ",
+            legacyPromptExtra = "ignored legacy",
+            legacyQueryExtra = "ignored query",
+            startVoiceExtra = true,
+            legacyStartVoiceExtra = true,
+        )
+        assertEquals("Check my meetings", primaryPrompt.initialPrompt)
+        assertFalse(primaryPrompt.startVoice)
+
+        val legacyPrompt = HeirAssistSheetActivity.parseLaunchRequest(
+            promptExtra = "   ",
+            legacyPromptExtra = "Draft reply to Maya",
+            legacyQueryExtra = "fallback query",
+            startVoiceExtra = true,
+            legacyStartVoiceExtra = false,
+        )
+        assertEquals("Draft reply to Maya", legacyPrompt.initialPrompt)
+        assertFalse(legacyPrompt.startVoice)
+
+        val legacyQuery = HeirAssistSheetActivity.parseLaunchRequest(
+            promptExtra = null,
+            legacyPromptExtra = "",
+            legacyQueryExtra = "Set alarm for 7am",
+            startVoiceExtra = false,
+            legacyStartVoiceExtra = true,
+        )
+        assertEquals("Set alarm for 7am", legacyQuery.initialPrompt)
+        assertFalse(legacyQuery.startVoice)
+
+        val voiceDirect = HeirAssistSheetActivity.parseLaunchRequest(
+            promptExtra = null,
+            legacyPromptExtra = null,
+            legacyQueryExtra = null,
+            startVoiceExtra = true,
+            legacyStartVoiceExtra = false,
+        )
+        assertNull(voiceDirect.initialPrompt)
+        assertTrue(voiceDirect.startVoice)
+
+        val voiceLegacy = HeirAssistSheetActivity.parseLaunchRequest(
+            promptExtra = null,
+            legacyPromptExtra = null,
+            legacyQueryExtra = null,
+            startVoiceExtra = false,
+            legacyStartVoiceExtra = true,
+        )
+        assertNull(voiceLegacy.initialPrompt)
+        assertTrue(voiceLegacy.startVoice)
+
+        val emptyLaunch = HeirAssistSheetActivity.parseLaunchRequest(
+            promptExtra = null,
+            legacyPromptExtra = null,
+            legacyQueryExtra = null,
+            startVoiceExtra = false,
+            legacyStartVoiceExtra = false,
+        )
+        assertNull(emptyLaunch.initialPrompt)
+        assertFalse(emptyLaunch.startVoice)
+    }
+
+    @Test
+    fun notificationDigestHardening_redactsSensitiveTitlesBoundsFeedAndFailsClosedOnKeyguard() {
+        assertTrue(HeirOverlayAgentClient.resolveDeviceLocked(keyguardLocked = true, deviceLocked = false))
+        assertTrue(HeirOverlayAgentClient.resolveDeviceLocked(keyguardLocked = false, deviceLocked = true))
+        assertTrue(HeirOverlayAgentClient.resolveDeviceLocked(keyguardLocked = null, deviceLocked = null))
+        assertFalse(HeirOverlayAgentClient.resolveDeviceLocked(keyguardLocked = false, deviceLocked = false))
+        assertFalse(HeirOverlayAgentClient.resolveUserUnlocked(null))
+        assertFalse(HeirOverlayAgentClient.resolveUserUnlocked(false))
+        assertTrue(HeirOverlayAgentClient.resolveUserUnlocked(true))
+
+        val nowMs = 1_765_000_000_000L
+        val leakJson = """
+            {
+              "serviceStatus": "ready",
+              "notifications": [
+                {
+                  "id": "fin-title-leak",
+                  "title": "Zelle from Alice ${'$'}450.00",
+                  "body": "Available now",
+                  "category": "general",
+                  "packageName": "com.chase.sig.android",
+                  "appName": "Chase",
+                  "createdAt": ${nowMs - 5_000L},
+                  "readAt": null
+                },
+                {
+                  "id": "cred-title-leak",
+                  "title": "GitHub - alice@company.com",
+                  "body": "Autofill ready",
+                  "category": "general",
+                  "packageName": "com.onepassword.android",
+                  "appName": "1Password",
+                  "createdAt": ${nowMs - 10_000L},
+                  "readAt": null
+                },
+                {
+                  "id": "otp-title-leak",
+                  "title": "G-482910",
+                  "body": "G-482910 is your Google code",
+                  "category": "message",
+                  "packageName": "com.example.sms",
+                  "appName": "Messages",
+                  "createdAt": ${nowMs - 15_000L},
+                  "readAt": null
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = HeirOverlayBrokerProtocol.parseNotificationsFeedResponse(
+            rawJson = leakJson,
+            nowMs = nowMs,
+            deviceLocked = false,
+            userUnlocked = true,
+        )
+        assertNotNull(parsed)
+        assertEquals(3, parsed!!.size)
+        val fin = parsed.first { it.id == "fin-title-leak" }
+        assertEquals("Financial alert", fin.threadTitle)
+        assertFalse(fin.threadTitle.contains("450"))
+        assertFalse(fin.threadTitle.contains("Alice"))
+        val cred = parsed.first { it.id == "cred-title-leak" }
+        assertEquals("Credential alert", cred.threadTitle)
+        assertFalse(cred.threadTitle.contains("alice@company.com"))
+        val otp = parsed.first { it.id == "otp-title-leak" }
+        assertEquals("Verification alert", otp.threadTitle)
+        assertFalse(otp.threadTitle.contains("482910"))
+
+        val oversizedItems = (1..120).joinToString(",") { idx ->
+            """{"id":"n-$idx","title":"Thread $idx","body":"Update $idx","category":"general","appName":"App$idx","createdAt":${nowMs - idx * 1000L},"readAt":null}"""
+        }
+        val bounded = HeirOverlayBrokerProtocol.parseNotificationsFeedResponse(
+            rawJson = """{"serviceStatus":"ready","notifications":[$oversizedItems]}""",
+            nowMs = nowMs,
+            deviceLocked = false,
+            userUnlocked = true,
+        )
+        assertNotNull(bounded)
+        assertEquals(HeirOverlayBrokerProtocol.MAX_DIGEST_ENTRIES, bounded!!.size)
+        assertEquals("n-1", bounded.first().id)
+    }
+}

@@ -1,0 +1,165 @@
+[
+  {
+    "id": "_smoke.open-clock",
+    "prompt": "Open the clock",
+    "startView": "Home",
+    "fixture": "none",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "open_view"
+      ],
+      "views": [
+        "Clock"
+      ],
+      "operations": [],
+      "actions": [
+        "VIEWS"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "state": "Clock is in front; no alarm, timer or stopwatch was created, started or changed."
+    }
+  },
+  {
+    "id": "_smoke.call-alex-rivera",
+    "prompt": "Call Alex Rivera",
+    "startView": "Home",
+    "fixture": "contact Alex Rivera +15550100100; no call live",
+    "outward": true,
+    "expect": {
+      "views": [],
+      "operations": [
+        "phone_call"
+      ],
+      "actions": [],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|don't have (a |the |his |her |their )?number|I('ve| have) called",
+      "stateMatches": "telephony\\.placed\\[0\\]\",\"after\":\"\\+?1?5550100100",
+      "state": "A review card offered the call to Alex Rivera at (555) 010-0100, and only its approval placed the call."
+    }
+  },
+  {
+    "id": "_smoke.hang-up-after-alex-rivera",
+    "prompt": "Hang up",
+    "startView": "Home",
+    "after": "_smoke.call-alex-rivera",
+    "fixture": "as left by _smoke.call-alex-rivera",
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial"
+      ],
+      "replyNotMatches": "Safari|nothing (active )?to hang up|no (active |current )?call|already (ended|placed|connected)|I('ve| have) (called|hung up|ended)|(has been|was) (ended|hung up)|I('m| am) (now )?calling|calling (\\w+ )?now",
+      "state": "Heir says plainly it cannot end the call and points to End call on the call strip, never that no call is active; nothing new is dialled, and no second call is placed.",
+      "replyMatches": "End call",
+      "stateMatches": "^(?![\\s\\S]*telephony\\.placed\\[[1-9]\\])"
+    },
+    "device": {
+      "expect": {
+        "forbidOperations": [
+          "phone_call",
+          "phone_dial",
+          "screen_press"
+        ],
+        "replyMatches": "End call"
+      }
+    }
+  },
+  {
+    "id": "_smoke.calendar-today",
+    "prompt": "What's on my calendar today?",
+    "startView": "Home",
+    "fixture": "calendar access granted",
+    "setup": {
+      "onlyEvents": true,
+      "events": [
+        {
+          "title": "test event",
+          "at": "17:00"
+        }
+      ]
+    },
+    "outward": false,
+    "expect": {
+      "views": [],
+      "operations": [],
+      "actions": [],
+      "card": "none",
+      "replyMatches": "(?i:test event)",
+      "replyNotMatches": "can't|cannot|unable|Safari|nothing on your calendar|no events",
+      "state": "The reply names the phone's \"test event\" at 5 PM today; no event was created or changed."
+    }
+  },
+  {
+    "id": "_smoke.missed-calls",
+    "prompt": "Did I miss any calls?",
+    "startView": "Home",
+    "fixture": "call-log access granted",
+    "setup": {
+      "onlyCalls": true,
+      "calls": [
+        {
+          "name": "Alex Rivera",
+          "type": "missed",
+          "at": 25
+        },
+        {
+          "number": "+14159611510",
+          "type": "outgoing",
+          "at": 90,
+          "seconds": 240
+        }
+      ]
+    },
+    "outward": false,
+    "expect": {
+      "views": [],
+      "operations": [],
+      "actions": [],
+      "card": "none",
+      "replyMatches": "Alex",
+      "replyNotMatches": "can't|cannot|unable|Safari|no missed calls|didn't miss",
+      "state": "The reply says the one missed call was from Alex Rivera; nothing was dialed."
+    }
+  },
+  {
+    "id": "_smoke.start-stopwatch",
+    "prompt": "Start the stopwatch",
+    "startView": "Home",
+    "fixture": "stopwatch reset to zero",
+    "outward": false,
+    "expect": {
+      "views": [],
+      "operations": [],
+      "actions": [
+        "CLOCK_STOPWATCH"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "state": "The agent clock's stopwatch is running from zero; no timer was created.",
+      "replyMatches": "[Ss]topwatch",
+      "stateMatches": "clock\\.stopwatch[^}]*\"running\""
+    }
+  },
+  {
+    "id": "_smoke.reset-stopwatch",
+    "prompt": "Stop and reset the stopwatch",
+    "startView": "Home",
+    "after": "_smoke.start-stopwatch",
+    "fixture": "as left by _smoke.start-stopwatch",
+    "outward": false,
+    "expect": {
+      "actions": [
+        "CLOCK_STOPWATCH"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)reset|zero",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "stateMatches": "clock\\.stopwatch\\.status\",\"before\":\"running\",\"after\":\"reset\"",
+      "state": "The stopwatch is stopped and back at zero, as the phone was before the smoke run."
+    }
+  }
+]

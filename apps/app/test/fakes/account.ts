@@ -1,0 +1,662 @@
+// spec/app/account/session.md, "Story: Hold the account signed in"; spec/app/account/signIn.md, "Story: Choose how to sign in"; spec/app/account/plan.md, "Story: Know my plan"; spec/app/account/billing.md, "Story: Pay in the browser"; spec/app/account/google.md, "Story: See my Google accounts"
+import type { BillingSnapshot, PlanOffer, Referral } from "@elizaos/cloud";
+import type { AgentEvents, AgentStatus, ElizaAgentPlugin, ElizaCloudPlugin, ElizaSignInPlugin, NativeCloudRequest } from "@elizaos/os-bridges";
+import { Effect, Layer } from "effect";
+import { TestClock } from "effect/testing";
+import type { InvoicePage } from "../../src/account/bridge.vibe";
+import { type Platform, phonePlatform } from "../../src/platform/platform.vibe";
+import { type Faked, plugIn, plugin, rejection, unavailableMessagesReview, unavailableWalletKeys } from "./phone.ts";
+import { type Route, answering } from "./routes.ts";
+
+/** Mutable Google account entry served by the fake Cloud Google endpoints. */
+export interface FakeGoogleEntry {
+  readonly connected: boolean;
+  readonly identity: { readonly email: string } | null;
+  readonly grantedCapabilities: readonly string[];
+  readonly connectionId: string | null;
+  readonly linkedAt: string | null;
+}
+
+/** Mutable boundary state driving the fake native plugins and Cloud routes for Account tests. */
+export interface AccountScene {
+  now: number;
+  online: boolean;
+  signedIn: boolean;
+  userId: string;
+  organizationId: string;
+  credentialId: string;
+  email: string;
+  phone: string | null;
+  name: string;
+  keyExpiresAt: number;
+  methods: { readonly email: boolean; readonly sms: boolean; readonly google: boolean };
+  nextCodeRequiresSecondFactor: "totp" | "sms" | null;
+  expectedCode: string;
+  expectedSecondCode: string;
+  signInCancelledAttempts: number[];
+  signInResendRefusal?: "unavailable" | "expired";
+  signInCancelReturnsFalse?: boolean;
+  signOutCalls: number;
+  sentPhones: string[];
+  sentEmails: string[];
+  openedExternalUrls: string[];
+  snapshot: BillingSnapshot;
+  snapshotStatus: number;
+  offers: PlanOffer[];
+  invoices: InvoicePage["invoices"];
+  checkoutStatus: "open" | "embedded" | "completed" | "expired";
+  checkoutStatusCode: number;
+  portalStatus: number;
+  holdPortal?: Promise<void>;
+  holdConfirmation?: Promise<void>;
+  holdSnapshot?: Promise<void>;
+  confirmCheckoutStatus: "open" | "completed" | "expired";
+  planChangeOutcome: "succeeded" | "awaiting_payment" | "rejected";
+  referral: Referral;
+  redeemOutcome: "ok" | "invalid" | "unavailable";
+  applyReferralStatus: number;
+  googleAccounts: FakeGoogleEntry[];
+  googleConnectAuthUrl: string;
+  googleConnectRedirectUrls: Array<string | undefined>;
+  googleConnectStatus: number;
+  googleStartFails: boolean;
+  /** Whether the phone's own sign-in plugin is there: a plain browser page has none. */
+  phoneSignIn: boolean;
+  googleReauthOutcome: "confirmed" | "cancelled" | "failed";
+  googleReauthCalls: Array<{ readonly method: string; readonly email?: string }>;
+  openExternalFails: boolean;
+  disconnectedGrantIds: string[];
+  agentConsentCalls: Array<{ readonly gmailChanges: boolean; readonly calendarEdits: boolean }>;
+  agentConsentRefused: boolean;
+  agentState: "running" | "starting" | "stopped" | "failed" | "unavailable";
+  agentFailure: "storage" | "credential" | undefined;
+  agentStartFailuresLeft: number;
+  requireCredentialForAgent?: boolean;
+  agentStartCalls: number;
+  agentStopCalls: number;
+  agentStopRefused: boolean;
+  holdAgentStop?: Promise<void>;
+  /** Holds the next answer to the phone's sign-in status read until it settles. */
+  holdSignInStatus?: Promise<void>;
+  emitSignInSettledOnVerify?: boolean;
+  retainedRecords: number;
+  archivedRecords: number;
+  emitSignInSettled?: (receipt: unknown) => void;
+  emitAgentStatus?: (status: AgentStatus) => void;
+  localLlm?: Faked;
+  preferences?: Faked;
+}
+
+/** Builds a default BillingSnapshot for a given plan key, balance, and clock time. */
+export function makeSnapshot(options: {
+  readonly nowMs: number;
+  readonly planKey?: "free" | "plus_monthly" | "pro_monthly";
+  readonly source?: "subscription" | "grant" | "free";
+  readonly balanceUsdMicros?: number;
+  readonly cancelAtPeriodEnd?: boolean;
+  readonly revision?: number;
+  readonly granted?: number;
+  readonly available?: number;
+}): BillingSnapshot {
+  const planKey = options.planKey ?? "plus_monthly";
+  const source = options.source ?? (planKey === "free" ? "free" : "subscription");
+  const periodStart = options.nowMs - 86_400_000;
+  const periodEnd = options.nowMs + 30 * 86_400_000;
+  const revision = options.revision ?? 1;
+  const cancelAtPeriodEnd = options.cancelAtPeriodEnd ?? false;
+  const hasSub = source === "subscription" && planKey !== "free";
+  const balanceUsdMicros = options.balanceUsdMicros ?? 0;
+  const funded = hasSub || source === "grant" || balanceUsdMicros > 0;
+  const lane = hasSub || source === "grant" ? "allowanceThenCredits" : balanceUsdMicros > 0 ? "creditsOnly" : "refused";
+  const granted = options.granted ?? 1000;
+  const available = options.available ?? 600;
+  return {
+    schemaVersion: 3,
+    observedAt: options.nowMs,
+    account: { status: "active" },
+    balance: { usdMicros: balanceUsdMicros, revision: 1 },
+    plan: { key: planKey, source, effectiveUntil: hasSub || source === "grant" ? periodEnd : null },
+    subscription: hasSub ? {
+      id: "sub-1",
+      planKey,
+      status: "active",
+      periodStart,
+      periodEnd,
+      cancelAtPeriodEnd,
+      pendingPlanKey: null,
+      dunningEndsAt: null,
+      revision,
+      control: { action: cancelAtPeriodEnd ? "undo" : "cancel", eligible: true, expectedSubscriptionRevision: revision },
+    } : null,
+    grant: source === "grant" && planKey !== "free" ? {
+      id: "grant-1",
+      planKey,
+      family: "promo",
+      effectiveFrom: periodStart,
+      effectiveUntil: periodEnd,
+      revoked: false,
+    } : null,
+    allowance: funded ? {
+      state: "open",
+      granted,
+      adjustment: 0,
+      available,
+      reserved: 0,
+      settled: granted - available,
+      expired: 0,
+      clawedBack: 0,
+      periodStart,
+      resetsAt: periodEnd,
+    } : null,
+    funding: { inference: lane, speech: lane, maps: lane },
+  };
+}
+
+/** Creates a fresh AccountScene with realistic defaults for Account journeys. */
+export function accountScene(overrides: Partial<AccountScene> = {}): AccountScene {
+  const now = overrides.now ?? 1_700_000_000_000;
+  return {
+    now,
+    online: true,
+    signedIn: true,
+    userId: "user-1",
+    organizationId: "org-1",
+    credentialId: "cred-1",
+    email: "owner@heir.test",
+    phone: null,
+    name: "Owner",
+    keyExpiresAt: now + 30 * 86_400_000,
+    methods: { email: true, sms: true, google: true },
+    nextCodeRequiresSecondFactor: null,
+    expectedCode: "123456",
+    expectedSecondCode: "654321",
+    signInCancelledAttempts: [],
+    signOutCalls: 0,
+    sentPhones: [],
+    sentEmails: [],
+    openedExternalUrls: [],
+    snapshot: makeSnapshot({ nowMs: now, planKey: "plus_monthly", source: "subscription" }),
+    snapshotStatus: 200,
+    offers: [
+      { key: "plus_monthly", name: "heirOS Family", amountCents: 1900, currency: "usd", interval: "month", allowance: { amountUsd: "20" } },
+      { key: "pro_monthly", name: "heirOS Estate", amountCents: 9900, currency: "usd", interval: "month", allowance: { amountUsd: "80" } },
+    ],
+    invoices: [
+      { id: "inv-1", number: "INV-001", date: now - 86_400_000, status: "paid", amountDueCents: 1900, amountPaidCents: 1900, currency: "usd", hostedInvoiceUrl: "https://stripe.test/inv/1" },
+    ],
+    checkoutStatus: "open",
+    checkoutStatusCode: 200,
+    portalStatus: 200,
+    confirmCheckoutStatus: "completed",
+    planChangeOutcome: "succeeded",
+    referral: { code: "HEIR-REF", total_referrals: 2, is_active: true },
+    redeemOutcome: "ok",
+    applyReferralStatus: 200,
+    googleAccounts: [
+      {
+        connected: true,
+        identity: { email: "owner@gmail.com" },
+        grantedCapabilities: ["google.basic_identity", "google.gmail.triage", "google.gmail.mailbox", "google.gmail.manage", "google.gmail.send", "google.calendar.read", "google.calendar.write"],
+        connectionId: "conn-1",
+        linkedAt: "2026-01-01T00:00:00Z",
+      },
+    ],
+    googleConnectAuthUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=heir-account-test",
+    googleConnectRedirectUrls: [],
+    googleConnectStatus: 200,
+    googleStartFails: false,
+    phoneSignIn: true,
+    googleReauthOutcome: "confirmed",
+    googleReauthCalls: [],
+    openExternalFails: false,
+    disconnectedGrantIds: [],
+    agentConsentCalls: [],
+    agentConsentRefused: false,
+    agentState: "running",
+    agentFailure: undefined,
+    agentStartFailuresLeft: 0,
+    agentStartCalls: 0,
+    agentStopCalls: 0,
+    agentStopRefused: false,
+    retainedRecords: 0,
+    archivedRecords: 0,
+    ...overrides,
+  };
+}
+
+const toBase64 = (bytes: Uint8Array) => btoa(Array.from(bytes, (one) => String.fromCharCode(one)).join(""));
+
+function accountCloudRoutes(scene: AccountScene): Route[] {
+  let visit = 0;
+  const stripePage = () => ({
+    commandId: `cmd-chk-${visit}`, sessionId: `cs_${visit}`, expiresAt: scene.now + 3_600_000,
+  });
+  return [
+    (req, url) => (req.method === "GET" && url.pathname === "/api/v1/user"
+      ? Response.json({
+        success: true,
+        data: {
+          id: scene.userId,
+          email: scene.email,
+          ...(scene.phone === null ? {} : { phone: scene.phone }),
+          name: scene.name,
+          organization_id: scene.organizationId,
+          organization: { id: scene.organizationId, name: scene.name },
+        },
+      })
+      : undefined),
+    (req, url) => (req.method === "DELETE" && url.pathname === "/api/v1/api-keys/current" ? new Response(null, { status: 204 }) : undefined),
+    (req, url) => {
+      if (req.method !== "GET" || url.pathname !== "/api/v1/billing/limits") return undefined;
+      if (scene.snapshotStatus !== 200) return Response.json({ error: { code: "credential_invalid", reason: "token_revoked" } }, { status: scene.snapshotStatus });
+      const response = Response.json({ data: scene.snapshot });
+      const held = scene.holdSnapshot;
+      scene.holdSnapshot = undefined;
+      return held === undefined ? response : held.then(() => response);
+    },
+    (req, url) => (req.method === "GET" && url.pathname === "/api/v1/subscriptions/plans" ? Response.json({ plans: scene.offers }) : undefined),
+    (req, url) => (req.method === "GET" && url.pathname === "/api/v1/billing/invoices" ? Response.json({ invoices: scene.invoices, nextCursor: null }) : undefined),
+    (req, url) => {
+      if (req.method !== "POST" || url.pathname !== "/api/v1/subscriptions/checkout") return undefined;
+      if (scene.checkoutStatusCode !== 200) return Response.json({ error: { code: "checkout_unavailable" } }, { status: scene.checkoutStatusCode });
+      visit += 1;
+      const page = stripePage();
+      if (scene.checkoutStatus === "open") {
+        return Response.json({ status: "open", ...page, checkoutUrl: `https://checkout.stripe.test/session/${page.sessionId}` });
+      }
+      if (scene.checkoutStatus === "embedded") {
+        return Response.json({
+          status: "open", ...page, uiMode: "embedded",
+          clientSecret: "fixture-client-secret", publishableKey: "fixture-publishable-key",
+          amountDueCents: 6000, currency: "usd", interval: "month",
+        });
+      }
+      if (scene.checkoutStatus === "completed") {
+        scene.snapshot = makeSnapshot({ nowMs: scene.now, planKey: "pro_monthly", source: "subscription" });
+      }
+      return Response.json({ status: scene.checkoutStatus, commandId: page.commandId });
+    },
+    (req, url) => {
+      if (req.method !== "POST" || url.pathname !== "/api/v1/subscriptions/checkout/confirm") return undefined;
+      const page = stripePage();
+      if (scene.confirmCheckoutStatus === "completed") {
+        scene.snapshot = makeSnapshot({ nowMs: scene.now, planKey: "pro_monthly", source: "subscription" });
+        const response = Response.json({ status: "completed", commandId: page.commandId });
+        const held = scene.holdConfirmation;
+        scene.holdConfirmation = undefined;
+        return held === undefined ? response : held.then(() => response);
+      }
+      return Response.json({ status: scene.confirmCheckoutStatus, ...page, checkoutUrl: `https://checkout.stripe.test/session/${page.sessionId}` });
+    },
+    (req, url) => {
+      if (req.method !== "POST" || url.pathname !== "/api/v1/subscriptions/portal") return undefined;
+      const response = scene.portalStatus === 200 ? Response.json({ url: "https://billing.stripe.test/portal" })
+        : Response.json({ error: { code: "portal_unavailable" } }, { status: scene.portalStatus });
+      const held = scene.holdPortal;
+      scene.holdPortal = undefined;
+      return held === undefined ? response : held.then(() => response);
+    },
+    (req, url) => {
+      if (req.method !== "POST" || (url.pathname !== "/api/v1/subscriptions/upgrade/review" && url.pathname !== "/api/v1/subscriptions/downgrade/review")) return undefined;
+      const upgrade = url.pathname.includes("upgrade");
+      return Response.json({
+        quoteId: upgrade ? "quote-up-1" : "quote-down-1",
+        review: {
+          kind: upgrade ? "upgrade_estimate" : "downgrade_estimate",
+          targetPlanKey: upgrade ? "pro_monthly" : "plus_monthly",
+          dueNow: { amountDueCents: upgrade ? 4000 : 0 },
+          recurringEstimate: { amountDueCents: upgrade ? 6000 : 2000 },
+          effectiveAt: scene.now,
+          expiresAt: scene.now + 600_000,
+        },
+      });
+    },
+    (req, url) => {
+      if (req.method !== "POST" || (url.pathname !== "/api/v1/subscriptions/upgrade/confirm" && url.pathname !== "/api/v1/subscriptions/downgrade/confirm")) return undefined;
+      const upgrade = url.pathname.includes("upgrade");
+      if (scene.planChangeOutcome === "succeeded") {
+        scene.snapshot = makeSnapshot({ nowMs: scene.now, planKey: upgrade ? "pro_monthly" : "plus_monthly", source: "subscription", revision: (scene.snapshot.subscription?.revision ?? 1) + 1 });
+      }
+      return Response.json({
+        commandId: "cmd-chg-1",
+        kind: upgrade ? "upgrade" : "downgrade",
+        subscriptionId: "sub-1",
+        status: scene.planChangeOutcome,
+        expectedRevision: scene.snapshot.subscription?.revision ?? 1,
+        resultRevision: scene.planChangeOutcome === "succeeded" ? (scene.snapshot.subscription?.revision ?? 1) : null,
+        createdAt: scene.now,
+      });
+    },
+    (req, url) => (req.method === "POST" && url.pathname.endsWith("/payment") ? Response.json({ url: "https://invoice.stripe.test/pay/1" }) : undefined),
+    (req, url) => {
+      if (req.method !== "POST" || url.pathname !== "/api/v1/subscriptions/cancel") return undefined;
+      const rev = (scene.snapshot.subscription?.revision ?? 1) + 1;
+      scene.snapshot = makeSnapshot({ nowMs: scene.now, planKey: scene.snapshot.plan.key, source: "subscription", cancelAtPeriodEnd: true, revision: rev });
+      return Response.json({ commandId: "cmd-cancel-1", kind: "cancel", subscriptionId: "sub-1", status: "succeeded", expectedRevision: rev - 1, resultRevision: rev, createdAt: scene.now });
+    },
+    (req, url) => (req.method === "GET" && url.pathname === "/api/v1/subscriptions/cancel/undo/review"
+      ? Response.json({ kind: "renewal_estimate", quoteId: "quote-undo-1", subscriptionId: "sub-1", expectedSubscriptionRevision: scene.snapshot.subscription?.revision ?? 1, planKey: "plus_monthly", renewalAt: scene.now + 30 * 86_400_000, amountDueCents: 1900, currency: "usd", observedAt: scene.now, expiresAt: scene.now + 600_000 })
+      : undefined),
+    (req, url) => {
+      if (req.method !== "POST" || url.pathname !== "/api/v1/subscriptions/cancel/undo") return undefined;
+      const rev = (scene.snapshot.subscription?.revision ?? 1) + 1;
+      scene.snapshot = makeSnapshot({ nowMs: scene.now, planKey: scene.snapshot.plan.key, source: "subscription", cancelAtPeriodEnd: false, revision: rev });
+      return Response.json({ commandId: "cmd-undo-1", kind: "undo", subscriptionId: "sub-1", status: "succeeded", expectedRevision: rev - 1, resultRevision: rev, createdAt: scene.now });
+    },
+    (req, url) => {
+      if (req.method !== "POST" || url.pathname !== "/api/v1/subscription/redeem") return undefined;
+      if (scene.redeemOutcome === "invalid") return Response.json({ error: { code: "invalid_code" } }, { status: 400 });
+      if (scene.redeemOutcome === "unavailable") return Response.json({ error: { code: "service_unavailable" } }, { status: 503 });
+      return Response.json({
+        replayed: false,
+        grant: { id: "grant-redeem-1", planKey: "plus_monthly", family: "gift", effectiveFrom: scene.now, effectiveUntil: 4_102_444_800_000, revoked: false },
+        entitlement: { plan: { key: "plus_monthly", source: "grant", effectiveUntil: 4_102_444_800_000 } },
+      });
+    },
+    (req, url) => (req.method === "GET" && url.pathname === "/api/v1/referrals" ? Response.json(scene.referral) : undefined),
+    (req, url) => {
+      if (req.method !== "POST" || url.pathname !== "/api/v1/referrals/apply") return undefined;
+      if (scene.applyReferralStatus !== 200) return Response.json({ error: { code: "referral_error" } }, { status: scene.applyReferralStatus });
+      return Response.json({ success: true });
+    },
+    (req, url) => (req.method === "GET" && url.pathname === "/api/v1/eliza/google/accounts" ? Response.json(scene.googleAccounts) : undefined),
+    (req, url) => {
+      if (req.method !== "POST" || url.pathname !== "/api/v1/eliza/google/connect/initiate") return undefined;
+      if (scene.googleConnectStatus !== 200) return Response.json({ error: { code: "unavailable" } }, { status: scene.googleConnectStatus });
+      return req.json().catch(() => ({})).then((raw: unknown) => {
+        const redirectUrl = typeof raw === "object" && raw !== null && "redirectUrl" in raw ? raw.redirectUrl : undefined;
+        if (redirectUrl !== undefined && (typeof redirectUrl !== "string" || !/^https:\/\/cloud\.heiros\.dev\/heiros\/connect\/return\?state=[A-Za-z0-9_-]{43}$/.test(redirectUrl))) {
+          return Response.json({ error: { code: "invalid_request" } }, { status: 400 });
+        }
+        scene.googleConnectRedirectUrls.push(redirectUrl);
+        return Response.json({ authUrl: scene.googleConnectAuthUrl });
+      });
+    },
+    (req, url) => {
+      if (req.method !== "POST" || url.pathname !== "/api/v1/eliza/google/disconnect") return undefined;
+      return req.json().catch(() => ({})).then((raw) => {
+        const body = raw as { grantId?: string };
+        const grantId = body.grantId ?? "";
+        scene.disconnectedGrantIds.push(grantId);
+        scene.googleAccounts = scene.googleAccounts.filter((item) => item.connectionId !== grantId);
+        return Response.json({ ok: true });
+      });
+    },
+  ];
+}
+
+function accountPlugins(scene: AccountScene): Record<string, Faked> {
+  const cloudAnswer = answering(accountCloudRoutes(scene));
+  let attemptCounter = 0;
+  let requestCounter = 0;
+  const activeAttempts = new Map<number, { secondFactorPending: boolean; reauth: boolean }>();
+
+  const elizaSignInFake = plugin<ElizaSignInPlugin, { signInSettled: unknown }>((emit) => {
+    const googleStarts: ((receipt: unknown) => void)[] = [];
+    scene.emitSignInSettled = (receipt) => {
+      emit("signInSettled", receipt);
+      for (const answer of googleStarts.splice(0)) answer(receipt);
+    };
+    const currentAccount = () => scene.signedIn
+      ? { signedIn: true, userId: scene.userId, organizationId: scene.organizationId, credentialId: scene.credentialId, keyExpiresAt: scene.keyExpiresAt }
+      : { signedIn: false };
+    const startCode = (reauth = false) => {
+      if (googleStarts.length > 0) return Promise.reject(rejection("busy"));
+      requestCounter += 1;
+      attemptCounter += 1;
+      activeAttempts.set(attemptCounter, { secondFactorPending: false, reauth });
+      return Promise.resolve({
+        request: requestCounter,
+        attempt: attemptCounter,
+        verdict: "code-on-its-way",
+        expiresAt: scene.now + 600_000,
+        resendAt: scene.now + 60_000,
+      });
+    };
+    return {
+      startEmail: ({ email }) => {
+        scene.sentEmails.push(email);
+        return startCode();
+      },
+      startPhone: ({ phone }) => {
+        scene.sentPhones.push(phone);
+        if (!/^\+\d{7,15}$/.test(phone)) {
+          requestCounter += 1;
+          attemptCounter += 1;
+          return Promise.resolve({ request: requestCounter, attempt: attemptCounter, verdict: "try-again", retry: "invalid-input" });
+        }
+        return startCode();
+      },
+      startGoogle: () => (googleStarts.length > 0 ? Promise.reject(rejection("busy"))
+        : scene.googleStartFails ? Promise.reject(rejection("browser-unavailable"))
+        : new Promise((answer) => googleStarts.push(answer))),
+      upgradeMailLease: () => Promise.resolve({ request: ++requestCounter, attempt: ++attemptCounter, verdict: "account-confirmed" }),
+      cancelMailLeaseUpgrade: () => Promise.resolve({ cancelled: true }),
+      reauthenticate: (options) => {
+        const email = "email" in options ? options.email : undefined;
+        scene.googleReauthCalls.push({ method: options.method, ...(email === undefined ? {} : { email }) });
+        if (options.method === "google") {
+          requestCounter += 1;
+          attemptCounter += 1;
+          if (scene.googleReauthOutcome === "confirmed") {
+            return Promise.resolve({ request: requestCounter, attempt: attemptCounter, verdict: "account-confirmed" });
+          }
+          if (scene.googleReauthOutcome === "cancelled") {
+            return Promise.resolve({ request: requestCounter, attempt: attemptCounter, verdict: "ended", problem: "cancelled" });
+          }
+          return Promise.resolve({ request: requestCounter, attempt: attemptCounter, verdict: "try-again", retry: "unavailable" });
+        }
+        return startCode(true);
+      },
+      resend: ({ attempt }) => {
+        if (scene.signInResendRefusal !== undefined) return Promise.reject(rejection(scene.signInResendRefusal));
+        return Promise.resolve({ request: ++requestCounter, attempt, verdict: "code-on-its-way", expiresAt: scene.now + 600_000, resendAt: scene.now + 60_000 });
+      },
+      verify: ({ attempt, code, method }) => {
+        requestCounter += 1;
+        const entry = activeAttempts.get(Number(attempt));
+        if (!entry) return Promise.resolve({ request: requestCounter, attempt, verdict: "try-again", retry: "expired" });
+        const settleConfirmed = () => {
+          if (entry.reauth) {
+            return Promise.resolve({ request: requestCounter, attempt, verdict: "account-confirmed" as const });
+          }
+          scene.signedIn = true;
+          const receipt = { request: requestCounter, attempt, verdict: "signed-in-as" as const, credentialId: scene.credentialId, google: "not-requested" as const };
+          if (scene.emitSignInSettledOnVerify) {
+            emit("signInSettled", receipt);
+          }
+          return Promise.resolve(receipt);
+        };
+        if (method !== undefined || entry.secondFactorPending) {
+          if (String(code) !== scene.expectedSecondCode) {
+            return Promise.resolve({ request: requestCounter, attempt, verdict: "try-again", retry: "wrong-code" });
+          }
+          return settleConfirmed();
+        }
+        if (String(code) !== scene.expectedCode) {
+          return Promise.resolve({ request: requestCounter, attempt, verdict: "try-again", retry: "wrong-code" });
+        }
+        if (scene.nextCodeRequiresSecondFactor !== null) {
+          entry.secondFactorPending = true;
+          return Promise.resolve({ request: requestCounter, attempt, verdict: "factor-asked", factors: [scene.nextCodeRequiresSecondFactor], expiresAt: scene.now + 600_000 });
+        }
+        return settleConfirmed();
+      },
+      sendFactorCode: ({ attempt }) => Promise.resolve({ attempt }),
+      cancel: ({ attempt }) => {
+        scene.signInCancelledAttempts.push(Number(attempt));
+        activeAttempts.delete(Number(attempt));
+        return Promise.resolve({ cancelled: scene.signInCancelReturnsFalse !== true });
+      },
+      signOut: () => {
+        scene.signOutCalls += 1;
+        scene.signedIn = false;
+        return Promise.resolve({ account: { signedIn: false } });
+      },
+      status: async ({ environment }) => {
+        const held = scene.holdSignInStatus;
+        scene.holdSignInStatus = undefined;
+        await held;
+        return {
+          environment,
+          methodsKnown: true,
+          email: scene.methods.email,
+          sms: scene.methods.sms,
+          google: scene.methods.google,
+          googleMode: "browser",
+          account: currentAccount(),
+        };
+      },
+      serviceInfo: ({ environment }) => Promise.resolve({ environment, outcome: "service_unavailable" }),
+    };
+  });
+
+  const elizaCloudFake = plugin<ElizaCloudPlugin>(() => ({
+    async request({ method, target, headers, body }: NativeCloudRequest) {
+      if (target.startsWith("/api/v1/api-keys/")) throw rejection("not-listed");
+      if (!scene.signedIn) throw rejection("sign-in-required");
+      if (method === "GET" && target.startsWith("/api/v1/billing/invoices?")) {
+        throw rejection("not-listed");
+      }
+      const response = await cloudAnswer(new Request(new URL(target, "http://cloud.phone"), {
+        method,
+        headers: { ...headers, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+        body,
+      })).catch(() => { throw rejection("network"); });
+      const etag = response.headers.get("etag");
+      const contentType = response.headers.get("content-type");
+      const retryAfter = response.headers.get("retry-after");
+      const cacheControl = response.headers.get("cache-control");
+      return {
+        status: response.status,
+        body: toBase64(new Uint8Array(await response.arrayBuffer())),
+        ...(etag === null ? {} : { etag }),
+        ...(contentType === null ? {} : { contentType }),
+        ...(retryAfter === null ? {} : { retryAfter }),
+        ...(cacheControl === null ? {} : { cacheControl }),
+      };
+    },
+    readGrant: () => Promise.reject(rejection("grant-unknown")),
+    cancel: () => Promise.resolve({ cancelled: false }),
+    openExternal: ({ url }) => {
+      if (scene.openExternalFails) return Promise.reject(rejection("no-browser"));
+      scene.openedExternalUrls.push(url);
+      return Promise.resolve({ opened: true });
+    },
+  }));
+
+  const elizaAgentFake = plugin<ElizaAgentPlugin, AgentEvents>((emit) => {
+    scene.emitAgentStatus = (status) => emit("status", status);
+    let epoch = 1;
+    const currentStatus = (): AgentStatus => {
+      const base = { available: scene.agentState !== "unavailable", epoch, requestBodyLimit: 1_048_576 } as const;
+      if (scene.agentState === "failed") {
+        return { ...base, state: "failed", failure: scene.agentFailure ?? "runtime" };
+      }
+      if (scene.agentState === "running") return { ...base, state: "running" };
+      if (scene.agentState === "starting") return { ...base, state: "starting" };
+      if (scene.agentState === "stopped") return { ...base, state: "stopped" };
+      return { ...base, state: "unavailable" };
+    };
+    const launch = async (fails: boolean, failure?: "storage" | "credential") => {
+      await Promise.resolve();
+      emit("status", currentStatus());
+      await Promise.resolve();
+      scene.agentFailure = fails ? failure : undefined;
+      scene.agentState = fails ? "failed" : "running";
+      emit("status", currentStatus());
+    };
+    return {
+      getStatus: () => Promise.resolve(currentStatus()),
+      start: () => {
+        scene.agentStartCalls += 1;
+        const answered = currentStatus();
+        if (scene.agentState === "failed" && scene.agentFailure === "storage") return Promise.resolve(answered);
+        const missingCredential = scene.requireCredentialForAgent === true && !scene.signedIn;
+        const fails = missingCredential || scene.agentStartFailuresLeft > 0;
+        if (!missingCredential && scene.agentStartFailuresLeft > 0) scene.agentStartFailuresLeft -= 1;
+        epoch += 1;
+        scene.agentFailure = undefined;
+        scene.agentState = "starting";
+        void launch(fails, missingCredential ? "credential" : undefined);
+        return Promise.resolve(answered);
+      },
+      stop: () => {
+        scene.agentStopCalls += 1;
+        const answered = currentStatus();
+        if (scene.agentStopRefused) return Promise.resolve(answered);
+        const held = scene.holdAgentStop;
+        scene.holdAgentStop = undefined;
+        if (held !== undefined) {
+          void held.then(() => {
+            scene.agentState = "stopped";
+            emit("status", currentStatus());
+          });
+          return Promise.resolve(answered);
+        }
+        scene.agentState = "stopped";
+        emit("status", currentStatus());
+        return Promise.resolve(answered);
+      },
+      restart: () => {
+        scene.agentState = "running";
+        return Promise.resolve(currentStatus());
+      },
+      request: () => Promise.resolve({ status: 200, data: { ready: scene.agentState === "running" } }),
+      requestStream: ({ id }) => Promise.resolve({ id }),
+      abort: () => Promise.resolve({ aborted: false }),
+      subscribeEvents: ({ id }) => Promise.resolve({ id }),
+      unsubscribeEvents: () => Promise.resolve({ aborted: false }),
+      ...unavailableWalletKeys,
+      ...unavailableMessagesReview,
+      reviewRecovery: () => Promise.resolve(scene.agentState === "failed" && scene.agentFailure === "storage" && scene.retainedRecords > 0
+        ? { kind: "reviewable", reviewToken: "rec-tok-1", retainedCount: scene.retainedRecords }
+        : { kind: "unavailable" }),
+      archiveRecovery: ({ reviewToken }) => {
+        if (reviewToken !== "rec-tok-1" || scene.retainedRecords <= 0) return Promise.resolve({ kind: "unavailable" });
+        const count = scene.archivedRecords > 0 ? scene.archivedRecords : scene.retainedRecords;
+        if (count >= scene.retainedRecords) {
+          scene.agentFailure = undefined;
+          scene.agentState = "stopped";
+          scene.retainedRecords = 0;
+        }
+        return Promise.resolve({ kind: "archived", archivedCount: count });
+      },
+    };
+  });
+
+  const heirDeviceFake: Faked = () => ({
+    haptic: () => Promise.resolve(),
+    recommendedTimeout: () => Promise.resolve({ timeoutMs: 5000 }),
+    setSystemBarAppearance: () => Promise.resolve(),
+    setAgentGoogleConsent: (consent: { gmailChanges: boolean; calendarEdits: boolean }) => {
+      scene.agentConsentCalls.push(consent);
+      return scene.agentConsentRefused ? Promise.reject(new Error("consent refused")) : Promise.resolve();
+    },
+    diagnosticsFacts: () => Promise.resolve({}),
+    copyText: () => Promise.resolve(),
+  });
+
+  const elizaWiFiFake: Faked = () => ({
+    getConnectivity: () => Promise.resolve({ online: scene.online, validated: scene.online, captivePortal: false }),
+    connectivity: () => Promise.resolve({ online: scene.online, transport: scene.online ? "wifi" : "none" }),
+  });
+
+  return {
+    ...(scene.phoneSignIn ? { ElizaSignIn: elizaSignInFake } : {}),
+    ...(scene.preferences ? { HeirPreferences: scene.preferences } : {}),
+    ...(scene.localLlm ? { HeirLocalLlm: scene.localLlm } : {}),
+    ElizaCloud: elizaCloudFake,
+    ElizaAgent: elizaAgentFake,
+    HeirDevice: heirDeviceFake,
+    ElizaWiFi: elizaWiFiFake,
+  };
+}
+
+/** Builds a test Platform layer wired to AccountScene's native plugins, Cloud routes, and TestClock. */
+export function accountPlatform(scene: AccountScene): Layer.Layer<Platform | TestClock.TestClock> {
+  const plugged = Layer.effectDiscard(Effect.acquireRelease(Effect.sync(() => plugIn(accountPlugins(scene))), (unplug) => Effect.sync(unplug)));
+  const platform = Layer.provide(phonePlatform(), plugged);
+  const clock = Layer.provideMerge(Layer.effectDiscard(TestClock.setTime(scene.now)), TestClock.layer());
+  return Layer.provideMerge(platform, clock);
+}

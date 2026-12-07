@@ -1,0 +1,181 @@
+// spec/app/assistant/context.md, "A turn carries bounded Telegram or Slack context only while that app is in front, authenticated, non-sensitive, allowed by Settings' privacy share, and taken by the peer"; spec/app/home/cards.md, "The Telegram and Slack cards show unread and mention counts with up to two preview rows, marked not up to date when stale, and are not drawn when disconnected or with nothing unread"
+import { messagingContextChars, messagingContextMessages } from "../../gen/app__assistant__context.effect.vibe"
+import { type Messaging, quietMessaging } from "../../gen/app__home__cards.effect.vibe"
+
+/** Messaging platform supported by Heir's user-account clients. */
+export type MessagingPlatform = "Telegram" | "Slack"
+
+/** Active pane inside a messaging app; `"auth"` is always sensitive. */
+export type MessagingPane = "auth" | "list" | "conversation" | "thread"
+
+/** Single bounded non-secret message excerpt for Ask Arthur ambient context. */
+export interface MessagingContextMessage {
+  readonly id: string
+  readonly sender: string
+  readonly at: number
+  readonly text: string
+  readonly isOwn: boolean
+  readonly replyToId?: string
+}
+
+/** Bounded, secret-free ambient screen context handed by Telegram or Slack to Ask Arthur. */
+export interface MessagingContextSnapshot {
+  readonly platform: "telegram" | "slack"
+  readonly authenticated: boolean
+  readonly sensitive: boolean
+  readonly pane: MessagingPane
+  readonly accountLabel: string
+  readonly conversation?: {
+    readonly id: string
+    readonly title: string
+    readonly kind: string
+    readonly muted: boolean
+    readonly unreadCount: number
+    readonly participants?: ReadonlyArray<string>
+  }
+  readonly thread?: {
+    readonly parentTs: string
+    readonly parentText: string
+    readonly replyCount: number
+  }
+  readonly recentMessages: ReadonlyArray<MessagingContextMessage>
+  readonly draft?: {
+    readonly author: "none" | "owner" | "heir"
+    readonly text: string
+  }
+}
+
+/** Combined external-store state exposed by `MessagingBridge`. */
+export interface MessagingBridgeSnapshot {
+  readonly cards: Readonly<Record<MessagingPlatform, Messaging>>
+  readonly contexts: Readonly<Record<MessagingPlatform, MessagingContextSnapshot | undefined>>
+}
+
+const maxParticipants = 12
+const maxParentChars = 400
+const maxDraftChars = 1600
+
+function clip(text: string, limit: number): string {
+  return text.length <= limit ? text : text.slice(0, limit)
+}
+
+/** Whitelists and bounds an ambient messaging snapshot, returning `undefined` when unauthenticated or sensitive. */
+export function boundedMessagingContext(snapshot: MessagingContextSnapshot | undefined): MessagingContextSnapshot | undefined {
+  if (snapshot === undefined || !snapshot.authenticated || snapshot.sensitive || snapshot.pane === "auth") return undefined
+  const tail = snapshot.recentMessages.slice(-messagingContextMessages)
+  const boundedMessages: MessagingContextMessage[] = []
+  let remaining = messagingContextChars
+  for (const msg of tail) {
+    if (remaining <= 0) break
+    const text = clip(msg.text, remaining)
+    remaining -= text.length
+    boundedMessages.push({
+      id: msg.id,
+      sender: msg.sender,
+      at: msg.at,
+      text,
+      isOwn: msg.isOwn,
+      ...(msg.replyToId === undefined ? {} : { replyToId: msg.replyToId }),
+    })
+  }
+  return {
+    platform: snapshot.platform,
+    authenticated: true,
+    sensitive: false,
+    pane: snapshot.pane,
+    accountLabel: clip(snapshot.accountLabel, 120),
+    ...(snapshot.conversation === undefined ? {} : {
+      conversation: {
+        id: snapshot.conversation.id,
+        title: clip(snapshot.conversation.title, 120),
+        kind: snapshot.conversation.kind,
+        muted: snapshot.conversation.muted,
+        unreadCount: Math.max(0, snapshot.conversation.unreadCount),
+        ...(snapshot.conversation.participants === undefined ? {} : { participants: snapshot.conversation.participants.slice(0, maxParticipants) }),
+      },
+    }),
+    ...(snapshot.thread === undefined ? {} : {
+      thread: {
+        parentTs: snapshot.thread.parentTs,
+        parentText: clip(snapshot.thread.parentText, maxParentChars),
+        replyCount: Math.max(0, snapshot.thread.replyCount),
+      },
+    }),
+    recentMessages: boundedMessages,
+    ...(snapshot.draft === undefined ? {} : {
+      draft: { author: snapshot.draft.author, text: clip(snapshot.draft.text, maxDraftChars) },
+    }),
+  }
+}
+
+/** What Telegram and Slack tell Home's cards and Ask Arthur, without either reading the other's area. */
+export service MessagingBridge {
+  snapshot(): MessagingBridgeSnapshot
+  subscribe(listener: () => void): () => void
+  readonly changes: Stream.Stream<MessagingBridgeSnapshot>
+  publishHomeCard(platform: MessagingPlatform, card: Messaging): void
+  publishContext(platform: MessagingPlatform, context: MessagingContextSnapshot | undefined): void
+  contextOf(platform: MessagingPlatform): MessagingContextSnapshot | undefined
+}
+
+/** Creates an isolated in-memory `MessagingBridge` instance for resident runtimes and tests. */
+export function createMessagingBridge() {
+  const listeners = new Set<() => void>()
+  let state: MessagingBridgeSnapshot = {
+    cards: { Telegram: quietMessaging, Slack: quietMessaging },
+    contexts: { Telegram: undefined, Slack: undefined },
+  }
+  const emit = (next: MessagingBridgeSnapshot) => {
+    state = next
+    for (const listener of [...listeners]) listener()
+  }
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+  const changes = Stream.callback<MessagingBridgeSnapshot>((queue) => effect {
+    Queue.offerUnsafe(queue, state)
+    const stop = subscribe(() => { Queue.offerUnsafe(queue, state) })
+    try Effect.addFinalizer(() => Effect.sync(stop))
+  })
+  return {
+    snapshot: () => state,
+    subscribe,
+    changes,
+    publishHomeCard: (platform: MessagingPlatform, card: Messaging) => {
+      const normalized: Messaging = {
+        connected: card.connected,
+        unread: Math.max(0, card.unread),
+        mentions: Math.max(0, card.mentions),
+        rows: card.rows.slice(0, 2),
+        current: card.current,
+      }
+      emit({ ...state, cards: { ...state.cards, [platform]: normalized } })
+    },
+    publishContext: (platform: MessagingPlatform, context: MessagingContextSnapshot | undefined) => {
+      emit({ ...state, contexts: { ...state.contexts, [platform]: context } })
+    },
+    contextOf: (platform: MessagingPlatform) => state.contexts[platform],
+  }
+}
+
+/** Shape of the `MessagingBridge` service for helper parameters. */
+export type MessagingBridgeApi = ReturnType<typeof createMessagingBridge>
+
+/**
+ * A screen's teller of its platform's context: it tells the bridge only when what the screen shows of it has changed
+ * since it last told it, so a list or an unread count read again neither wakes Ask Arthur nor tells it again what it
+ * already knows.
+ */
+export function contextTeller(bridge: Pick<MessagingBridgeApi, "publishContext">, platform: MessagingPlatform): (context: MessagingContextSnapshot) => void {
+  let told = ""
+  return (context) => {
+    const seen = JSON.stringify(context)
+    if (seen === told) return
+    told = seen
+    bridge.publishContext(platform, context)
+  }
+}
+
+/** Default in-memory `MessagingBridge` layer for resident runtimes and tests. */
+export const defaultMessagingBridge: Layer.Layer<MessagingBridge> = Layer.sync(MessagingBridge, createMessagingBridge)

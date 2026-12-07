@@ -1,0 +1,96 @@
+{
+  "key": "heir/app/assistant/chats@1",
+  "spec": "spec/app/assistant/chats.md",
+  "shape": "375b40e80f311a64",
+  "sealed": {
+    "shape": "375b40e80f311a64",
+    "state": "81b2d7ec92fca8dc"
+  },
+  "state": {
+    "list": {
+      "status": "Loaded",
+      "ticket": 1
+    },
+    "ids": [
+      12,
+      15
+    ],
+    "chosen": 0,
+    "origin": 0,
+    "page": {
+      "status": "Idle",
+      "ticket": 0
+    },
+    "around": 0,
+    "messages": 0,
+    "make": {
+      "id": 0,
+      "outcome": "Planned"
+    },
+    "forkAt": 0,
+    "fresh": false,
+    "mapped": [
+      15
+    ],
+    "answered": [
+      "share"
+    ]
+  },
+  "earlier": [
+    {
+      "from": "8e28feb686",
+      "until": "9e783ddf28 (#1785)",
+      "state": {
+        "list": {
+          "status": "Loaded",
+          "ticket": 1
+        },
+        "ids": [
+          12,
+          15
+        ],
+        "chosen": 0,
+        "origin": 0,
+        "page": {
+          "status": "Idle",
+          "ticket": 0
+        },
+        "around": 0,
+        "messages": 0,
+        "make": {
+          "id": 0,
+          "outcome": "Planned"
+        },
+        "forkAt": 0
+      }
+    },
+    {
+      "from": "9e783ddf28 (#1785)",
+      "until": "83008b2eec",
+      "state": {
+        "list": {
+          "status": "Loaded",
+          "ticket": 1
+        },
+        "ids": [
+          12,
+          15
+        ],
+        "chosen": 0,
+        "origin": 0,
+        "page": {
+          "status": "Idle",
+          "ticket": 0
+        },
+        "around": 0,
+        "messages": 0,
+        "make": {
+          "id": 0,
+          "outcome": "Planned"
+        },
+        "forkAt": 0,
+        "fresh": false
+      }
+    }
+  ]
+}

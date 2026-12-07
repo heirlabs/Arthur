@@ -1,0 +1,391 @@
+// spec/app/calendar/agent.md, "Story: Let the agent read my calendar"; spec/app/calendar/agent.md, "Story: Approve what the agent changes"; spec/app/calendar/agent.md, "Story: Know what the agent's change did"; spec/app/calendar/agent.md, "Story: Read where a Calendar request stands"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import { EventRecord } from "@elizaos/plugin-calendar-client"
+import * as Changes from "../../gen/app__calendar__agent.effect.vibe"
+import type { Actor, Effect as Out, Event, Result } from "../../gen/app__calendar__agent.effect.vibe"
+import type * as Notices from "../../gen/app__notices__toasts.effect.vibe"
+import { type Said, say } from "../notices/index.vibe"
+import { Agent, ask, attemptedWith } from "../platform/index.vibe"
+import { type Attempts, type Job, Time, answer, contained, following, reacting, run, started, together, type SentBy } from "../runtime/index.vibe"
+import * as View from "../../gen/app__calendar.effect.vibe"
+import { type AgentCalendar, readsRequestsAgain, refreshes } from "../../gen/app__calendar__agent.ts"
+import { CalendarReviews } from "./reviews.vibe"
+import { readFeed, versionOf } from "./calendar.vibe"
+import { Calendars } from "./owner.vibe"
+import type { CalendarDecisionOutcome, CalendarPendingReview } from "./reviews.vibe"
+import { type Request, complete, decodeRequest } from "./requests.ts"
+import type { Row } from "./shown.ts"
+import { Requests, Shown } from "./stores.vibe"
+import { civilDay, dayStart, feedParams, zone } from "./time.ts"
+import { From } from "../runtime/index.vibe"
+
+const base = "/api/lifeops/calendar"
+
+/** What a read of the agent's calendar says, as far as Calendar asks: whether Google answered. */
+schema Answered { readonly state: "complete" | "partial" | "unavailable" }
+
+/** What a read back finds of the events around a change, as eliza's `EventRecord` of `@elizaos/plugin-calendar-client` reads each. */
+const ListedSchema = Schema.Struct({ events: Schema.Array(EventRecord) })
+type Listed = typeof ListedSchema.Type
+
+/** The agent's approvals list, as far as Calendar reads it: its rows, untrusted, which `Requests.fromWire` reads. */
+const Approvals = Schema.Struct({ approvals: Schema.Array(Schema.Unknown) })
+
+/** How the agent ended a decision, as its approvals route answers. */
+schema Resolved { readonly kind: string }
+
+const reportedWords: Partial<Record<Result, { readonly message: string; readonly failure: boolean }>> = {
+  Done: { message: "Done, and seen in your calendar.", failure: false },
+  NotFound: { message: "Sent, but Calendar could not find the change.", failure: true },
+  Refused: { message: "Your agent didn't make the change. Nothing changed.", failure: true },
+  InDoubt: { message: "Heir can't tell whether this change was made. It won't be sent again.", failure: true },
+  Declined: { message: "Declined. Nothing changed.", failure: false },
+  DeletedByReceipt: { message: "Deleted.", failure: false },
+  Unverified: { message: "Sent, but Calendar couldn't check it yet.", failure: true },
+}
+
+/** The window the agent's reads cover: today and the six days after. */
+function week(now: number) {
+  const today = civilDay(now)
+  return { timeMin: new Date(dayStart(today)).toISOString(), timeMax: new Date(dayStart(today + 7)).toISOString(), timeZone: zone() }
+}
+
+// spec/app/calendar/agent.md, "The agent reads events or free time directly, at any moment, and only the newest answer counts"
+effect function read(ticket: number): Event!!(Agent | Time) {
+  const window = week(try (try Time).now())
+  const answered = ask(Agent, HttpClientRequest.get(`${base}/feed`, { urlParams: window }), Answered) catch () => undefined
+  return { type: "feedAnswered", ticket, ok: answered !== undefined && answered.state !== "unavailable" }
+}
+
+const resolveOf = (request: Request, decision: "approve" | "reject") =>
+  HttpClientRequest.post(`/api/approvals/${encodeURIComponent(request.id)}/resolve`) |> HttpClientRequest.bodyJsonUnsafe(%, { decision, revision: request.revision })
+
+/** The agent's pending requests, read from its approvals list for the owner the read began under; none where the list could not be read, or another owner signed in while it was read. */
+effect function pendingRequests(floor: number): (ReadonlyArray<Request> | undefined)!!(Agent | Requests | Time) {
+  const now = try (try Time).now()
+  const reqStore = try Requests
+  const owner = reqStore.owner()
+  const listed = ask(Agent, HttpClientRequest.get("/api/approvals", { urlParams: { state: "pending", limit: "50" } }), Approvals) catch () => undefined
+  if (reqStore.owner() !== owner) return undefined
+  return listed?.approvals.map((row) => reqStore.fromWire(row, floor, now)).filter((request): request is Request => request !== undefined)
+}
+
+// spec/app/calendar/agent.md, "What is sent is exactly the change approved, for the revision the agent selected"; spec/app/calendar/agent.md, "A change Google confirms is read back; a refused or unknown one ends there and is reported"; spec/app/calendar/agent.md, "The request is read again at the tap; a newer revision is shown as updated, and nothing is sent"
+/** Approve the request the card showed, at the revision the owner reviewed, for the owner Calendar read when the tap began, once the agent's list still holds it so: the agent then makes exactly that change, once. */
+effect function send(change: Out & { tag: "Send" }): Event!!(Agent | Attempts | Changes.Machine | Requests | Shown | Time) {
+  const reqStore = try Requests
+  const owner = reqStore.owner()
+  const unsent: Event = { type: "sent", attempt: change.attempt, confirmed: false, known: true }
+  const elsewhere: Event = { type: "ownerChangedAtTap", attempt: change.attempt }
+  const reviewed = reqStore.find(change.filing)
+  const now = (try pendingRequests(change.filing))?.find((one) => one.id === reviewed?.id)
+  if (reqStore.owner() !== owner) return elsewhere
+  if (now === undefined || reviewed === undefined) return unsent
+  const rows = try rowsFor(now, (try Shown).all("Google"))
+  if (reqStore.owner() !== owner) return elsewhere
+  const revision = revisionOf(now, rows)
+  if (revision > (try (try Changes.Machine).get()).revision) {
+    reqStore.keep(now)
+    return { type: "staleAtTap", attempt: change.attempt, revision, complete: complete(now, rows) }
+  }
+  const sent = try attemptedWith(Agent, () => resolveOf(reviewed, "approve"), change.attempt)
+  if (!sent.confirmed) return { type: "sent", attempt: change.attempt, confirmed: false, known: sent.known }
+  const kind = (Schema.decodeUnknownOption(Resolved)(sent.body) |> Option.getOrUndefined(%))?.kind ?? ""
+  return { type: "sent", attempt: change.attempt, confirmed: kind === "succeeded", known: kind !== "blocked" && kind !== "" }
+}
+
+// spec/app/calendar/agent.md, "The owner declines, or the agent withdraws, and nothing is sent"
+effect function reject(filing: number): void!!(Agent | Requests) {
+  const request = (try Requests).find(filing)
+  if (request !== undefined) try ignore(ask(Agent, resolveOf(request, "reject"), Schema.Unknown))
+}
+
+/** Whether `event` holds every field `fields` sets: its title, place, notes, start, end and all day. */
+function holds(event: Listed["events"][number], fields: NonNullable<Request["fields"]>): boolean {
+  return event.title === fields.title && event.location === fields.location && event.description === fields.description
+    && Date.parse(event.startAt) === Date.parse(fields.startAt) && Date.parse(event.endAt) === Date.parse(fields.endAt) && event.isAllDay === fields.isAllDay
+}
+
+/** Whether `listed` shows the change `request` asked for as asked; for a deletion, whether the reviewed version is still there. */
+function asAsked(request: Request, listed: Listed): boolean {
+  const reply = { Going: "accepted", Maybe: "tentative", NotGoing: "declined", NoReply: "" }[request.reply]
+  const onCalendar = (event: Listed["events"][number]) => request.calendarId === "" || event.calendarId === request.calendarId
+  const { fields } = request
+  if (request.change === "Create") return fields !== undefined && listed.events.some((event) => onCalendar(event) && holds(event, fields))
+  const event = listed.events.find((one) => one.id === request.eventId && onCalendar(one))
+  if (event === undefined) return false
+  if (request.change === "Delete") return versionOf(event) === request.expectedVersion
+  if (request.change === "Respond") return event.attendees.some((person) => person.self && person.responseStatus === reply)
+  return request.fields === undefined || holds(event, request.fields)
+}
+
+// spec/app/calendar/agent.md, "The read back says whether the change is there as approved, and the agent is told"; spec/app/calendar/agent.md, "A read back that fails leaves a confirmed deletion deleted by its receipt, and any other change sent but unverified"
+/** The read back's answer, from the calendar the request names over the window around the change's own day: whether the change is there as approved. */
+effect function readBack(ticket: number, filing: number): Event!!(Agent | Time | Requests | Shown) {
+  const request = (try Requests).find(filing)
+  if (request === undefined) return { type: "readBackFailed", ticket }
+  const shown = try Shown
+  const at = request.fields === undefined
+    ? (request.targetStartAt !== "" ? Date.parse(request.targetStartAt) : request.eventId !== "" ? shown.find(shown.number("Google", request.eventId))?.begin : undefined)
+    : Date.parse(request.fields.startAt)
+  const window = feedParams(civilDay(at === undefined || !Number.isFinite(at) ? try (try Time).now() : at))
+  const urlParams = request.calendarId === "" ? window : { ...window, calendarId: request.calendarId }
+  const listed = ask(Agent, HttpClientRequest.get(`${base}/feed`, { urlParams }), ListedSchema) catch () => undefined
+  if (listed === undefined) return { type: "readBackFailed", ticket }
+  return { type: "readBack", ticket, asAsked: asAsked(request, listed) }
+}
+
+const shownKey = "heir.calendar.request"
+
+// spec/app/calendar/agent.md, "The agent is told once, when its change ends"
+/** Record and announce the final outcome of an agent calendar change, and clear the persisted proposal slot. */
+effect function report(result: Result): void!!(Changes.Machine | Requests | KeyValueStore.KeyValueStore | Notices.Machine | Said) {
+  const state = try (try Changes.Machine).get()
+  const store = try Requests
+  if (state.filing > 0) store.recordResult(state.filing, result)
+  try ignore((try KeyValueStore.KeyValueStore).remove(shownKey))
+  const words = reportedWords[result]
+  if (words !== undefined) try say(words.message, words.failure)
+}
+
+const world = From.world
+
+function carry(fx: Out): Job<Event, Agent | Time | Requests | Shown | Changes.Machine | KeyValueStore.KeyValueStore | Notices.Machine | Said, SentBy<Actor>> {
+  return match (fx) {
+    when { tag: "Ask", let ticket }: answer("ask", read(ticket), { type: "feedAnswered", ticket, ok: false }, world);
+    when { tag: "Send" }: answer(`send ${fx.attempt}`, send(fx), { type: "sent", attempt: fx.attempt, confirmed: false, known: false }, world);
+    when { tag: "Reject", let filing }: run(`reject ${filing}`, reject(filing), world);
+    when { tag: "ReadBack", let ticket, let filing }: answer("read back", readBack(ticket, filing), { type: "readBackFailed", ticket }, world);
+    when { tag: "Report", let result }: run("report", report(result), world);
+  }
+}
+
+/** The revision of a request and its event the card shows: up each time the agent revises the request, and once more when Google holds the event at another version than the request names. */
+function revisionOf(request: Request, rows: ReadonlyArray<Row>): number {
+  const moved = request.change !== "Create" && rows.some((row) => row.key === request.eventId && row.version !== request.expectedVersion)
+  return 2 * request.changes + (moved ? 1 : 0)
+}
+
+// spec/app/calendar/agent.md, "A card is complete only with known fields, a valid time and, for a change, a verified target"
+/** Verify a non-create target against cached rows or, if outside the current window, one read of its own calendar at its start. */
+effect function rowsFor(request: Request, cached: ReadonlyArray<Row>): ReadonlyArray<Row>!!(Agent | Shown) {
+  if (request.change === "Create" || request.eventId === "") return cached
+  if (cached.some((row) => row.key === request.eventId)) return cached
+  const targetAt = request.targetStartAt !== ""
+    ? Date.parse(request.targetStartAt)
+    : request.fields !== undefined ? Date.parse(request.fields.startAt) : NaN
+  if (!Number.isFinite(targetAt)) return cached
+  const fetched = readFeed(civilDay(targetAt)) catch () => Option.none()
+  if (Option.isNone(fetched)) return cached
+  const shown = try Shown
+  return fetched.value.map((one) => shown.toRow("Google", one))
+}
+
+// spec/app/calendar/presentation.md, "The agent's calendar goes by the name the agent lists for it"
+/** Read the agent's calendar list each time the card reads its request, so the card names the calendar whether or not Calendar was opened and never by one the agent no longer lists, as v119 read the sources for each card (45f6bed30 calendar-approval-adapter.ts:33-37, calendar-approval-fields.ts:17). */
+effect function nameSource(): void!!(Agent | Requests | Shown) {
+  const shown = try Shown
+  const requests = try Requests
+  const owner = requests.owner()
+  const listed = ask(Agent, HttpClientRequest.get("/api/lifeops/calendar/calendars"), Calendars) catch () => undefined
+  if (listed !== undefined && requests.owner() === owner) shown.listed(listed.calendars)
+}
+
+// spec/app/calendar/agent.md, "The agent proposes one change at a time, for the revision of the event it selected, and the card shows it"
+/** Whether the card is still the one a read of the list was read for: no card ended, and none took its place, while the read waited on the agent's calendar list or its event. */
+function sameCard(now: AgentCalendar, read: AgentCalendar): boolean {
+  return now.stage === read.stage && now.filing === read.filing
+}
+
+// spec/app/calendar/agent.md, "The agent proposes one change at a time, for the revision of the event it selected, and the card shows it"; spec/app/calendar/agent.md, "When the event changes in Google, the card waiting for the owner no longer counts"; spec/app/calendar/agent.md, "A card voided by a change in Google is shown again at the event's new revision, marked updated"
+/** Read the agent's approvals list and tell the card what it holds: the oldest pending Calendar request, a new revision of the one shown, or that it is gone. */
+effect function listRequests(): void!!(Agent | Changes.Machine | KeyValueStore.KeyValueStore | Requests | Shown | Time) {
+  const machine = try Changes.Machine
+  const reqStore = try Requests
+  const shown = try Shown
+  const s = try machine.get()
+  const pending = try pendingRequests(s.filing)
+  if (pending === undefined) return
+  const cached = shown.all("Google")
+  for (const request of pending) {
+    reqStore.keep(request)
+    if (request.state === "RequestExpired") reqStore.markExpired(request.filing)
+  }
+  if (s.stage === "Awaiting") {
+    const mine = reqStore.find(s.filing)
+    const now = pending.find((request) => request.id === mine?.id)
+    if (now === undefined) {
+      try contained(machine.send({ type: "withdraw" }, From.agent), "withdrawing a request the agent dropped")
+      return
+    }
+    try nameSource()
+    const rows = try rowsFor(now, cached)
+    const after = try machine.get()
+    if (!sameCard(after, s)) return
+    const revision = revisionOf(now, rows)
+    if (revision > after.revision) try contained(machine.send({ type: "eventChanged", revision }, world), "a change to the request or its event")
+    try contained(machine.send({ type: "showUpdated", complete: complete(now, rows) }, world), "showing the card again")
+    return
+  }
+  if (s.stage !== "Idle") return
+  // spec/app/calendar/agent.md, "The agent proposes one change at a time, for the revision of the event it selected, and the card shows it": a request just declined may still read pending while its decline is on its way to the agent, though the owner dismissed how it ended.
+  const declined = s.result === "Declined" || reqStore.lastResult(s.filing) === "Declined" ? reqStore.find(s.filing)?.id : undefined
+  const oldest = pending.findLast((request) => request.id !== declined)
+  if (oldest === undefined) return
+  try nameSource()
+  const rows = try rowsFor(oldest, cached)
+  if (!sameCard(try machine.get(), s) || reqStore.find(oldest.filing)?.id !== oldest.id) return
+  try ignore((try KeyValueStore.KeyValueStore).set(shownKey, JSON.stringify(oldest)))
+  const id = oldest.change === "Create" ? 0 : shown.number("Google", oldest.eventId)
+  const row = rows.find((candidate) => candidate.key === oldest.eventId) ?? shown.find(id)
+  try contained(machine.send({
+    type: "propose", change: oldest.change, reply: oldest.reply, complete: complete(oldest, rows), filing: oldest.filing, id,
+    series: oldest.occurrences === "series" || oldest.occurrences === "this_and_following", managed: row?.managed ?? false, revision: revisionOf(oldest, rows),
+  }, From.agent), "proposing the agent's request")
+}
+
+// spec/app/calendar/agent.md, "The card shows in Ask Heir too, under the reply that filed its request, typed or spoken"
+/** Tell Ask Arthur what the card has to show there, a change under way or how one a reply filed ended, and the request it holds. */
+effect function tellAskHeir(s: AgentCalendar): void!!(CalendarReviews | Requests) {
+  const asked = (try CalendarReviews).asked
+  const id = (try Requests).find(s.filing)?.id
+  asked.show(Changes.inAskHeir(s, id !== undefined && asked.snapshot().filed.some((one) => one.request === id)), id ?? "")
+}
+
+/** Read the agent's approvals list once a reply filed a Calendar request, so its card shows in Ask Arthur. */
+export const relistRequests = effect {
+  try listRequests()
+  try tellAskHeir(try (try Changes.Machine).get())
+}
+
+/** Read a structured summary of the currently awaiting Calendar review if it matches `requestId`. */
+export effect function pendingCalendarReview(requestId: string): (CalendarPendingReview | undefined)!!(Changes.Machine | Requests) {
+  const s = try (try Changes.Machine).get()
+  if (s.stage !== "Awaiting") return undefined
+  const reqStore = try Requests
+  const req = reqStore.find(s.filing)
+  if (req === undefined || req.id !== requestId) return undefined
+  const expired = reqStore.isExpired(s.filing)
+  const fields = req.fields
+  const actionLabel = s.change === "Create" ? "Create calendar event"
+    : s.change === "Update" ? "Update calendar event"
+    : s.change === "Delete" ? "Delete calendar event"
+    : "Respond to calendar invite"
+  const title = fields?.title ? `${actionLabel}: ${fields.title}` : actionLabel
+  const detailParts = [
+    fields?.startAt ? `${fields.startAt}${fields.endAt ? ` to ${fields.endAt}` : ""}` : "",
+    fields?.location ? `Place: ${fields.location}` : "",
+    fields && fields.attendees.length > 0 ? `Guests: ${fields.attendees.join(", ")}` : "",
+    s.reply !== "NoReply" ? `Reply: ${s.reply}` : "",
+  ].filter((part) => part !== "")
+  return {
+    id: req.id,
+    title,
+    detail: detailParts.join("\n"),
+    approvable: !expired && Changes.enabled(s, { type: "approve", filing: s.filing }, "Owner"),
+  }
+}
+
+/** Decide the currently awaiting Calendar review matching `requestId` through the guarded Changes machine. */
+export effect function decideCalendarReview(requestId: string, approve: boolean): CalendarDecisionOutcome!!(Changes.Machine | Requests) {
+  const machine = try Changes.Machine
+  const reqStore = try Requests
+  const before = try machine.get()
+  if (before.stage !== "Awaiting") return { settled: false, note: "That calendar review is no longer active." }
+  const req = reqStore.find(before.filing)
+  if (req === undefined || req.id !== requestId) return { settled: false, note: "That calendar review is no longer active." }
+  if (approve && reqStore.isExpired(before.filing)) {
+    return { settled: false, note: "That calendar review expired. Ask again." }
+  }
+  const event: Event = approve ? { type: "approve", filing: before.filing } : { type: "decline", filing: before.filing }
+  if (!Changes.enabled(before, event, "Owner")) {
+    return { settled: false, note: approve ? "That calendar change cannot be approved as shown." : "That calendar review cannot be declined right now." }
+  }
+  const sent = try contained(machine.send(event, From.owner), approve ? "approving calendar change from review decision" : "declining calendar change from review decision")
+  if (!sent) return { settled: false, note: "That calendar review changed before your decision." }
+  if (!approve) return { settled: true, approved: false, note: "Declined. Nothing changed." }
+  const settled = try Effect.timeoutOption(
+    Stream.runHead(Stream.filter(machine.changes, (state) => state.filing !== before.filing || (state.stage !== "Sending" && state.stage !== "ReadingBack"))),
+    "10 seconds",
+  )
+  const after = Option.isSome(settled) && Option.isSome(settled.value) ? settled.value.value : try machine.get()
+  if (after.stage === "Awaiting" && after.filing === before.filing) {
+    return { settled: false, note: "That calendar event changed. Review the updated card before approving." }
+  }
+  if (after.stage === "Idle") {
+    const words = reportedWords[after.result]
+    return {
+      settled: true,
+      approved: after.result === "Done" || after.result === "DeletedByReceipt",
+      note: words?.message ?? "Calendar change finished.",
+    }
+  }
+  return { settled: true, approved: true, note: "Sending your calendar change." }
+}
+
+const toldAskHeir = started(effect {
+  try Stream.runForEach((try Changes.Machine).changes, (s) => tellAskHeir(s))
+}, "telling Ask Arthur what the card shows")
+
+/** The request the card showed before a restart, decoded via Schema so a read back after it can still find the change. */
+const restored = started(effect {
+  const kept = (try KeyValueStore.KeyValueStore).get(shownKey) catch () => undefined
+  if (kept === undefined) return
+  const request = decodeRequest(kept)
+  if (request !== undefined) (try Requests).keep(request)
+}, "taking back the request the card showed")
+
+// spec/app/calendar/agent.md, "The status follows the request's state and whether its owner was verified"
+/** Watch the active proposal's `expiresAt` deadline and mark it expired in the requests store once time reaches it. */
+const expiring = started(effect {
+  const machine = try Changes.Machine
+  const reqStore = try Requests
+  const time = try Time
+  const active = Stream.changesWith(
+    Stream.map(machine.changes, (s) => (s.stage === "Awaiting" ? { filing: s.filing, revision: s.revision } : undefined)),
+    (a, b) => a?.filing === b?.filing && a?.revision === b?.revision,
+  )
+  try Stream.runDrain(Stream.switchMap(active, (item) => item === undefined ? Stream.empty : Stream.fromEffect(effect {
+    const request = reqStore.find(item.filing)
+    const exp = request === undefined ? NaN : Date.parse(request.expiresAt)
+    if (!Number.isFinite(exp)) return
+    const now = try time.now()
+    if (exp > now) try time.until(exp)
+    reqStore.markExpired(item.filing)
+  })))
+}, "watching Calendar proposal expiry")
+
+// spec/app/calendar/agent.md, "The agent proposes one change at a time, for the revision of the event it selected, and the card shows it"
+/** Read resident approvals on startup and when a day read answers. An abandoned day read leaves listing to the owner change. */
+const listing = started(effect {
+  const view = try View.Machine
+  try Stream.runForEach(Stream.changesWith(view.changes, (a, b) => a.google.ticket === b.google.ticket && a.google.status === b.google.status),
+    (state) => (state.google.ticket === 0 || state.google.status === "Loaded" || state.google.status === "Failed" ? listRequests() : Effect.void))
+}, "reading the agent's requests")
+
+// spec/app/calendar/agent.md, "The agent proposes one change at a time, for the revision of the event it selected, and the card shows it"
+/** A card declined, withdrawn or refused reads the agent's requests again, so the next pending one's card shows. */
+const relisted = started(effect {
+  const ended = Stream.changesWith((try Changes.Machine).changes, (a, b) => a.stage === b.stage && a.result === b.result)
+  try Stream.runForEach(Stream.filter(ended, (s) => s.stage === "Idle" && readsRequestsAgain(s.result)), () => listRequests())
+}, "reading the agent's requests again once a card ends")
+
+// spec/app/calendar/agent.md, "Only a change the calendar applied refreshes Calendar and Home"; spec/app/calendar/index.md, "A committed Calendar change in a reply reads the day again once, in front or not"
+const applied = following(Changes.Machine, (a) => (a.stage === "Idle" && refreshes(a.result) ? a.write.id : 0), View.Machine,
+  (write): View.Event | undefined => (write === 0 ? undefined : { type: "changeCommitted" }))
+
+// spec/app/calendar/agent.md, "The agent proposes one change at a time, for the revision of the event it selected, and the card shows it"
+/** Each change of Calendar's owner, which drops the requests Calendar read: a card still waiting for one ends unsent, which reads the list again, and with none waiting the list is read again. */
+const reowned = started(effect {
+  const view = try View.Machine
+  const machine = try Changes.Machine
+  const reqStore = try Requests
+  try Stream.runForEach(Stream.drop(Stream.changes(Stream.map(view.changes, (state) => state.owner)), 1), effect () => {
+    const s = try machine.get()
+    if (s.stage === "Awaiting" && reqStore.find(s.filing) === undefined) try contained(machine.send({ type: "withdraw" }, From.agent), "ending a card whose request a changed owner dropped")
+    else try listRequests()
+  })
+}, "reading the agent's requests again for a changed owner")
+
+/** The agent's changes to the owner's Google Calendar: kept across restarts, which end what was in flight. */
+export const changes = together(reacting(Changes, { keep: 1, open: [{ type: "restart" }, world], carry }), applied, listing, relisted, restored, expiring, toldAskHeir, reowned)

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "purpose": "preserving-pilot-qualification",
+  "product": "heir_stallion_phone",
+  "device": "stallion",
+  "manifestUrl": "https://github.com/heirlabs/arthur/releases/download/os-pilot/heir-os-update.json",
+  "hosts": [
+    "github.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "storage.googleapis.com"
+  ],
+  "legacyBuildFingerprint": "Heir/heir_stallion_phone/stallion:17/CP2A.260605.016/heir_os_lab_20261106:userdebug/test-keys",
+  "legacyPlatformCertificateSha256": "c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8",
+  "legacyOTACertificateSha256": "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc",
+  "otaCertificateSha256": "b35940f556ec9d6f11e2e2c9395aae386295aac7837bc67c6f2c692701723eec",
+  "rotatePlatformOrAVBKeys": false,
+  "wipeData": false
+}

@@ -1,0 +1,14 @@
+# Heir
+
+Heir is a personal agent phone. Its owner opens Home, the built-in apps
+and Ask Heir; a resident agent on the phone plans, calls tools, remembers
+and schedules, and asks before it does anything that matters. A cloud
+account supplies model inference, speech, Gmail and optional Google
+Calendar and Maps, and never hosts the agent.
+
+- [App](./app/): the phone's interface, in `apps/app`
+- [Kit](./kit/): rules several areas keep
+- [Cloud](./cloud/): Heir's side of eliza's cloud, in `apps/cloud`
+- [Agent](./agent/): the agent pack the phone runs, in `apps/agent`
+- [Site](./site/): Heir's public page, in `apps/site`
+- [Release](./release/): how a new version of Heir reaches phones: the launcher channel, a pilot phone by cable and the OS image

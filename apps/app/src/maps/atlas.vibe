@@ -1,0 +1,425 @@
+// spec/app/maps/index.md, "The screen holds its connection, its trip, the search, the place on the card, the directions sheet, the saved places, the Calendar event it came from, the agent's question and the agent's last read"
+import type { CredentialId } from "@elizaos/os-bridges"
+import type { CloudClient } from "../platform/index.vibe"
+import { fresh } from "../runtime/index.vibe"
+import { createShelf } from "../runtime/index.vibe"
+import type { Point, tileUnder } from "./geometry.ts"
+import { readAheadFresh, tileKept } from "../../gen/app__maps__connection.ts"
+import { sharedReads } from "./readings.ts"
+
+/** What Cloud answered about the account's Maps: its provider, coverage, tiles and credits. */
+export type Coverage = Awaited<ReturnType<CloudClient["mapsCapabilities"]>>
+
+/** A place of the map beyond its number, which the spec never holds: what the provider said of it, or a dropped pin. */
+export interface Spot {
+  readonly name: string
+  readonly category: string
+  readonly at: Point
+  readonly providerId: string
+  /** The provider's id of the place, or none for a pin. */
+  readonly id: string
+  readonly google: boolean
+  readonly address?: string
+  readonly phone?: string
+  readonly website?: string
+  readonly hours?: string
+}
+
+/** One turn of a route: what to do, where, and how far it runs. */
+export interface Turn {
+  readonly instruction: string
+  readonly at: Point
+  readonly meters: number
+  /** The manoeuvre the provider names for the turn, drawn as its icon; none goes straight on. */
+  readonly maneuver?: string
+}
+
+type CloudRoute = Awaited<ReturnType<CloudClient["mapsRoutes"]>>["routes"][number]
+
+/** A route beyond its ticket: what its provider returned for that alternative. */
+export interface Way extends Pick<CloudRoute, "mode" | "providerId" | "attribution" | "traffic"> {
+  readonly meters: number
+  readonly seconds: number
+  readonly line: readonly Point[]
+  readonly turns: readonly Turn[]
+}
+
+/** Where the phone was last seen, and whether the fix was only approximate. */
+export interface Here {
+  readonly at: Point
+  readonly accuracy: number
+  readonly approximate: boolean
+}
+
+/** A view of the map: its bounds in degrees, the camera's centre and its whole zoom. */
+export interface View {
+  readonly north: number
+  readonly south: number
+  readonly east: number
+  readonly west: number
+  readonly centre: { readonly lat: number; readonly lng: number }
+  readonly zoom: number
+}
+
+/** What Maps last learned of the world, by the numbers its machine keeps. */
+export interface Seen {
+  readonly spots: ReadonlyMap<number, Spot>
+  readonly results: ReadonlyArray<number>
+  /** The places the newest search for a starting point found, in the provider's order. */
+  readonly origins: ReadonlyArray<number>
+  readonly ways: ReadonlyMap<number, ReadonlyArray<Way>>
+  readonly here: Here | undefined
+  /** Each coverage read's answer, by the ticket of the read: the machine decides which one is in force. */
+  readonly coverages: ReadonlyMap<number, Coverage>
+  /** The view the camera last settled on, and the area the last copyright request covers. */
+  readonly view: View | undefined
+  readonly credited: View | undefined
+  /** How many times "Use my location" asked the map to show the phone. */
+  readonly showings: number
+}
+
+const maxCached = 12
+const maxKeptTileBytes = 32 * 1024 * 1024
+
+/** What Cloud answers for a tile: its bytes, and the seconds its answer lets it be kept. */
+export interface TileAnswer {
+  readonly bytes: Uint8Array
+  readonly maxAgeSeconds: number
+}
+
+/** The tile size and zooms a coverage's map is drawn with. */
+type Raster = Parameters<typeof tileUnder>[1]
+
+/** A coverage's first tile as Cloud answered it, and when it answered. */
+export type FirstAnswer = TileAnswer & { readonly at: number }
+
+/** The first tile an opening asked of Cloud before the coverage answered: the credential and tile it asked for, and the read. */
+export interface FirstTile {
+  readonly credential: CredentialId
+  readonly key: string
+  readonly read: Fiber.Fiber<FirstAnswer, { readonly cause: unknown }>
+}
+
+/** A tile in memory: its bytes, when Cloud answered it and the max-age it named, or handed to the map once where it named none. */
+interface KeptTile {
+  readonly bytes: Uint8Array
+  readonly takenAt: number
+  readonly maxAge: number
+  readonly once: boolean
+}
+
+const empty = (): Seen => ({
+  spots: new Map(), results: [], origins: [], ways: new Map(), here: undefined, coverages: new Map(), view: undefined, credited: undefined, showings: 0,
+})
+
+// spec/app/maps/places.md, "A saved place keeps its name, its coordinates and the provider's identity of it, and nothing else"
+/** Strip provider-supplied place details, retaining only the place identity, name, category and coordinates. */
+export function withoutDetails(spot: Spot): Spot {
+  const { address: _address, phone: _phone, website: _website, hours: _hours, ...kept } = spot
+  return kept
+}
+
+function keyOf(spot: Spot): string {
+  return spot.id !== "" && spot.providerId !== "" ? `${spot.providerId}/${spot.id}` : `@${spot.at.lat},${spot.at.lng}`
+}
+
+function mergeSpot(prior: Spot | undefined, next: Spot): Spot {
+  if (prior === undefined) return next
+  return {
+    ...prior,
+    ...next,
+    ...(next.address !== undefined ? { address: next.address } : prior.address !== undefined ? { address: prior.address } : {}),
+    ...(next.phone !== undefined ? { phone: next.phone } : prior.phone !== undefined ? { phone: prior.phone } : {}),
+    ...(next.website !== undefined ? { website: next.website } : prior.website !== undefined ? { website: prior.website } : {}),
+    ...(next.hours !== undefined ? { hours: next.hours } : prior.hours !== undefined ? { hours: prior.hours } : {}),
+  }
+}
+
+function boundedMap<K, V>(prior: ReadonlyMap<K, V>, key: K, value: V, limit: number): Map<K, V> {
+  const next = new Map(prior)
+  next.delete(key)
+  next.set(key, value)
+  while (next.size > limit) {
+    const oldest = next.keys().next()
+    if (oldest.done) break
+    next.delete(oldest.value)
+  }
+  return next
+}
+
+/** Scoped Maps atlas service, reset cleanly whenever its runtime scope closes. */
+export service Atlas {
+  readonly snapshot: () => Seen
+  readonly subscribe: (listener: () => void) => () => void
+  readonly numberOf: (spot: Spot) => number
+  readonly numberAll: (spots: ReadonlyArray<Spot>) => number[]
+  readonly spot: (place: number) => Spot | undefined
+  readonly found: (places: ReadonlyArray<number>) => void
+  readonly originsFound: (places: ReadonlyArray<number>) => void
+  readonly routed: (ticket: number, ways: ReadonlyArray<Way>) => void
+  readonly way: (ticket: number, chosen: number) => Way | undefined
+  /** Where the phone was last seen, with when that fix was `taken` where the phone said. */
+  readonly located: (here: Here, taken?: number) => void
+  /** When the fix the phone was last seen by was taken, or nothing where it was not said. */
+  readonly seenAt: () => number | undefined
+  readonly showMe: () => void
+  readonly covered: (ticket: number, coverage: Coverage) => void
+  readonly coverage: (ticket: number) => Coverage | undefined
+  /** Keeps a tile Cloud answered at `takenAt` for the `maxAge` seconds it named, or for one taking where it named none. */
+  readonly putTile: (key: string, bytes: Uint8Array, maxAge: number, takenAt: number) => void
+  /** The tile kept under `key` that is still fresh `now`, which becomes the most recently drawn. */
+  readonly takeTile: (key: string, now: number) => Uint8Array | undefined
+  /** The answer for the tile at `key`, from the read already under way or from `read`, which stops once no drawing waits on it; this drawing stops waiting when `signal` aborts. */
+  readonly joinTile: (key: string, signal: AbortSignal, read: (signal: AbortSignal) => Promise<TileAnswer>) => Promise<TileAnswer>
+  /** The answer for the tile at `key`, asked ahead of the map: it joins a read under way, and its own read runs until Cloud answers. */
+  readonly askTileAhead: (key: string, read: (signal: AbortSignal) => Promise<TileAnswer>) => Promise<TileAnswer>
+  /** Whether a tile is held under `key` that the map may still take `now`, without taking it. */
+  readonly holdsTile: (key: string, now: number) => boolean
+  readonly accountReads: Semaphore.Semaphore
+  readonly beginReadAhead: (done: Deferred.Deferred<void>) => boolean
+  readonly openingReadAhead: () => Deferred.Deferred<void> | undefined
+  readonly hasReadAhead: (now: number) => boolean
+  readonly readAheadCredential: (account: number) => CredentialId | undefined
+  readonly retireReadAhead: () => void
+  /** Holds what Cloud answered for a single credential, at `readAt`. */
+  readonly readAhead: (readAt: number, account: number, credential: CredentialId, coverage: Coverage | undefined) => void
+  readonly takeAccountAhead: (now: number, credential: CredentialId) => number | undefined
+  readonly takeCoverageAhead: (now: number, credential: CredentialId, account: number) => Coverage | undefined
+  /** Whether Cloud has named a signed-in account since Heir started. */
+  readonly accountSeen: () => boolean
+  /** The tile size and zooms of the last coverage read ahead through `credential`, while it drew a map. */
+  readonly rasterOf: (credential: CredentialId) => Raster | undefined
+  /** Holds the first tile an opening asked for, in place of any earlier one. */
+  readonly askedFirst: (first: FirstTile) => void
+  /** The first tile an opening asked for, taken once. */
+  readonly takeFirst: () => FirstTile | undefined
+  readonly viewed: (view: View) => void
+  readonly creditedFor: (credited: View) => void
+  readonly accountOf: (id: string) => number
+  readonly handleOf: (place: number) => string
+  readonly forgetDetails: () => void
+  /** Forgets the last account: its places, handles and tiles, and the first tile an opening asked for unless it asked through `kept`. */
+  readonly forget: (kept?: CredentialId) => void
+}
+
+/**
+ * The world around the Maps machine, scoped to one runtime: the places, routes, position and tiles its numbers stand
+ * for. The shell writes it before telling the machine, and the screen reads it with `useSyncExternalStore`.
+ */
+export type AtlasStore = Effect.Success<typeof Atlas>
+
+/** Creates an isolated `AtlasStore` backed by a `Shelf<Seen>`. */
+function createAtlas(): AtlasStore & { readonly reset: () => void } {
+  const shelf = createShelf<Seen>(empty(), { reset: empty })
+  const accounts = new Map<string, number>()
+  const byProvider = new Map<string, number>()
+  const handles = new Map<number, string>()
+  const tiles = new Map<string, KeptTile>()
+  let tileBytes = 0
+  let opening = false
+  let aheadRead: Deferred.Deferred<void> | undefined
+  let ahead: { readAt: number; credential: CredentialId; account: number; accountTaken: boolean; coverage: Coverage | undefined } | undefined
+  let raster: { credential: CredentialId; tiles: Raster | undefined } | undefined
+  let first: FirstTile | undefined
+  const readings = sharedReads<TileAnswer>()
+  let next = 1
+  let seen: number | undefined
+
+  const dropTile = (key: string): void => {
+    const kept = tiles.get(key)
+    if (kept === undefined) return
+    tiles.delete(key)
+    tileBytes -= kept.bytes.byteLength
+  }
+  const clearTiles = (): void => {
+    readings.clear()
+    tiles.clear()
+    tileBytes = 0
+  }
+
+  const change = (patch: Partial<Seen>): void => {
+    shelf.update((current) => ({ ...current, ...patch }))
+  }
+
+  return {
+    snapshot: shelf.snapshot,
+    subscribe: shelf.subscribe,
+    // spec/app/maps/places.md, "A saved place keeps its name, its coordinates and the provider's identity of it, and nothing else"
+    numberOf(spot: Spot): number {
+      const key = keyOf(spot)
+      const number = byProvider.get(key) ?? next++
+      byProvider.set(key, number)
+      shelf.update((current) => ({ ...current, spots: new Map(current.spots).set(number, mergeSpot(current.spots.get(number), spot)) }))
+      return number
+    },
+    numberAll(spots: ReadonlyArray<Spot>): number[] {
+      if (spots.length === 0) return []
+      const numbers: number[] = []
+      shelf.update((current) => {
+        const nextSpots = new Map(current.spots)
+        for (const spot of spots) {
+          const key = keyOf(spot)
+          const number = byProvider.get(key) ?? next++
+          byProvider.set(key, number)
+          nextSpots.set(number, mergeSpot(nextSpots.get(number), spot))
+          numbers.push(number)
+        }
+        return { ...current, spots: nextSpots }
+      })
+      return numbers
+    },
+    spot: (place: number): Spot | undefined => shelf.get().spots.get(place),
+    found(places: ReadonlyArray<number>): void {
+      change({ results: places })
+    },
+    originsFound(places: ReadonlyArray<number>): void {
+      change({ origins: places })
+    },
+    routed(ticket: number, ways: ReadonlyArray<Way>): void {
+      shelf.update((current) => ({ ...current, ways: boundedMap(current.ways, ticket, ways, maxCached) }))
+    },
+    way: (ticket: number, chosen: number): Way | undefined => shelf.get().ways.get(ticket)?.[chosen],
+    located(here: Here, taken?: number): void {
+      seen = taken
+      change({ here })
+    },
+    seenAt: () => seen,
+    showMe(): void {
+      shelf.update((current) => ({ ...current, showings: current.showings + 1 }))
+    },
+    covered(ticket: number, coverage: Coverage): void {
+      shelf.update((current) => ({ ...current, coverages: boundedMap(current.coverages, ticket, coverage, maxCached) }))
+    },
+    coverage: (ticket: number): Coverage | undefined => shelf.get().coverages.get(ticket),
+    joinTile: (key: string, signal: AbortSignal, read: (signal: AbortSignal) => Promise<TileAnswer>): Promise<TileAnswer> => readings.join(key, signal, read),
+    askTileAhead: (key: string, read: (signal: AbortSignal) => Promise<TileAnswer>): Promise<TileAnswer> => readings.ahead(key, read),
+    holdsTile(key: string, now: number): boolean {
+      const kept = tiles.get(key)
+      return kept !== undefined && (kept.once || tileKept(kept.maxAge, kept.takenAt, now))
+    },
+    // spec/app/maps/connection.md, "Soon after Heir starts, the account and the coverage are read ahead, and an opening within ten minutes takes them"
+    accountReads: Semaphore.makeUnsafe(1),
+    beginReadAhead(done: Deferred.Deferred<void>): boolean {
+      if (opening || aheadRead !== undefined) return false
+      aheadRead = done
+      return true
+    },
+    openingReadAhead(): Deferred.Deferred<void> | undefined {
+      opening = true
+      return aheadRead
+    },
+    hasReadAhead: (now) => ahead !== undefined && readAheadFresh(ahead.readAt, now) && (!ahead.accountTaken || ahead.coverage !== undefined),
+    readAheadCredential: (account) => ahead?.accountTaken && ahead.account === account ? ahead.credential : undefined,
+    retireReadAhead(): void {
+      ahead = undefined
+    },
+    readAhead(readAt: number, account: number, credential: CredentialId, coverage: Coverage | undefined): void {
+      ahead = { readAt, credential, account, accountTaken: false, coverage }
+      if (coverage !== undefined) raster = { credential, tiles: coverage.available && coverage.capabilities.map ? coverage.tiles : undefined }
+    },
+    takeAccountAhead(now: number, credential: CredentialId): number | undefined {
+      if (ahead === undefined || ahead.credential !== credential || ahead.accountTaken || !readAheadFresh(ahead.readAt, now)) return undefined
+      ahead = { ...ahead, accountTaken: true }
+      return ahead.account
+    },
+    takeCoverageAhead(now: number, credential: CredentialId, account: number): Coverage | undefined {
+      if (ahead === undefined || ahead.credential !== credential || ahead.account !== account || !readAheadFresh(ahead.readAt, now)) return undefined
+      const { coverage } = ahead
+      ahead = { ...ahead, coverage: undefined }
+      return coverage
+    },
+    accountSeen: () => accounts.size > 0,
+    rasterOf: (credential) => (raster?.credential === credential ? raster.tiles : undefined),
+    askedFirst(asked: FirstTile): void {
+      first = asked
+    },
+    takeFirst(): FirstTile | undefined {
+      const taken = first
+      first = undefined
+      return taken
+    },
+    // spec/app/maps/connection.md, "A tile is kept only in memory, only as long as Cloud's answer to it allows, and is forgotten with the account"
+    putTile(key: string, bytes: Uint8Array, maxAge: number, takenAt: number): void {
+      dropTile(key)
+      tiles.set(key, { bytes, takenAt, maxAge, once: !tileKept(maxAge, takenAt, takenAt) })
+      tileBytes += bytes.byteLength
+      while (tileBytes > maxKeptTileBytes) {
+        const oldest = tiles.keys().next()
+        if (oldest.done) break
+        dropTile(oldest.value)
+      }
+    },
+    takeTile(key: string, now: number): Uint8Array | undefined {
+      const kept = tiles.get(key)
+      if (kept === undefined) return undefined
+      dropTile(key)
+      if (kept.once) return kept.bytes
+      if (!tileKept(kept.maxAge, kept.takenAt, now)) return undefined
+      tiles.set(key, kept)
+      tileBytes += kept.bytes.byteLength
+      return kept.bytes
+    },
+    viewed(view: View): void {
+      change({ view })
+    },
+    creditedFor(credited: View): void {
+      change({ credited })
+    },
+    accountOf(id: string): number {
+      const known = accounts.get(id) ?? accounts.size + 1
+      accounts.set(id, known)
+      return known
+    },
+    handleOf(place: number): string {
+      const known = handles.get(place)
+      if (known !== undefined) return known
+      const made = `maps_${fresh()}`
+      handles.set(place, made)
+      return made
+    },
+    // spec/app/maps/index.md, "A place's details are read from its provider once it is on the card, and shown only while it still is"
+    forgetDetails(): void {
+      shelf.update((current) => ({
+        ...current,
+        spots: new Map([...current.spots].map(([place, spot]) => [place, withoutDetails(spot)])),
+      }))
+    },
+    // spec/app/maps/places.md, "A saved place keeps its name, its coordinates and the provider's identity of it, and nothing else"
+    forget(kept?: CredentialId): void {
+      byProvider.clear()
+      handles.clear()
+      clearTiles()
+      if (first?.credential !== kept) first = undefined
+      shelf.update((current) => {
+        const kept = new Map<number, Spot>()
+        for (const [place, spot] of current.spots) {
+          if (spot.google) continue
+          const stripped = withoutDetails(spot)
+          kept.set(place, stripped)
+          byProvider.set(keyOf(stripped), place)
+        }
+        return { ...empty(), spots: kept, here: current.here, view: current.view, showings: current.showings }
+      })
+    },
+    reset(): void {
+      accounts.clear()
+      byProvider.clear()
+      handles.clear()
+      clearTiles()
+      opening = false
+      aheadRead = undefined
+      ahead = undefined
+      raster = undefined
+      first = undefined
+      next = 1
+      shelf.reset()
+    },
+  }
+}
+
+/** Provides a fresh scoped `Atlas` per runtime and clears it when the runtime scope closes. */
+export const atlasLayer = Layer.effect(Atlas, effect {
+  const store = createAtlas()
+  try Effect.addFinalizer(() => sync(() => store.reset()))
+  return store
+})

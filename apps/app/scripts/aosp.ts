@@ -1,0 +1,2229 @@
+#!/usr/bin/env node
+// spec/app/image/index.md, "Story: Stage Heir into an image"; spec/app/image/index.md, "Story: Keep the phone and messages on Heir's phone"; spec/app/image/index.md, "Story: Let a handed-over phone update its launcher on its own"; spec/app/image/index.md, "Story: Update a Heir Pixel by cable, and get back"; spec/app/image/index.md, "Story: Sign Heir's releases with one key"; spec/release/os.md, "Story: Enrol the image's updater"; spec/release/os.md, "Story: Update an image by hand"; spec/release/os.md, "Story: Recover an image"; spec/release/os.md, "Story: Run the drills"; spec/release/os.md, "Enrolment is staged only with exactly the pinned profile, and staged disabled"; spec/release/os.md, "A production release enrols its updater only after a qualification that enabled it with every gate and drill passed, kept a known-good release of the pinned product and keys that wipes nothing, and applied a newer published release"; spec/release/os.md, "A drill's result is recorded by the release owner only once that drill has been run, and a failed drill takes back physical recovery and turns the updater off"
+// spec/release/os.md, "A private Pixel qualification image requires every disabled-device drill and an applied published release"
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { crc32 } from "node:zlib";
+import {
+  aaptManifestTree, appliedResources, builtLauncher, composeProduct, createDevelopmentLauncherDescriptor, decrypt, enrollUpdater, generate, launcherHoldings, loadCandidate, loadUpdate, manifestFacts, otaMain, parseArgs,
+  prepareProductContribution, readNativeLibraries, renderOverlay, requireClockProduct, signRelease, signReleaseRequest, stageLauncher, stageListener, validateDescriptor, verifyDeviceSource, verifyImage, verifySecureCameraSource,
+  verifySource, writeImageCapability, writeImageProvisioningOverlay, writeLauncherAccess, writeReleaseRecord, writeSecureCameraOverlay,
+} from "@elizaos/os";
+import { Data, Effect, Schema } from "effect";
+import keyManifest from "../aosp/signing/heir-key-manifest.json" with { type: "json" };
+import {
+  heirChannel, heirPrivileged, channelIsHeirs, coreAccess, coreAdmitted, firstBootGrants, grantsAdmitted, launcherProblems, listenerImage, ownersChoices, privilegedAdmitted, readsChannel,
+  readsSourceLock, signerRecordAdmitted, stageProblems, type CoreShape, type OtaCommand, type Patch, type Stage, type Target,
+} from "../gen/app__image.ts";
+import * as Os from "../gen/release__os.ts";
+import { pixelCameraOverrides, pixelImagePatches, pixelSourceRequest, soongNativePatch } from "./pixel-source.ts";
+import { ReleaseRefused, dispatch, ledger, osKept, runCli } from "./release.ts";
+
+const app = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** A path of this package, or of eliza's os package when it starts with `@elizaos/os/`. */
+export const place = (relative: string) => relative.startsWith("@elizaos/os/") ? fileURLToPath(import.meta.resolve(relative)) : join(app, relative);
+const sha256File = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
+const json = (relative: string): unknown => JSON.parse(readFileSync(place(relative), "utf8"));
+
+export class UsageError extends Data.TaggedError("UsageError")<{ readonly message: string }> {}
+export class StageRefused extends Data.TaggedError("StageRefused")<{ readonly problems: readonly string[]; readonly message: string }> {}
+export class InputUnreadable extends Data.TaggedError("InputUnreadable")<{ readonly message: string }> {}
+
+/** Reads and checks done before any tool runs, as the failure they are. */
+const attempt = <A>(read: () => A) => Effect.try({
+  try: read,
+  catch: (cause) => cause instanceof UsageError || cause instanceof StageRefused || cause instanceof ReleaseRefused ? cause : new InputUnreadable({ message: cause instanceof Error ? cause.message : String(cause) }),
+});
+
+const PRODUCTS: Readonly<Record<Target, string>> = { Cuttlefish: "aosp/cuttlefish.json", Pixel10a: "aosp/pixel10a.json" };
+const RELEASE = "aosp/pixel10a-release.json";
+const CHANNEL = "aosp/pixel10a-ota-channel.json";
+const KEY_MANIFEST = "aosp/signing/heir-key-manifest.json";
+const RELEASE_SIGNER = "aosp/signing/release-signer.json";
+const SUITE_REGISTRY = "android/suite/apps.json";
+const SUITE_CONTROL_BRIDGE_DIR = "aosp/control-bridge";
+const SUITE_SANDBOXED_PLAY_DIR = "aosp/sandboxed-play";
+const SUITE_LAUNCHER3_DIR = "aosp/launcher3";
+const SUITE_THEMES_DIR = "aosp/themes";
+const SUITE_NATIVE_DIR = "aosp/native-suite";
+const SUITE_BRANDING_DIR = "aosp/branding";
+const SUITE_BRANDING_MAKEFILE = "aosp/branding/branding.mk";
+const SUITE_BRANDING_LAUNCHER_POLICY_DIR = "aosp/branding/launcher-policy";
+const SUITE_LAUNCHER_DIR = "launcher";
+const SUITE_LAUNCHER_POLICY_DIR = "launcher-features";
+const HEIR_NEXT_ROLES_OVERLAY_MODULE = "HeirNextRolesOverlay";
+const HEIR_SUITE_PRIVAPP_PERMISSIONS_MODULE = "HeirSuitePrivappPermissions";
+const HEIR_NEXT_DEFAULT_ROLES: Readonly<Record<string, string>> = {
+  BROWSER: "es.heir.phone.browser",
+  NOTES: "es.heir.phone.notes",
+};
+const HEIR_NEXT_NATIVE_DEFAULT_ROLES: Readonly<Record<string, string>> = {
+  BROWSER: "es.heir.phone.browser",
+  NOTES: "es.heir.phone.native.notes",
+};
+const NATIVE_SUITE_REPLACED_THIN_IDS = new Set(["phone", "messages", "notes", "settings"]);
+const NATIVE_SUITE_FORBIDDEN_PRIVAPP = new Set([
+  "android.permission.INSTALL_PACKAGES",
+  "android.permission.DELETE_PACKAGES",
+  "android.permission.INJECT_EVENTS",
+  "android.permission.READ_FRAME_BUFFER",
+  "android.permission.WRITE_SECURE_SETTINGS",
+]);
+
+export interface NativeSuiteApkSpec {
+  readonly moduleName: string;
+  readonly apkName: string;
+  readonly applicationId: string;
+  readonly partition: "system_ext" | "product";
+  readonly privileged: boolean;
+  readonly overrides: readonly string[];
+  readonly gradleAliases: readonly string[];
+  readonly isolatedAliases: readonly string[];
+  readonly launcherActivity: string | null;
+  readonly replacesThinPackage: string | null;
+}
+
+export const NATIVE_SUITE_APKS: readonly NativeSuiteApkSpec[] = [
+  {
+    moduleName: "HeirOsSettings",
+    apkName: "HeirOsSettings.apk",
+    applicationId: "es.heir.phone.os.settings",
+    partition: "system_ext",
+    privileged: true,
+    overrides: [],
+    gradleAliases: ["heir-os-settings-release.apk", "heir-os-settings-debug.apk"],
+    isolatedAliases: [],
+    launcherActivity: "es.heir.phone.os.settings.HeirSettingsHubActivity",
+    replacesThinPackage: "es.heir.phone.settings",
+  },
+  {
+    moduleName: "HeirOverlay",
+    apkName: "HeirOverlay.apk",
+    applicationId: "es.heir.phone.os.overlay",
+    partition: "system_ext",
+    privileged: true,
+    overrides: [],
+    gradleAliases: ["heir-overlay-release.apk", "heir-overlay-debug.apk"],
+    isolatedAliases: [],
+    launcherActivity: null,
+    replacesThinPackage: null,
+  },
+  {
+    moduleName: "HeirAssistant",
+    apkName: "HeirAssistant.apk",
+    applicationId: "es.heir.phone.native.assistant",
+    partition: "product",
+    privileged: false,
+    overrides: ["QuickSearchBox"],
+    gradleAliases: ["heir-assistant-release.apk", "heir-assistant-debug.apk", "assistant-release.apk", "assistant-debug.apk"],
+    isolatedAliases: [],
+    launcherActivity: "es.heir.phone.nativeapp.assistant.AssistantActivity",
+    replacesThinPackage: null,
+  },
+  {
+    moduleName: "HeirNativePhone",
+    apkName: "HeirNativePhone.apk",
+    applicationId: "es.heir.phone.native.phone",
+    partition: "product",
+    privileged: false,
+    overrides: ["Dialer", "Contacts"],
+    gradleAliases: ["heir-native-phone-release.apk", "heir-native-phone-debug.apk"],
+    isolatedAliases: ["phone-release.apk", "phone-debug.apk"],
+    launcherActivity: "es.heir.phone.nativeapp.phone.PhoneActivity",
+    replacesThinPackage: "es.heir.phone.phone",
+  },
+  {
+    moduleName: "HeirMessages",
+    apkName: "HeirMessages.apk",
+    applicationId: "es.heir.phone.native.messages",
+    partition: "product",
+    privileged: false,
+    overrides: ["messaging"],
+    gradleAliases: ["heir-messages-release.apk", "heir-messages-debug.apk"],
+    isolatedAliases: ["messages-release.apk", "messages-debug.apk"],
+    launcherActivity: "es.heir.phone.nativeapp.messages.MessagesActivity",
+    replacesThinPackage: "es.heir.phone.messages",
+  },
+  {
+    moduleName: "HeirNotes",
+    apkName: "HeirNotes.apk",
+    applicationId: "es.heir.phone.native.notes",
+    partition: "product",
+    privileged: false,
+    overrides: [],
+    gradleAliases: ["heir-notes-release.apk", "heir-notes-debug.apk"],
+    isolatedAliases: ["notes-release.apk", "notes-debug.apk"],
+    launcherActivity: "es.heir.phone.nativeapp.notes.NotesActivity",
+    replacesThinPackage: "es.heir.phone.notes",
+  },
+];
+const NATIVE_SUITE_STOCK_OVERRIDES = new Set(NATIVE_SUITE_APKS.flatMap((spec) => spec.overrides));
+const FORBIDDEN_BINARY_EXTENSIONS = new Set([".apk", ".apex", ".jar", ".dex", ".so", ".vdex", ".odex"]);
+const ANDROID_PACKAGE_ID = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
+const HEX_40 = /^[0-9a-f]{40}$/;
+const HEX_64 = /^[0-9a-f]{64}$/;
+const PRIVILEGED_SUITE_PERMISSIONS = new Set([
+  "android.permission.INSTALL_SELF_UPDATES",
+  "android.permission.READ_PRIVILEGED_PHONE_STATE",
+  "android.permission.WRITE_SECURE_SETTINGS",
+]);
+const SUITE_STOCK_OVERRIDES: Readonly<Record<string, readonly string[]>> = {
+  phone: ["Dialer"],
+  messages: ["messaging"],
+  contacts: ["Contacts"],
+  calendar: ["Calendar"],
+  clock: ["DeskClock"],
+  camera: ["Camera2"],
+  photos: ["Gallery2"],
+  browser: ["Browser2"],
+};
+const CAPABILITY_VALUES = "android/app/src/main/res/values/aosp-capabilities.xml";
+const STOCK_SOURCE_LOCK = "@elizaos/os/aosp/sources/pixel10a-stallion.json";
+const SHARED_SOURCE_LOCK = "@elizaos/os/aosp/aosp.lock.json";
+const LISTENER_CERTIFICATE = "aosp/signing/public/heiros_app.x509.pem";
+const IMAGE_PROVISIONING = { module: "HeirImageCapabilityOverlay", overlayable: "HeirImageProvisioning", resource: "heir_aosp_image_capability" };
+const SENSE = { moduleName: "HeirSense", componentPackage: "es.heir.phone.sense", wakeNames: ["heir"] };
+const NATIVE_ABI: Readonly<Record<Target, "x86_64" | "arm64-v8a">> = { Cuttlefish: "x86_64", Pixel10a: "arm64-v8a" };
+const NATIVE_ARCH: Readonly<Record<Target, "x86_64" | "arm64">> = { Cuttlefish: "x86_64", Pixel10a: "arm64" };
+const NATIVE_ELF_MACHINE: Readonly<Record<"x86_64" | "arm64-v8a", number>> = { x86_64: 0x3e, "arm64-v8a": 0xb7 };
+const JNI_LIBRARY_NAME = /^lib[A-Za-z0-9_.+-]+\.so$/;
+const EXECUTABLE_NATIVE_LIBS = new Set(["libeliza_node.so"]);
+const PLACEHOLDER = /^(unset|todo|tbd)$|placeholder/i;
+
+const PATCHES: Readonly<Record<string, { readonly patch: Patch; readonly manifest: string; readonly file: string }>> = {
+  "chip": { patch: "Chip", manifest: "@elizaos/os/aosp/sense/systemui/chip/manifest.json", file: "@elizaos/os/aosp/sense/systemui/chip/listening-chip.patch" },
+  "ops": { patch: "Ops", manifest: "@elizaos/os/aosp/sense/systemui/manifest.json", file: "@elizaos/os/aosp/sense/systemui/microphone-ops.patch" },
+  "assist": { patch: "Assist", manifest: "@elizaos/os/aosp/sense/systemui/assist/manifest.json", file: "@elizaos/os/aosp/sense/systemui/assist/assist-identity.patch" },
+  "protected-power": { patch: "ProtectedPower", manifest: "@elizaos/os/aosp/sense/systemui/power/manifest.json", file: "@elizaos/os/aosp/sense/systemui/power/protected-power-voice.patch" },
+  "soong-memory": { patch: "SoongMemory", manifest: "aosp/build-host/manifest.json", file: "aosp/build-host/soong-memory.patch" },
+  "sense-policy": { patch: "SensePolicy", manifest: "aosp/branding/sense-policy/manifest.json", file: "aosp/branding/sense-policy/heir-sense-policy.patch" },
+};
+
+const OTA_COMMANDS: Readonly<Record<string, OtaCommand>> = {
+  "check": "Check", "apply": "Apply", "status": "Status", "fallback": "Fallback", "stock-archive": "StockArchive", "verify-stock": "VerifyStock", "retain-known-good": "RetainKnownGood",
+};
+
+const USAGE = [
+  "pnpm aosp stage --target cuttlefish|pixel10a --apk FILE --aosp-source DIR --output NEW_DIR [--development] [--descriptor FILE] [--factory-image FILE (pixel10a)] [--listener-apk FILE --listener-descriptor FILE [--listener-qualification FILE --listener-voice-host FILE --listener-voice-host-sha256 SHA256 --listener-models FILE --listener-models-sha256 SHA256]] [--patch chip|ops|assist|protected-power|soong-memory|sense-policy ...] [--aapt PATH] [--apksigner PATH]",
+  "pnpm aosp source-request --aosp-source DIR --factory-image FILE",
+  "pnpm aosp descriptor --apk-sha256 SHA256 --certificate-sha256 SHA256 --output NEW_FILE",
+  "pnpm aosp ota check|apply|status|fallback|stock-archive|verify-stock|retain-known-good [eliza's operator options]",
+  "pnpm aosp verify --target pixel10a|cuttlefish --serial SERIAL --user N --expected FILE [--adb PATH] [--out NEW_FILE]",
+  "pnpm aosp sign --request FILE [--dry-run]",
+  "pnpm aosp record --request FILE",
+  "pnpm aosp keys generate --output NEW_DIR --passphrase-file FILE [--organization NAME] [--only a,b] | keys decrypt --input DIR --output NEW_DIR --passphrase-file FILE [--only a,b]",
+  "pnpm aosp enroll --checkout DIR --certificate PEM --product-makefile-sha256 HEX --receipt NEW_FILE [--purpose qualification] [--execute]",
+  "pnpm aosp enrollment-check",
+  "pnpm aosp qualification-check",
+  "pnpm aosp publication-check --candidate SIGNED_RECORD [--prior PREVIOUS_SIGNED_RECORD]",
+  "pnpm aosp os --ledger FILE stage | pass --gate GATE | enable | check --from RECORD|stock --to RECORD | start | interrupt | resume | finish | retain-known-good | fallback --to stock --image FILE | fallback --to known-good | drill --drill DRILL --passed|--failed",
+  "pnpm aosp suite validate [--registry FILE] [--with-launcher3] [--with-control-bridge] [--with-sandboxed-play] [--with-themes] [--with-native-ui]",
+  "pnpm aosp suite stage --target cuttlefish|pixel10a --output NEW_DIR --apks-dir DIR --aosp-source DIR [--registry FILE] [--native-apks-dir DIR] [--with-launcher3] [--with-control-bridge] [--with-sandboxed-play] [--with-themes] [--with-native-ui] [--require-release-signer] [--aapt PATH] [--apksigner PATH]",
+  "pnpm aosp launcher-check --staged DIR --apk FILE --aosp-source DIR [--out PRODUCT_OUT] [--aapt PATH] [--aapt2 PATH]",
+].join("\n");
+
+interface Flags {
+  readonly values: Readonly<Record<string, string>>;
+  readonly switches: ReadonlySet<string>;
+  readonly repeated: Readonly<Record<string, readonly string[]>>;
+}
+
+function flags(argv: readonly string[], spec: { readonly valued: readonly string[]; readonly switches?: readonly string[]; readonly repeated?: readonly string[] }): Flags {
+  const values: Record<string, string> = {};
+  const switches = new Set<string>();
+  const repeated: Record<string, string[]> = {};
+  for (let index = 0; index < argv.length; index++) {
+    const argument = argv[index] ?? "";
+    const name = argument.startsWith("--") ? argument.slice(2) : "";
+    if (spec.switches?.includes(name)) {
+      if (switches.has(name)) throw new UsageError({ message: `${argument} is given twice` });
+      switches.add(name);
+      continue;
+    }
+    const value = argv[index + 1];
+    if (!spec.valued.includes(name) && !spec.repeated?.includes(name)) throw new UsageError({ message: `unknown argument ${argument}` });
+    if (value === undefined || value === "" || value.startsWith("--")) throw new UsageError({ message: `${argument} needs a value` });
+    index++;
+    if (spec.repeated?.includes(name)) repeated[name] = [...(repeated[name] ?? []), value];
+    else if (Object.hasOwn(values, name)) throw new UsageError({ message: `${argument} is given twice` });
+    else values[name] = value;
+  }
+  return { values, switches, repeated };
+}
+
+function required(found: Flags, ...names: string[]): string[] {
+  const missing = names.filter((name) => found.values[name] === undefined);
+  if (missing.length) throw new UsageError({ message: `${missing.map((name) => `--${name}`).join(", ")} required` });
+  return names.map((name) => found.values[name] ?? "");
+}
+
+function placeholders(value: unknown): number {
+  if (typeof value === "string") return PLACEHOLDER.test(value.trim()) ? 1 : 0;
+  if (Array.isArray(value)) return value.reduce((total: number, item: unknown) => total + placeholders(item), 0);
+  if (typeof value === "object" && value !== null) return Object.entries(value).reduce((total, [key, item]) => total + (key === "description" ? 0 : placeholders(item)), 0);
+  return 0;
+}
+
+/** Whether the target's product, with Pixel's release descriptor, has no field unset. */
+const productComplete = (target: Target) =>
+  (target === "Pixel10a" ? [PRODUCTS.Pixel10a, RELEASE] : [PRODUCTS.Cuttlefish]).every((relative) => placeholders(json(relative)) === 0);
+
+const patchReference = (name: string, manifest: string, file: string) =>
+  ({ name, manifestFile: place(manifest), manifestSha256: sha256File(place(manifest)), patchFile: place(file) });
+
+/** The stage a command line asks for, read before any APK, descriptor or source. */
+export function stageRequest(argv: readonly string[]) {
+  const found = flags(argv, {
+    valued: ["target", "apk", "aosp-source", "output", "descriptor", "factory-image", "listener-apk", "listener-descriptor", "listener-qualification", "listener-voice-host", "listener-voice-host-sha256", "listener-models", "listener-models-sha256", "aapt", "apksigner"],
+    switches: ["development"],
+    repeated: ["patch"],
+  });
+  const [targetName = "", apk = "", source = "", output = ""] = required(found, "target", "apk", "aosp-source", "output");
+  if (targetName !== "cuttlefish" && targetName !== "pixel10a") throw new UsageError({ message: "--target must be cuttlefish or pixel10a" });
+  const target: Target = targetName === "pixel10a" ? "Pixel10a" : "Cuttlefish";
+  if (found.values["factory-image"] !== undefined && target !== "Pixel10a") throw new UsageError({ message: "--factory-image belongs to --target pixel10a" });
+  if (target === "Pixel10a" && found.values["factory-image"] === undefined) throw new UsageError({ message: "--target pixel10a needs --factory-image" });
+  if (found.values["listener-descriptor"] !== undefined && found.values["listener-apk"] === undefined) throw new UsageError({ message: "--listener-descriptor needs --listener-apk" });
+  if (found.values["listener-qualification"] !== undefined && found.values["listener-apk"] === undefined) throw new UsageError({ message: "--listener-qualification needs --listener-apk" });
+  if (found.values["listener-apk"] !== undefined && found.values["listener-descriptor"] === undefined && found.values["listener-qualification"] === undefined) {
+    throw new UsageError({ message: "--listener-apk needs --listener-descriptor" });
+  }
+  const voiceHost = found.values["listener-voice-host"];
+  const voiceHostHash = found.values["listener-voice-host-sha256"];
+  const models = found.values["listener-models"];
+  const modelsHash = found.values["listener-models-sha256"];
+  const speech = voiceHost !== undefined && voiceHostHash !== undefined && models !== undefined && modelsHash !== undefined
+    && /^[0-9a-f]{64}$/.test(voiceHostHash) && /^[0-9a-f]{64}$/.test(modelsHash)
+    ? { voiceHost: { file: voiceHost, sha256: voiceHostHash }, models: { file: models, sha256: modelsHash } }
+    : undefined;
+  if ([voiceHost, voiceHostHash, models, modelsHash].some((input) => input !== undefined)
+    && (speech === undefined || found.values["listener-apk"] === undefined))
+    throw new UsageError({ message: "Listener speech needs its APK, both reviewed files, and their SHA-256 digests" });
+  const named = found.repeated.patch ?? [];
+  const unknown = named.filter((name) => !Object.hasOwn(PATCHES, name));
+  if (unknown.length) throw new UsageError({ message: `--patch takes ${Object.keys(PATCHES).join(", ")}, not ${unknown.join(", ")}` });
+  if (new Set(named).size !== named.length) throw new UsageError({ message: "a --patch is given twice" });
+  const stage: Stage = {
+    target,
+    mode: found.switches.has("development") ? "Development" : "Production",
+    descriptorReviewed: found.values.descriptor !== undefined,
+    productComplete: productComplete(target),
+    listener: found.values["listener-apk"] !== undefined && found.values["listener-descriptor"] !== undefined,
+    qualified: found.values["listener-qualification"] !== undefined,
+    speechPinned: speech !== undefined,
+    patches: named.flatMap((name) => PATCHES[name]?.patch ?? []),
+    branding: false,
+  };
+  const problems = stageProblems(stage);
+  if (problems.length) throw new StageRefused({ problems, message: `Refusing the ${stage.target} ${stage.mode} stage: ${problems.join(", ")}` });
+  return { found, stage, apk, source, output, speech };
+}
+
+interface Launcher { readonly moduleName: string; readonly packageName: string }
+
+const launcherOf = (target: Target) => attempt(() => (json(PRODUCTS[target]) as { readonly launcher: Launcher }).launcher);
+const heirPermissions = { defaultPermissions: firstBootGrants, privilegedPermissions: heirPrivileged };
+
+/** The descriptor a stage installs: the reviewed one, or one described from a development APK, held to Heir's first-boot grants and privileges. */
+const launcherDescriptor = (found: Flags, stage: Stage, apk: string, apksigner: string) => Effect.gen(function* () {
+  const launcher = yield* launcherOf(stage.target);
+  const supplied = found.values.descriptor;
+  const descriptor = supplied === undefined
+    ? { ...(yield* createDevelopmentLauncherDescriptor({ identity: { brand: "heir", ...launcher }, apk, apksigner, development: true })), ...heirPermissions }
+    : yield* validateDescriptor(yield* attempt((): unknown => JSON.parse(readFileSync(supplied, "utf8"))));
+  const problems: string[] = [];
+  if (descriptor.packageName !== launcher.packageName || descriptor.moduleName !== launcher.moduleName) problems.push(`the descriptor is not Heir's launcher ${launcher.packageName} (${launcher.moduleName})`);
+  if (!grantsAdmitted([...(descriptor.defaultPermissions ?? [])])) problems.push(`its first-boot grants must be exactly ${JSON.stringify(firstBootGrants)}`);
+  if (!privilegedAdmitted([...(descriptor.privilegedPermissions ?? [])])) problems.push(`its privileged permissions must be exactly ${JSON.stringify(heirPrivileged)}`);
+  if (problems.length) return yield* new StageRefused({ problems, message: `Refusing the launcher descriptor: ${problems.join("; ")}` });
+  return { descriptor, launcher };
+});
+
+/** Writes Heir's Pixel production launcher descriptor for a reviewed APK and its release certificate, with Heir's first-boot grants and privileges. */
+const productionDescriptor = (argv: readonly string[]) => Effect.gen(function* () {
+  const found = yield* attempt(() => flags(argv, { valued: ["apk-sha256", "certificate-sha256", "output"] }));
+  const [apkSha256 = "", certificateSha256 = "", output = ""] = yield* attempt(() => required(found, "apk-sha256", "certificate-sha256", "output"));
+  const reviewed = yield* validateDescriptor({ schemaVersion: 1, brand: "heir", ...(yield* launcherOf("Pixel10a")), apkSha256, certificateSha256, ...heirPermissions });
+  yield* attempt(() => writeFileSync(output, `${JSON.stringify(reviewed, null, 2)}\n`, { flag: "wx", mode: 0o600 }));
+  return { descriptor: output, packageName: reviewed.packageName };
+});
+
+const pixelSource = (argv: readonly string[]) => attempt(() => {
+  const found = flags(argv, { valued: ["aosp-source", "factory-image"] });
+  const [sourceRoot = "", factory = ""] = required(found, "aosp-source", "factory-image");
+  return pixelSourceRequest({ sourceRoot, factory });
+});
+
+/** Verifies the complete source before admitting the secure camera overlay against that same inventory. */
+export const stageCameraSource = (
+  options: Parameters<typeof verifySource>[0],
+  files: { readonly inventory?: string; readonly contract?: string } = {},
+) => Effect.gen(function* () {
+  const checked = yield* (options.factory === undefined ? verifySource(options) : verifyDeviceSource(options));
+  if (checked.state.verdict !== "Match" || checked.problems.length > 0) {
+    return yield* new StageRefused({ problems: checked.problems, message: `The image source differs from its pinned inventory: ${checked.problems.join(", ")}` });
+  }
+  const reviewedOverrides = checked.state.lock.device.tag === "PhysicalDevice"
+    ? yield* attempt(() => pixelCameraOverrides({ state: checked.state, sourceRoot: options.sourceRoot }, files.inventory))
+    : [];
+  return yield* verifySecureCameraSource(options.sourceRoot, { ...(files.contract === undefined ? {} : { contract: files.contract }), reviewedOverrides });
+});
+
+const stage = (argv: readonly string[]) => Effect.gen(function* () {
+  const { found, stage, apk, source, output, speech } = yield* attempt(() => stageRequest(argv));
+  const aapt = found.values.aapt ?? "aapt";
+  const apksigner = found.values.apksigner ?? "apksigner";
+  const { descriptor, launcher } = yield* launcherDescriptor(found, stage, apk, apksigner);
+  const production = stage.mode === "Production" || listenerImage(stage);
+  const patches = yield* attempt(() => [...(stage.target === "Pixel10a" ? pixelImagePatches() : [soongNativePatch()]),
+    ...(found.repeated.patch ?? []).flatMap((name) => { const known = PATCHES[name]; return known === undefined ? [] : [patchReference(known.patch === "ProtectedPower" ? "power" : name, known.manifest, known.file)]; })]);
+  const factory = found.values["factory-image"];
+  const sourceOptions = yield* attempt(() => {
+    if (factory !== undefined) return pixelSourceRequest({ sourceRoot: source, factory, patches });
+    const file = place(SHARED_SOURCE_LOCK);
+    return { profile: { name: "cuttlefish", file, sha256: sha256File(file) }, sourceRoot: source, patches };
+  });
+  const camera = yield* stageCameraSource(sourceOptions);
+  const provisioning = launcherProvisioning(listenerImage(stage));
+  const scratch = yield* attempt(() => mkdtempSync(join(tmpdir(), "heir-aosp-")));
+  return yield* Effect.ensuring(Effect.gen(function* () {
+    const descriptorFile = join(scratch, "launcher.json");
+    yield* attempt(() => writeFileSync(descriptorFile, `${JSON.stringify(descriptor, null, 2)}\n`, { flag: "wx", mode: 0o600 }));
+    const staged = yield* stageLauncher({
+      descriptor: descriptorFile, apk, output, aapt, apksigner, development: !production,
+      nativeAbi: NATIVE_ABI[stage.target], nativeInstall: "soong", deferSoong: true, provisioning,
+    });
+    const launcherApk = join(output, "Launcher.apk");
+    const tree = yield* aaptManifestTree(launcherApk, { aapt });
+    const contribution = yield* prepareProductContribution((features) => Effect.gen(function* () {
+      if (stage.target === "Pixel10a") yield* attempt(() => stageStallionVerifiedBoot(source, features));
+      yield* writeLauncherPolicy(features, launcher.packageName, tree);
+      yield* requireClockProduct(features);
+      yield* writeSecureCameraOverlay(features, camera.source);
+      if (production) {
+        const hostValues = yield* attempt(() => readFileSync(place(CAPABILITY_VALUES), "utf8"));
+        yield* writeImageProvisioningOverlay(features, launcher.packageName, { mode: "StageProduction", hostValues, ...IMAGE_PROVISIONING });
+      }
+      const listenerApk = found.values["listener-apk"];
+      const listenerDescriptor = found.values["listener-descriptor"];
+      const qualification = found.values["listener-qualification"];
+      if (stage.listener && listenerApk !== undefined && listenerDescriptor !== undefined) yield* stageListener({
+        output: features, launcher: { apk: launcherApk, descriptor: descriptorFile }, apk: listenerApk,
+        descriptor: listenerDescriptor,
+        ...(speech === undefined ? {} : { speech }),
+        ...SENSE, policyCertificate: place(LISTENER_CERTIFICATE), sdkCommit: ((yield* attempt(() => json("../../eliza.lock.json"))) as { readonly commit: string }).commit,
+        source: sourceOptions, production, aapt, apksigner,
+        ...(qualification === undefined ? {} : { activation: provisioning, qualification: { file: qualification, sha256: yield* attempt(() => sha256File(qualification)) } }),
+      });
+    }));
+    const product = yield* composeProduct({
+      output, descriptor: place(PRODUCTS[stage.target]), source: sourceOptions,
+      purpose: production ? "Production" : "Development", provisioning, contribution, aapt,
+    });
+    const launcherPolicy = yield* refuseUnheldLauncher(output, launcherApk, source, aapt, launcher.packageName);
+    return { staged: staged.evidence, product, launcherPolicy, claims: "staging only: not an image build, a boot, an update or acceptance" };
+  }), Effect.sync(() => rmSync(scratch, { recursive: true, force: true })));
+});
+
+const mountOwners = new Map([
+  ["system", "vbmeta_system"], ["system_dlkm", "vbmeta_system"], ["system_ext", "vbmeta_system"], ["product", "vbmeta_system"],
+  ["vendor", "vbmeta_vendor"], ["vendor_dlkm", "vbmeta"], ["boot", "boot"], ["init_boot", "init_boot"],
+]);
+
+/** Stages the AVB board inputs and retains all non-AVB flags from the verified vendor and recovery mount tables. */
+export function stageStallionVerifiedBoot(sourceRoot: string, features: string) {
+  const output = join(features, "verified-boot");
+  cpSync(fileURLToPath(new URL("../aosp/signing/stallion", import.meta.url)), output, { recursive: true, errorOnExist: true, force: false });
+  appendFileSync(join(features, "product.mk"), "PRODUCT_ALLOWED_ANDROIDMK_FILES += vendor/heiros/brand/image-features/verified-boot/Android.mk\n");
+  const vendor = join(sourceRoot, "vendor/google_devices/stallion/proprietary");
+  const files = ["vendor/etc/fstab.zuma", "vendor/etc/fstab.zumapro", "vendor_ramdisk/system/etc/fstab.zuma",
+    "vendor_ramdisk/system/etc/fstab.zumapro", "recovery/system/etc/recovery.fstab"];
+  for (const source of files) {
+    const seen = new Set<string>();
+    const table = readFileSync(join(vendor, source), "utf8").split("\n").map((line) => {
+      const block = /^\s*([^#\s]+)\s/.exec(line)?.[1];
+      if (block === undefined) return line;
+      const part = basename(block);
+      const owner = mountOwners.get(part);
+      if (owner === undefined) return line;
+      if (!/,avb=vbmeta(?=,|\s|$)/.test(line)) throw new Error(`Unexpected AVB mount flags for ${block} in ${source}`);
+      seen.add(part);
+      return line.replace(/,avb=vbmeta(?=,|\s|$)/, `,avb=${owner}`);
+    });
+    if (seen.size !== mountOwners.size) throw new Error(`Incomplete AVB mount table in ${source}`);
+    const target = join(output, source);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, table.join("\n"), { flag: "wx" });
+  }
+}
+
+/** Names the launcher Android's default dialer and SMS app, which Android gives a role only while no app holds it, as on a freshly flashed phone. */
+export function writeTelephonyDefaults(output: string, packageName: string): string {
+  const config = "telephony-defaults/overlay/frameworks/base/core/res/res/values/config.xml";
+  mkdirSync(dirname(join(output, config)), { recursive: true });
+  writeFileSync(join(output, config), [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    "<resources>",
+    `    <string name="config_defaultDialer" translatable="false">${packageName}</string>`,
+    `    <string name="config_defaultSms" translatable="false">${packageName}</string>`,
+    "</resources>",
+    "",
+  ].join("\n"), { flag: "wx" });
+  appendFileSync(join(output, "product.mk"),
+    "\nheir_telephony_defaults_dir := $(patsubst %/,%,$(dir $(lastword $(filter %/product.mk,$(MAKEFILE_LIST)))))/telephony-defaults\nPRODUCT_PACKAGE_OVERLAYS += $(heir_telephony_defaults_dir)/overlay\n");
+  return config;
+}
+
+const CORE_PROVISIONING_CONFIG = "core-provisioning/overlay/frameworks/base/core/res/res/values/config.xml";
+
+/** Writes a headless Heir Core's framework defaults for the assistant and its own Autofill service, so Launcher3 keeps Home (spec/app/image/index.md). */
+function writeHeadlessCoreProvisioning(output: string, packageName: string, autofillService: string): void {
+  mkdirSync(dirname(join(output, CORE_PROVISIONING_CONFIG)), { recursive: true });
+  writeFileSync(join(output, CORE_PROVISIONING_CONFIG), [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    "<resources>",
+    `    <string name="config_defaultAssistant" translatable="false">${packageName}</string>`,
+    `    <string name="config_defaultAutofillService" translatable="false">${packageName}/${autofillService}</string>`,
+    "</resources>",
+    "",
+  ].join("\n"), { flag: "wx" });
+  appendFileSync(join(output, "product.mk"),
+    "\nheir_core_provisioning_dir := $(patsubst %/,%,$(dir $(lastword $(filter %/product.mk,$(MAKEFILE_LIST)))))/core-provisioning\nPRODUCT_PACKAGE_OVERLAYS += $(heir_core_provisioning_dir)/overlay\n");
+}
+
+const coreShapeOf = (manifestTree: string): CoreShape => manifestTree.includes("android.intent.category.HOME") ? "HomeCore" : "HeadlessCore";
+
+/** What every stage provisions for Heir's launcher: Home, the assistant (the Sense listener's entry on a listener image, Heir's voice interaction otherwise), Autofill, all-files access, the phone and messages handlers, and a lock screen left to the system. */
+const launcherProvisioning = (listener: boolean) => ({
+  assistant: listener ? { tag: "ListenerAssistant" as const, power: true } : { tag: "LauncherAssistant" as const },
+  requires: { autofill: true, allFilesAccess: true },
+  telephonyRoles: true,
+  lockScreen: "SystemOwnsLockScreen" as const,
+});
+
+/** Writes, beside a staged launcher, the image feature, its notification, Do Not Disturb and power-save access, and Android's default dialer and SMS app; both staging commands call it. */
+const writeLauncherPolicy = (features: string, packageName: string, tree: string) => Effect.gen(function* () {
+  yield* writeImageCapability(features, packageName);
+  yield* writeLauncherAccess(features, packageName, tree, { listener: `${packageName}.HeirNotificationListener`, dndAccess: true, powerSaveExempt: true });
+  yield* attempt(() => writeTelephonyDefaults(features, packageName));
+});
+
+const IMAGE_SDK = 36;
+const SETTINGS_PROVIDER = "system/priv-app/SettingsProvider/SettingsProvider.apk";
+const LOCATION_MODE = "integer/def_location_mode";
+
+/** Eliza's check of a staged launcher with Heir's policy, every access a Heir image gives and installing other apps left to the owner, and Heir's own allow-list and first-boot grants (spec/app/image/index.md). */
+const heirLauncherHoldings = (options: { readonly staged: string; readonly apk: string; readonly aospSource: string; readonly aapt: string; readonly packageName: string; readonly core: CoreShape }) => Effect.gen(function* () {
+  const { core, ...launcher } = options;
+  const holdings = yield* launcherHoldings({ ...launcher, imageSdk: IMAGE_SDK, policy: { ownersChoices: [...ownersChoices], required: [...coreAccess(core)] } });
+  const heirs = launcherProblems({ held: holdings.problems.length === 0, allowList: [...holdings.allowList], grants: [...holdings.grants] }).filter((problem) => problem !== "HoldingRefused");
+  return { ...holdings, problems: [...holdings.problems, ...heirs] };
+});
+
+/** What the built product gives Heir: eliza's check of the launcher's install and framework defaults after every overlay, and location on by default. */
+const builtLauncherProblems = (options: { readonly out: string; readonly apk: string; readonly aapt2: string; readonly launcher: Launcher; readonly core: CoreShape }) => Effect.gen(function* () {
+  const { out, apk, aapt2, launcher, core } = options;
+  const built = yield* builtLauncher({ out, apk, aapt2, moduleName: launcher.moduleName, packageName: launcher.packageName, required: [...coreAccess(core)] });
+  const settings = yield* appliedResources({ out, aapt2, target: "com.android.providers.settings", base: SETTINGS_PROVIDER, resources: [LOCATION_MODE] });
+  const location = settings.applied[LOCATION_MODE];
+  const mode = location?.layers.at(-1)?.value ?? location?.base;
+  const said = (problem: (typeof built.problems)[number]) => {
+    switch (problem.tag) {
+      case "LauncherNotInstalled": return `the built product has not the staged launcher at /product/priv-app/${launcher.moduleName}`;
+      case "OverlayOrderUnread": return `the built product orders its overlays by ${built.unread.join(", ")}, which the check does not read`;
+      case "DefaultLost": {
+        const lost = built.defaults.find((entry) => entry.held === problem.held);
+        return `the built product's ${lost?.resource ?? problem.held} is "${lost?.value ?? ""}" from ${lost?.from ?? "nowhere"}, not Heir`;
+      }
+    }
+  };
+  return [...built.problems.map(said), ...(mode === "3" ? [] : [`SettingsProvider def_location_mode is ${mode ?? "unread"}, not 3 (on)`])];
+});
+
+/** Refuses a stage whose launcher would not be a privileged product app holding everything it asks for. */
+const refuseUnheldLauncher = (staged: string, apk: string, aospSource: string, aapt: string, packageName: string, core: CoreShape = "HomeCore") => Effect.gen(function* () {
+  const report = yield* heirLauncherHoldings({ staged, apk, aospSource, aapt, packageName, core });
+  if (report.problems.length) return yield* new StageRefused({ problems: report.problems, message: `Refusing the staged launcher: ${report.problems.join(", ")}` });
+  return report;
+});
+
+const launcherCheck = (argv: readonly string[]) => Effect.gen(function* () {
+  const found = yield* attempt(() => flags(argv, { valued: ["staged", "apk", "aosp-source", "out", "aapt", "aapt2"] }));
+  const [staged = "", apk = "", aospSource = ""] = yield* attempt(() => required(found, "staged", "apk", "aosp-source"));
+  const launcher = yield* launcherOf("Pixel10a");
+  const aapt = found.values.aapt ?? "aapt";
+  const core = existsSync(join(staged, SUITE_LAUNCHER_POLICY_DIR, CORE_PROVISIONING_CONFIG)) ? coreShapeOf(yield* aaptManifestTree(apk, { aapt })) : "HomeCore";
+  const report = yield* heirLauncherHoldings({ staged, apk, aospSource, aapt, packageName: launcher.packageName, core });
+  const out = found.values.out;
+  const built = out === undefined ? [] : yield* builtLauncherProblems({ out, apk, aapt2: found.values.aapt2 ?? "aapt2", launcher, core });
+  const problems = [...report.problems, ...built];
+  if (problems.length) return yield* new StageRefused({ problems, message: `The launcher would not hold everything it asks for: ${problems.join("; ")}` });
+  return { ...report, built: out !== undefined, claims: "staging and build-tree evidence only: not a boot, roles granted on a device or acceptance" };
+});
+
+/** The operator's arguments, with Heir's channel and the stallion stock source lock where the command reads one and none was given. */
+export function otaArguments(argv: readonly string[]): string[] {
+  const command = OTA_COMMANDS[argv[0] ?? ""];
+  const args = [...argv];
+  if (command === undefined) return args;
+  if (readsChannel(command) && !args.includes("--channel")) args.push("--channel", place(CHANNEL));
+  if (readsSourceLock(command) && !args.includes("--source-lock")) args.push("--source-lock", place(STOCK_SOURCE_LOCK));
+  return args;
+}
+
+const ota = (argv: readonly string[]) => Effect.gen(function* () {
+  if (argv.includes("--channel") || argv.includes("--source-lock")) {
+    return yield* new UsageError({ message: "--channel and --source-lock are pinned by Heir and cannot be overridden" });
+  }
+  const channel = (yield* attempt(() => json(CHANNEL))) as { readonly channel: string; readonly product: string; readonly device: string; readonly downgradeAllowed: boolean };
+  if (!channelIsHeirs({ name: channel.channel, product: channel.product, device: channel.device, downgradeAllowed: channel.downgradeAllowed }))
+    return yield* new UsageError({ message: `${CHANNEL} is not Heir's channel ${JSON.stringify(heirChannel)}` });
+  return yield* otaMain(otaArguments(argv));
+});
+
+const verify = (argv: readonly string[]) => Effect.gen(function* () {
+  const found = yield* attempt(() => flags(argv, { valued: ["target", "serial", "user", "expected", "adb", "out"] }));
+  const [target = "", serial = "", user = "", expectedFile = ""] = yield* attempt(() => required(found, "target", "serial", "user", "expected"));
+  if (target !== "pixel10a" && target !== "cuttlefish") return yield* new UsageError({ message: "--target must be pixel10a or cuttlefish" });
+  const expected = yield* attempt((): unknown => JSON.parse(readFileSync(expectedFile, "utf8")));
+  const report = yield* verifyImage({ target, serial, user, expected, ...(found.values.adb === undefined ? {} : { adb: found.values.adb }) });
+  const out = found.values.out;
+  if (out !== undefined) yield* attempt(() => writeFileSync(out, `${JSON.stringify(report, null, 2)}\n`, { flag: "wx", mode: 0o600 }));
+  return report;
+});
+
+function requestOf(argv: readonly string[], switches: readonly string[], reserved: readonly string[]) {
+  const found = flags(argv, { valued: ["request"], switches });
+  const [file = ""] = required(found, "request");
+  const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new UsageError({ message: `${file} must hold a JSON object` });
+  }
+  const request = parsed as Readonly<Record<string, unknown>>;
+  const overridden = reserved.filter((key) => Object.hasOwn(request, key));
+  if (overridden.length > 0) {
+    throw new UsageError({ message: `${file} must not set Heir-pinned field(s): ${overridden.join(", ")}` });
+  }
+  return { request, switches: found.switches };
+}
+
+const sign = (argv: readonly string[]) => Effect.gen(function* () {
+  const signer = yield* attempt(() => json(RELEASE_SIGNER));
+  if (!signerRecordAdmitted({ rotation: typeof signer === "object" && signer !== null && Object.hasOwn(signer, "apkSigningRotation") }))
+    return yield* new UsageError({ message: `${RELEASE_SIGNER} still has apkSigningRotation; Heir signs with one key. Delete the apkSigningRotation object.` });
+  const sources = keyManifest.keys.flatMap((key) => (key.apkSources ?? []).map((source) => ({ ...source, role: key.name })));
+  const apkSourceCertificateSha256 = Object.fromEntries(sources.map((entry) => [entry.source, entry.certificateSha256]));
+  const heir = { descriptor: place(RELEASE), product: place(PRODUCTS.Pixel10a), channel: place(CHANNEL), keyManifest: place(KEY_MANIFEST), apkSourceCertificateSha256 };
+  const { request, switches } = yield* attempt(() => requestOf(argv, ["dry-run"], Object.keys(heir)));
+  const options = yield* signReleaseRequest({ ...request, ...heir }, switches.has("dry-run"));
+  const remapped = sources.find(({ source, role }) => Object.hasOwn(options.keyMap, source) && options.keyMap[source] !== role);
+  if (remapped) return yield* new UsageError({ message: `Pixel APK source ${remapped.source} must use its enrolled ${remapped.role} identity` });
+  return yield* signRelease(options);
+});
+
+const record = (argv: readonly string[]) => Effect.gen(function* () {
+  const { request } = yield* attempt(() => requestOf(argv, [], ["channel"]));
+  return yield* writeReleaseRecord({ ...request, channel: place(CHANNEL) });
+});
+
+const keys = (argv: readonly string[]) => Effect.gen(function* () {
+  const [command, ...rest] = argv;
+  switch (command) {
+    case "generate": {
+      const options = yield* Effect.mapError(parseArgs(rest.includes("--manifest") ? rest : [...rest, "--manifest", place(KEY_MANIFEST)]), (failure) => new UsageError({ message: failure.reason }));
+      return yield* generate(options);
+    }
+    case "decrypt": {
+      const found = yield* attempt(() => flags(rest, { valued: ["input", "output", "passphrase-file", "only"] }));
+      const [input = "", output = "", passphraseFile = ""] = yield* attempt(() => required(found, "input", "output", "passphrase-file"));
+      return yield* decrypt({ input, output, passphraseFile, ...(found.values.only === undefined ? {} : { only: found.values.only }) });
+    }
+    default:
+      return yield* new UsageError({ message: `keys takes generate or decrypt, not ${command ?? "nothing"}` });
+  }
+});
+
+const enroll = (argv: readonly string[]) => Effect.gen(function* () {
+  const found = yield* attempt(() => flags(argv, { valued: ["checkout", "certificate", "product-makefile-sha256", "receipt", "purpose"], switches: ["execute"] }));
+  const [checkout = "", certificate = "", productMakefileSha256 = "", receipt = ""] = yield* attempt(() => required(found, "checkout", "certificate", "product-makefile-sha256", "receipt"));
+  if (found.values.purpose !== undefined && found.values.purpose !== "qualification") return yield* new UsageError({ message: "--purpose accepts qualification" });
+  const reviewed = yield* attempt(() => found.values.purpose === "qualification" ? reviewedPixelQualification(app) : reviewedPixelEnrollment(app));
+  if (productMakefileSha256 !== reviewed.productMakefileSha256) {
+    return yield* new UsageError({ message: "The Pixel enrollment applies to a different staged product makefile" });
+  }
+  const channel = { manifestUrl: reviewed.manifestUrl, hosts: reviewed.hosts, product: Os.pinned.product,
+    device: Os.pinned.device, otaCertificateSha256: reviewed.certificateSha256 };
+  return yield* enrollUpdater({ checkout, descriptor: place(PRODUCTS.Pixel10a), channel, certificate, productMakefileSha256, receipt, execute: found.switches.has("execute") });
+});
+
+const GATES: Readonly<Record<string, Os.Gate>> = {
+  "signed-image": "SignedImage", "channel": "ChannelGate", "trust": "Trust", "selinux": "Selinux", "engine": "Engine",
+  "physical-recovery": "PhysicalRecovery", "cache-retention": "CacheRetention", "candidate-recovery": "CandidateRecovery",
+};
+const DRILLS: Readonly<Record<string, Os.Drill>> = {
+  "signed-update": "SignedUpdate", "interrupted-update": "InterruptedUpdate", "compatible-rollback": "CompatibleRollback", "stock-recovery": "StockRecovery",
+};
+
+/** Binds the public updater profile to the actual product channel and enrolled signing identities. */
+function enrolledProfile(root: string = app): Os.Profile {
+  const channel = Schema.decodeUnknownSync(Schema.Struct({ product: Schema.String, device: Schema.String,
+    otaCertificateSha256: Schema.String, avbPublicKeySha256: Schema.String, downgradeAllowed: Schema.Boolean,
+  }))(JSON.parse(readFileSync(join(root, CHANNEL), "utf8")));
+  return { ...Os.pinned, product: channel.product, device: channel.device, certificate: channel.otaCertificateSha256,
+    avb: channel.avbPublicKeySha256, downgrade: channel.downgradeAllowed };
+}
+
+function parseBuildDate(raw: unknown, file: string): number {
+  const value = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new UsageError({ message: `Invalid build.dateUtc in ${file}: expected a positive integer epoch timestamp` });
+  }
+  return value;
+}
+
+function parseOtaWipe(raw: unknown): boolean {
+  if (raw === undefined || raw === "") return false;
+  if (typeof raw !== "string") return true;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "no" || normalized === "false" || normalized === "0") return false;
+  return true;
+}
+
+/** A signed release record as the OS spec reads it, or the stock image. */
+function imageRecord(file: string): Os.ImageRecord {
+  if (file === "stock") return Os.stock;
+  const record = JSON.parse(readFileSync(file, "utf8")) as {
+    readonly build: { readonly dateUtc: string | number }; readonly product: string; readonly device: string;
+    readonly certificates: { readonly releasekey: string }; readonly verifiedBoot: { readonly publicKeySha256: string };
+    readonly payload?: { readonly metadata?: Readonly<Record<string, string>> };
+  };
+  return {
+    build: parseBuildDate(record.build.dateUtc, file), product: record.product, device: record.device, certificate: record.certificates.releasekey,
+    avb: record.verifiedBoot.publicKeySha256, wipe: parseOtaWipe(record.payload?.metadata?.["ota-wipe"]),
+  };
+}
+
+const REVIEWED_ENROLLMENT = "aosp/pixel10a-enrollment.json";
+const REVIEWED_QUALIFICATION = "aosp/pixel10a-qualification.json";
+const reviewDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const reviewFile = Schema.Struct({
+  file: Schema.String.check(Schema.isPattern(/^aosp\/release-evidence\/[A-Za-z0-9][A-Za-z0-9_.-]*\.json$/)),
+  sha256: reviewDigest,
+});
+const executionId = Schema.String.check(Schema.isPattern(/^[1-9][0-9]{0,24}$/));
+const approvalFields = {
+  schema: Schema.Literal(1), ledger: reviewFile, knownGood: reviewFile, manifest: reviewFile,
+  sourceLockSha256: reviewDigest, productMakefileSha256: reviewDigest,
+  publication: Schema.Struct({ run: executionId, attempt: executionId, commit: Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/)) }),
+  evidence: Schema.Record(Schema.String, reviewFile),
+};
+const readEnrollmentApproval = Schema.decodeUnknownSync(Schema.Struct(approvalFields), { onExcessProperty: "error" });
+const readQualificationApproval = Schema.decodeUnknownSync(Schema.Struct({
+  ...approvalFields, manifestUrl: Schema.String, publishedRelease: Schema.optionalKey(reviewFile),
+}), { onExcessProperty: "error" });
+const readDrillEvidence = Schema.decodeUnknownSync(Schema.Struct({
+  schema: Schema.Literal(1), drill: Schema.String, result: Schema.Literal("passed"),
+}));
+const readReleaseIdentity = Schema.decodeUnknownSync(Schema.Struct({
+  build: Schema.Struct({ fingerprint: Schema.String }), artifacts: Schema.Struct({ ota: Schema.Struct({ sha256: reviewDigest }) }),
+}));
+
+function privateQualificationManifest(value: string): string {
+  const url = URL.parse(value);
+  if (url === null || url.href !== value || url.protocol !== "https:" || url.port !== "" || url.username !== "" || url.password !== ""
+    || url.search !== "" || url.hash !== "" || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/.test(url.hostname)
+    || Os.pinned.hosts.split(" ").some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`))
+    || /(?:^|\.)(?:github\.com|githubusercontent\.com|github\.io|githubassets\.com)$/.test(url.hostname)
+    || !/^\/(?:[A-Za-z0-9][A-Za-z0-9._-]*\/)*[A-Za-z0-9][A-Za-z0-9._-]*\.json$/.test(url.pathname)) {
+    throw new UsageError({ message: "The Pixel qualification needs a reviewed private HTTPS JSON manifest without credentials" });
+  }
+  return value;
+}
+
+const publicProductionFingerprint = (value: string) =>
+  /^Heir\/heir_stallion_phone\/stallion:17\/\S+:user\/release-keys$/.test(value) && !value.includes("/heir.qual.");
+
+function reviewedPixelRelease(root: string, purpose: "fleet" | "qualification") {
+  const approvedFile = join(root, purpose === "qualification" ? REVIEWED_QUALIFICATION : REVIEWED_ENROLLMENT);
+  const bytes = readFileSync(approvedFile);
+  const raw: unknown = JSON.parse(bytes.toString("utf8"));
+  const qualification = purpose === "qualification" ? readQualificationApproval(raw) : undefined;
+  const approval = qualification ?? readEnrollmentApproval(raw);
+  const profile = enrolledProfile(root);
+  if (!Os.isPinned(profile)) throw new UsageError({ message: "The configured Pixel product/channel signing identities differ from the production OS profile" });
+  const manifestUrl = qualification === undefined ? profile.manifest : privateQualificationManifest(qualification.manifestUrl);
+  const hosts = qualification === undefined ? profile.hosts.split(" ") : [new URL(manifestUrl).hostname];
+  const evidenceNames = Object.keys(approval.evidence);
+  const requiredEvidence = qualification === undefined ? [...Object.keys(GATES), ...Object.keys(DRILLS)] : Object.keys(DRILLS);
+  if (evidenceNames.length !== requiredEvidence.length || !requiredEvidence.every((name) => Object.hasOwn(approval.evidence, name))) {
+    throw new UsageError({ message: qualification === undefined ? "The Pixel enrollment must link each gate and every physical drill to reviewed evidence"
+      : "The private Pixel qualification must link all four physical drills to reviewed evidence" });
+  }
+  const reviewed = (reference: typeof approval.ledger) => {
+    const file = join(root, reference.file);
+    if (sha256File(file) !== reference.sha256) throw new UsageError({ message: `The reviewed enrollment file changed: ${reference.file}` });
+    return file;
+  };
+  const ledgerFile = reviewed(approval.ledger);
+  const releaseFile = reviewed(approval.knownGood);
+  const manifestFile = reviewed(approval.manifest);
+  const load = (file: string): unknown => JSON.parse(readFileSync(file, "utf8"));
+  for (const [name, reference] of Object.entries(approval.evidence)) {
+    const evidence = load(reviewed(reference));
+    if (qualification === undefined) Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(evidence);
+    else if (readDrillEvidence(evidence).drill !== name) {
+      throw new UsageError({ message: `The reviewed private qualification evidence does not name the ${name} drill` });
+    }
+  }
+  const { taken } = Schema.decodeUnknownSync(Schema.Struct({ taken: Schema.Array(Schema.Unknown) }))(load(ledgerFile));
+  let state = Os.initial;
+  for (const input of taken) {
+    const event = Os.parseEvent(input);
+    if (event === undefined || !Os.enabled(state, event)) throw new UsageError({ message: "The reviewed OS enrollment ledger cannot be replayed" });
+    if (qualification !== undefined && event.type === "enable") {
+      throw new UsageError({ message: "The private qualification ledger must keep the updater disabled while the four drills are run" });
+    }
+    state = Os.step(state, event);
+  }
+  const baseline = imageRecord(releaseFile);
+  const release = readReleaseIdentity(load(releaseFile));
+  const channel = Schema.decodeUnknownSync(Schema.Struct({
+    recovery: Schema.Struct({ knownGoodRelease: Schema.Struct({ buildFingerprint: Schema.String, otaSha256: reviewDigest, recordFile: Schema.String }) }),
+    drills: Schema.Record(Schema.String, Schema.Literal("passed")),
+  }))(load(join(root, CHANNEL)));
+  const manifest = Schema.decodeUnknownSync(Schema.Struct({
+    schema: Schema.Literal(1), product: Schema.String, device: Schema.String, url: Schema.String,
+    buildFingerprint: Schema.String, buildTimestamp: Schema.Number, sizeBytes: Schema.Number, sha256: reviewDigest,
+  }))(load(manifestFile));
+  const knownGood = channel.recovery.knownGoodRelease;
+  if (!publicProductionFingerprint(release.build.fingerprint) || knownGood.buildFingerprint !== release.build.fingerprint
+    || knownGood.otaSha256 !== release.artifacts.ota.sha256 || knownGood.recordFile !== approval.knownGood.file
+    || Object.keys(channel.drills).sort().join() !== Object.keys(Os.initial.drills).sort().join()) {
+    throw new UsageError({ message: "The channel does not name the reviewed known-good production image with every drill passed" });
+  }
+  const asset = manifest.url.split("/").at(-1) ?? "";
+  if (manifest.product !== Os.pinned.product || manifest.device !== Os.pinned.device || !osKept(manifest.url, asset, Os.stableOsChannelTag)
+    || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.zip$/.test(asset) || !Number.isSafeInteger(manifest.sizeBytes) || manifest.sizeBytes <= 0 || manifest.sizeBytes > Os.maxOsBytes
+    || !Number.isSafeInteger(manifest.buildTimestamp) || manifest.buildTimestamp <= 0 || !publicProductionFingerprint(manifest.buildFingerprint)) {
+    throw new UsageError({ message: "The reviewed OS publication does not name a production OTA of Heir's channel" });
+  }
+  if (qualification !== undefined) {
+    if (!Os.qualifiedForPrivateQualification(state, baseline, manifest.buildTimestamp)) {
+      throw new UsageError({ message: "The replayed private qualification does not show four disabled-device drills and an applied public release" });
+    }
+    const publishesBaseline = manifest.buildTimestamp === baseline.build;
+    const appliedEvidence = qualification.publishedRelease;
+    if (publishesBaseline && (release.build.fingerprint !== manifest.buildFingerprint || release.artifacts.ota.sha256 !== manifest.sha256)) {
+      throw new UsageError({ message: "The public baseline publication differs from the retained known-good record" });
+    }
+    const publishedFile = appliedEvidence === undefined ? (publishesBaseline ? releaseFile : undefined) : reviewed(appliedEvidence);
+    if (publishedFile === undefined) throw new UsageError({ message: "The newer public release needs a reviewed applied release record" });
+    const published = readReleaseIdentity(load(publishedFile));
+    const applied = imageRecord(publishedFile);
+    if (published.build.fingerprint !== manifest.buildFingerprint || published.artifacts.ota.sha256 !== manifest.sha256
+      || applied.build !== manifest.buildTimestamp || applied.product !== Os.pinned.product || applied.device !== Os.pinned.device
+      || applied.certificate !== Os.pinned.certificate || applied.avb !== Os.pinned.avb || applied.wipe) {
+      throw new UsageError({ message: "The applied release record differs from the reviewed public production publication" });
+    }
+  } else if (!Os.qualifiedForEnrollment(state, baseline, manifest.buildTimestamp)) {
+    throw new UsageError({ message: "The replayed enrollment does not qualify the known-good image and the OTA applied during qualification" });
+  }
+  const sourceLock = Schema.decodeUnknownSync(Schema.Struct({ sourceLock: Schema.Struct({ sha256: reviewDigest }) }))(load(join(root, RELEASE)));
+  if (sourceLock.sourceLock.sha256 !== approval.sourceLockSha256) throw new UsageError({ message: "The Pixel enrollment applies to a different source lock" });
+  return {
+    qualificationSha256: createHash("sha256").update(bytes).digest("hex"), productMakefileSha256: approval.productMakefileSha256,
+    manifestFile, manifestUrl, hosts, certificateSha256: profile.certificate,
+    publishRun: approval.publication.run, publishAttempt: approval.publication.attempt, publishCommit: approval.publication.commit,
+  };
+}
+
+/** Replays the full reviewed fleet enrollment ledger and its evidence. */
+export const reviewedPixelEnrollment = (root: string) => reviewedPixelRelease(root, "fleet");
+/** Replays the disabled-device drills and their reviewed private qualification approval. */
+export const reviewedPixelQualification = (root: string) => reviewedPixelRelease(root, "qualification");
+
+const enrollmentCheck = (argv: readonly string[]) => attempt(() => {
+  flags(argv, { valued: [] });
+  return reviewedPixelEnrollment(app);
+});
+
+const qualificationCheck = (argv: readonly string[]) => attempt(() => {
+  flags(argv, { valued: [] });
+  return reviewedPixelQualification(app);
+});
+
+/** The OS event a command line names, read before the ledger is opened. */
+function osEvent(argv: readonly string[]): Os.Event {
+  const [name = "", ...rest] = argv;
+  switch (name) {
+    case "stage": return { type: "stage", profile: enrolledProfile() };
+    case "enable": case "interrupt": case "resume": case "finish": return { type: name };
+    case "start": return { type: "startApply" };
+    case "retain-known-good": return { type: "retainKnownGood" };
+    case "pass": {
+      const gate = GATES[required(flags(rest, { valued: ["gate"] }), "gate")[0] ?? ""];
+      if (gate === undefined) throw new UsageError({ message: `--gate takes ${Object.keys(GATES).join(", ")}` });
+      return { type: "pass", gate };
+    }
+    case "check": {
+      const [from = "", to = ""] = required(flags(rest, { valued: ["from", "to"] }), "from", "to");
+      return { type: "check", base: imageRecord(from), goal: imageRecord(to) };
+    }
+    case "fallback": {
+      const found = flags(rest, { valued: ["to", "image"] });
+      const [to = ""] = required(found, "to");
+      if (to !== "stock" && to !== "known-good") throw new UsageError({ message: "--to takes stock or known-good" });
+      const image = found.values.image;
+      if ((to === "stock") !== (image !== undefined)) throw new UsageError({ message: "--image names the stock factory image, and only for --to stock" });
+      return { type: "fallback", toStock: to === "stock", image: image === undefined ? "" : sha256File(image) };
+    }
+    case "drill": {
+      const found = flags(rest, { valued: ["drill"], switches: ["passed", "failed"] });
+      const drill = DRILLS[required(found, "drill")[0] ?? ""];
+      if (drill === undefined) throw new UsageError({ message: `--drill takes ${Object.keys(DRILLS).join(", ")}` });
+      if (found.switches.has("passed") === found.switches.has("failed")) throw new UsageError({ message: "say --passed or --failed" });
+      return { type: "recordDrill", drill, passed: found.switches.has("passed") };
+    }
+    default: throw new UsageError({ message: `os takes stage, pass, enable, check, start, interrupt, resume, finish, retain-known-good, fallback or drill, not ${name || "nothing"}` });
+  }
+}
+
+/** The release owner's record of the image's updater, its gates, the updates applied by hand and the drills, each step held to the OS spec. */
+const os = (argv: readonly string[]) => Effect.gen(function* () {
+  const [flag, file, ...rest] = argv;
+  if (flag !== "--ledger" || file === undefined) return yield* new UsageError({ message: "os needs --ledger FILE first" });
+  const event = yield* attempt(() => osEvent(rest));
+  return yield* attempt(() => ledger<Os.Os, Os.Event>(Os, file).take(event));
+});
+
+/** One app descriptor in `apps/app/android/suite/apps.json`. */
+export interface SuiteAppEntry {
+  readonly id: string;
+  readonly view: string | null;
+  readonly surface: "overlay" | "app";
+  readonly applicationId: string;
+  readonly label: string;
+  readonly defaultRoles: readonly string[];
+  readonly permissions: readonly string[];
+  readonly allowedAgentRoutePrefixes: readonly string[];
+  readonly allowedCloudRoutePrefixes: readonly string[];
+  readonly allowedSecureStoreSlots: readonly string[];
+  readonly assetsProfile: "core" | "thin" | "ocr";
+  readonly imageOnly: boolean;
+  readonly taskAffinity: string;
+}
+
+/** Parsed schema v1 multi-APK suite registry. */
+export interface SuiteRegistry {
+  readonly schemaVersion: 1;
+  readonly corePackage: string;
+  readonly ipcPermission: string;
+  readonly apps: readonly SuiteAppEntry[];
+}
+
+/** Selection of optional AOSP platform modules wired into a suite stage. */
+export interface SuiteModuleSelection {
+  readonly launcher3: boolean;
+  readonly controlBridge: boolean;
+  readonly sandboxedPlay: boolean;
+  readonly themes: boolean;
+  readonly nativeSuite?: boolean;
+}
+
+interface SuiteModuleStatus {
+  readonly enabled: boolean;
+  readonly present: boolean;
+  readonly makefile: string | null;
+  readonly makefileSha256: string | null;
+  readonly blueprint: string | null;
+}
+
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isStringArray = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+const walkFiles = (directory: string): string[] => {
+  if (!existsSync(directory)) return [];
+  const files: string[] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const full = join(directory, entry.name);
+    if (entry.isDirectory()) files.push(...walkFiles(full));
+    else if (entry.isFile()) files.push(full);
+  }
+  return files;
+};
+
+/** Parses and validates `apps/app/android/suite/apps.json` into a typed registry. */
+export function parseSuiteRegistry(raw: unknown): { readonly registry?: SuiteRegistry; readonly problems: readonly string[] } {
+  const problems: string[] = [];
+  if (!isRecord(raw)) return { problems: ["suite registry must be a JSON object"] };
+  if (raw.schemaVersion !== 1) problems.push("suite registry schemaVersion must be 1");
+  const corePackage = typeof raw.corePackage === "string" ? raw.corePackage : "";
+  const ipcPermission = typeof raw.ipcPermission === "string" ? raw.ipcPermission : "";
+  if (corePackage !== "es.heir.phone") problems.push(`corePackage must be es.heir.phone, got ${JSON.stringify(raw.corePackage)}`);
+  if (ipcPermission !== "es.heir.phone.permission.AGENT_IPC") problems.push(`ipcPermission must be es.heir.phone.permission.AGENT_IPC, got ${JSON.stringify(raw.ipcPermission)}`);
+  if (!Array.isArray(raw.apps) || raw.apps.length === 0) {
+    problems.push("suite registry apps must be a non-empty array");
+    return { problems };
+  }
+  const seenIds = new Set<string>();
+  const seenPackages = new Set<string>();
+  const parsedApps: SuiteAppEntry[] = [];
+  for (const [index, candidate] of raw.apps.entries()) {
+    if (!isRecord(candidate)) {
+      problems.push(`apps[${index}] must be an object`);
+      continue;
+    }
+    const id = typeof candidate.id === "string" ? candidate.id : "";
+    const label = typeof candidate.label === "string" ? candidate.label : "";
+    const applicationId = typeof candidate.applicationId === "string" ? candidate.applicationId : "";
+    const taskAffinity = typeof candidate.taskAffinity === "string" ? candidate.taskAffinity : "";
+    const surface = candidate.surface === "overlay" || candidate.surface === "app" ? candidate.surface : undefined;
+    const assetsProfile = candidate.assetsProfile === "core" || candidate.assetsProfile === "thin" || candidate.assetsProfile === "ocr" ? candidate.assetsProfile : undefined;
+    const view = candidate.view === null || typeof candidate.view === "string" ? candidate.view : undefined;
+    const imageOnly = typeof candidate.imageOnly === "boolean" ? candidate.imageOnly : undefined;
+    if (!/^[a-z][a-z0-9-]*$/.test(id)) problems.push(`apps[${index}].id is invalid: ${JSON.stringify(candidate.id)}`);
+    else if (seenIds.has(id)) problems.push(`duplicate suite app id: ${id}`);
+    else seenIds.add(id);
+    if (!ANDROID_PACKAGE_ID.test(applicationId)) problems.push(`apps[${index}].applicationId is invalid: ${JSON.stringify(candidate.applicationId)}`);
+    else if (seenPackages.has(applicationId)) problems.push(`duplicate applicationId: ${applicationId}`);
+    else seenPackages.add(applicationId);
+    if (label.trim() === "") problems.push(`apps[${index}].label must be non-empty`);
+    if (surface === undefined) problems.push(`apps[${index}].surface must be overlay or app`);
+    if (assetsProfile === undefined) problems.push(`apps[${index}].assetsProfile must be core, thin, or ocr`);
+    if (view === undefined) problems.push(`apps[${index}].view must be a string or null`);
+    else if (surface === "overlay" && view !== null) problems.push(`apps[${index}] overlay surface must have view: null`);
+    else if (surface === "app" && (view === null || view.trim() === "")) problems.push(`apps[${index}] app surface must name a view`);
+    if (imageOnly === undefined) problems.push(`apps[${index}].imageOnly must be boolean`);
+    if (taskAffinity.trim() === "") problems.push(`apps[${index}].taskAffinity must be non-empty`);
+    if (!isStringArray(candidate.defaultRoles)) problems.push(`apps[${index}].defaultRoles must be a string array`);
+    if (!isStringArray(candidate.permissions)) problems.push(`apps[${index}].permissions must be a string array`);
+    if (!isStringArray(candidate.allowedAgentRoutePrefixes)) problems.push(`apps[${index}].allowedAgentRoutePrefixes must be a string array`);
+    if (!isStringArray(candidate.allowedCloudRoutePrefixes)) problems.push(`apps[${index}].allowedCloudRoutePrefixes must be a string array`);
+    if (!isStringArray(candidate.allowedSecureStoreSlots)) problems.push(`apps[${index}].allowedSecureStoreSlots must be a string array`);
+    if (surface !== undefined && assetsProfile !== undefined && view !== undefined && imageOnly !== undefined
+      && isStringArray(candidate.defaultRoles) && isStringArray(candidate.permissions)
+      && isStringArray(candidate.allowedAgentRoutePrefixes) && isStringArray(candidate.allowedCloudRoutePrefixes)
+      && isStringArray(candidate.allowedSecureStoreSlots)) {
+      parsedApps.push({
+        id, view, surface, applicationId, label,
+        defaultRoles: candidate.defaultRoles, permissions: candidate.permissions,
+        allowedAgentRoutePrefixes: candidate.allowedAgentRoutePrefixes,
+        allowedCloudRoutePrefixes: candidate.allowedCloudRoutePrefixes,
+        allowedSecureStoreSlots: candidate.allowedSecureStoreSlots,
+        assetsProfile, imageOnly, taskAffinity,
+      });
+    }
+  }
+  const coreEntry = parsedApps.find((entry) => entry.id === "core");
+  if (coreEntry === undefined) problems.push("suite registry must include a core entry");
+  else if (coreEntry.applicationId !== corePackage) problems.push(`core entry applicationId ${coreEntry.applicationId} does not match corePackage ${corePackage}`);
+  if (problems.length > 0) return { problems };
+  return { registry: { schemaVersion: 1, corePackage, ipcPermission, apps: parsedApps }, problems };
+}
+
+function signerBytesInSource(source: string, expectedHex: string): boolean {
+  const bytes = [...source.matchAll(/\(byte\)\s*0x([0-9a-fA-F]{2})/g)].map((match) => (match[1] ?? "").toLowerCase());
+  return bytes.length === 32 && bytes.join("") === expectedHex.toLowerCase();
+}
+
+function checkModuleFiles(
+  label: string,
+  requiredFiles: readonly string[],
+  enabled: boolean,
+): { readonly present: boolean; readonly problems: string[] } {
+  const missing = requiredFiles.filter((relative) => !existsSync(place(relative)));
+  return {
+    present: missing.length === 0,
+    problems: enabled ? missing.map((relative) => `${label} missing ${relative}`) : [],
+  };
+}
+
+type ModuleCheck = { readonly status: SuiteModuleStatus; readonly problems: readonly string[] };
+
+function moduleCheck(enabled: boolean, present: boolean, makefile: string, blueprint: string, problems: readonly string[]): ModuleCheck {
+  return {
+    status: {
+      enabled,
+      present,
+      makefile: present ? makefile : null,
+      makefileSha256: present ? sha256File(place(makefile)) : null,
+      blueprint: present ? blueprint : null,
+    },
+    problems,
+  };
+}
+
+function validateControlBridgeModule(enabled: boolean, signerHex: string): ModuleCheck {
+  const makefile = `${SUITE_CONTROL_BRIDGE_DIR}/control-bridge.mk`;
+  const blueprint = `${SUITE_CONTROL_BRIDGE_DIR}/Android.bp`;
+  const requiredFiles = [
+    blueprint,
+    makefile,
+    `${SUITE_CONTROL_BRIDGE_DIR}/AndroidManifest.xml`,
+    `${SUITE_CONTROL_BRIDGE_DIR}/privapp-permissions-heir-control.xml`,
+    `${SUITE_CONTROL_BRIDGE_DIR}/aidl/es/heir/phone/control/IHeirControlBridge.aidl`,
+    `${SUITE_CONTROL_BRIDGE_DIR}/src/es/heir/phone/control/HeirControlBridgeService.java`,
+    `${SUITE_CONTROL_BRIDGE_DIR}/sepolicy/heir_control_bridge.te`,
+    `${SUITE_CONTROL_BRIDGE_DIR}/sepolicy/seapp_contexts`,
+  ];
+  const { present, problems } = checkModuleFiles("control-bridge", requiredFiles, enabled);
+  if (enabled && present) {
+    const manifest = readFileSync(place(`${SUITE_CONTROL_BRIDGE_DIR}/AndroidManifest.xml`), "utf8");
+    if (manifest.includes("android.permission.INTERNET")) problems.push("control-bridge manifest must not request INTERNET");
+    const sepolicy = readFileSync(place(`${SUITE_CONTROL_BRIDGE_DIR}/sepolicy/heir_control_bridge.te`), "utf8");
+    if (!sepolicy.includes("neverallow heir_control_bridge") || sepolicy.includes("net_domain(")) {
+      problems.push("control-bridge sepolicy must deny network sockets via neverallow");
+    }
+    const service = readFileSync(place(`${SUITE_CONTROL_BRIDGE_DIR}/src/es/heir/phone/control/HeirControlBridgeService.java`), "utf8");
+    if (!service.includes("CAPTURE_SECURE_LAYERS = false")) problems.push("control-bridge must hardcode CAPTURE_SECURE_LAYERS = false");
+    if (!signerBytesInSource(service, signerHex)) problems.push("control-bridge HEIR_SIGNER_SHA256 does not match release-signer.json");
+  }
+  return moduleCheck(enabled, present, makefile, blueprint, problems);
+}
+
+function validateSandboxedPlayModule(enabled: boolean): ModuleCheck {
+  const makefile = `${SUITE_SANDBOXED_PLAY_DIR}/sandboxed-play.mk`;
+  const blueprint = `${SUITE_SANDBOXED_PLAY_DIR}/Android.bp`;
+  const pinFile = `${SUITE_SANDBOXED_PLAY_DIR}/gmscompat-pin.json`;
+  const requiredFiles = [
+    blueprint,
+    makefile,
+    `${SUITE_SANDBOXED_PLAY_DIR}/privapp-permissions-heir-play.xml`,
+    pinFile,
+    `${SUITE_SANDBOXED_PLAY_DIR}/manifests/HeirWebViewConfigOverlay.xml`,
+    `${SUITE_SANDBOXED_PLAY_DIR}/overlay/frameworks/base/core/res/res/xml/config_webview_packages.xml`,
+    `${SUITE_SANDBOXED_PLAY_DIR}/installer/AndroidManifest.xml`,
+    `${SUITE_SANDBOXED_PLAY_DIR}/installer/src/es/heir/phone/playinstaller/PlayPackageVerifier.java`,
+    `${SUITE_SANDBOXED_PLAY_DIR}/installer/src/es/heir/phone/playinstaller/HeirPlayInstallerService.java`,
+  ];
+  const { present, problems } = checkModuleFiles("sandboxed-play", requiredFiles, enabled);
+  if (enabled) {
+    for (const file of walkFiles(place(SUITE_SANDBOXED_PLAY_DIR))) {
+      const lower = file.toLowerCase();
+      if ([...FORBIDDEN_BINARY_EXTENSIONS].some((suffix) => lower.endsWith(suffix))) {
+        problems.push(`sandboxed-play must not contain binary artifact ${file}`);
+      }
+    }
+    if (present) {
+      const privapp = readFileSync(place(`${SUITE_SANDBOXED_PLAY_DIR}/privapp-permissions-heir-play.xml`), "utf8");
+      if (privapp.includes("com.google.android") || privapp.includes("com.android.vending")) {
+        problems.push("sandboxed-play privapp-permissions must never grant privileges to Google packages");
+      }
+      const pinRaw = json(pinFile);
+      if (placeholders(pinRaw) > 0) problems.push("gmscompat-pin.json contains placeholder values");
+      if (!isRecord(pinRaw) || pinRaw.schemaVersion !== 1 || pinRaw.failClosed !== true || pinRaw.proprietaryBinariesInRepo !== false) {
+        problems.push("gmscompat-pin.json must declare schemaVersion 1, failClosed true, proprietaryBinariesInRepo false");
+      } else if (!isRecord(pinRaw.repositories)) {
+        problems.push("gmscompat-pin.json must declare repositories");
+      } else {
+        for (const key of ["GmsCompat", "GmsCompatConfig", "frameworksBaseGmsCompat"]) {
+          const entry = pinRaw.repositories[key];
+          if (!isRecord(entry) || typeof entry.commit !== "string" || !HEX_40.test(entry.commit) || !Array.isArray(entry.verifiedFiles) || entry.verifiedFiles.length === 0) {
+            problems.push(`gmscompat-pin.json repository ${key} must pin a 40-char commit and verifiedFiles`);
+            continue;
+          }
+          for (const verified of entry.verifiedFiles) {
+            if (!isRecord(verified) || typeof verified.sha256 !== "string" || !HEX_64.test(verified.sha256)) {
+              problems.push(`gmscompat-pin.json repository ${key} has invalid verifiedFiles sha256`);
+            }
+          }
+        }
+      }
+    }
+  }
+  return moduleCheck(enabled, present, makefile, blueprint, problems);
+}
+
+function validateThemesModule(enabled: boolean): ModuleCheck {
+  const makefile = `${SUITE_THEMES_DIR}/themes.mk`;
+  const blueprint = `${SUITE_THEMES_DIR}/Android.bp`;
+  const { present, problems } = checkModuleFiles("themes", [blueprint, makefile, `${SUITE_THEMES_DIR}/theme-packs.manifest.json`], enabled);
+  if (enabled && present) {
+    for (const file of walkFiles(place(SUITE_THEMES_DIR))) {
+      if ([...FORBIDDEN_BINARY_EXTENSIONS].some((suffix) => file.toLowerCase().endsWith(suffix))) {
+        problems.push(`themes must not contain binary artifact ${file}`);
+      }
+    }
+  }
+  return moduleCheck(enabled, present, makefile, blueprint, problems);
+}
+
+function validateNativeSuiteModule(enabled: boolean): ModuleCheck {
+  const makefile = `${SUITE_NATIVE_DIR}/native-suite.mk`;
+  const blueprint = `${SUITE_NATIVE_DIR}/Android.bp`;
+  const privappFile = `${SUITE_NATIVE_DIR}/privapp-permissions-heir-native-suite.xml`;
+  const { present, problems } = checkModuleFiles("native-suite", [blueprint, makefile, privappFile], enabled);
+  if (enabled) {
+    for (const file of walkFiles(place(SUITE_NATIVE_DIR))) {
+      if ([...FORBIDDEN_BINARY_EXTENSIONS].some((suffix) => file.toLowerCase().endsWith(suffix))) {
+        problems.push(`native-suite must not contain binary artifact ${file}`);
+      }
+    }
+    if (present) {
+      const bp = readFileSync(place(blueprint), "utf8");
+      const mk = readFileSync(place(makefile), "utf8");
+      const privapp = readFileSync(place(privappFile), "utf8");
+      for (const spec of NATIVE_SUITE_APKS) {
+        if (!bp.includes(`name: "${spec.moduleName}"`) || !bp.includes(`apk: "apks/${spec.apkName}"`)) {
+          problems.push(`native-suite Android.bp missing module ${spec.moduleName}`);
+        }
+        if (!mk.includes(spec.moduleName)) {
+          problems.push(`native-suite.mk missing ${spec.moduleName}`);
+        }
+      }
+      if (privapp.includes("com.google.android") || privapp.includes("com.android.vending")) {
+        problems.push("native-suite privapp-permissions must never grant privileges to Google packages");
+      }
+      for (const forbidden of NATIVE_SUITE_FORBIDDEN_PRIVAPP) {
+        if (privapp.includes(forbidden)) {
+          problems.push(`native-suite privapp-permissions must not grant ${forbidden}`);
+        }
+      }
+    }
+  }
+  return moduleCheck(enabled, present, makefile, blueprint, problems);
+}
+
+function validateLauncher3Module(enabled: boolean): ModuleCheck {
+  const blueprint = `${SUITE_LAUNCHER3_DIR}/Android.bp`;
+  const makefile = `${SUITE_LAUNCHER3_DIR}/launcher3.mk`;
+  const hasBlueprint = existsSync(place(blueprint));
+  const hasMakefile = existsSync(place(makefile));
+  const problems: string[] = [];
+  if (enabled && !hasBlueprint) problems.push(`launcher3 missing ${blueprint}`);
+  return {
+    status: {
+      enabled,
+      present: hasBlueprint,
+      makefile: hasMakefile ? makefile : null,
+      makefileSha256: hasMakefile ? sha256File(place(makefile)) : null,
+      blueprint: hasBlueprint ? blueprint : null,
+    },
+    problems,
+  };
+}
+
+function suiteModuleSelection(switches: ReadonlySet<string>): SuiteModuleSelection {
+  const explicit = ["with-launcher3", "with-control-bridge", "with-sandboxed-play", "with-themes", "with-native-ui"].some((name) => switches.has(name));
+  if (explicit) {
+    return {
+      launcher3: switches.has("with-launcher3"),
+      controlBridge: switches.has("with-control-bridge"),
+      sandboxedPlay: switches.has("with-sandboxed-play"),
+      themes: switches.has("with-themes"),
+      nativeSuite: switches.has("with-native-ui"),
+    };
+  }
+  return {
+    launcher3: existsSync(place(`${SUITE_LAUNCHER3_DIR}/Android.bp`)),
+    controlBridge: true,
+    sandboxedPlay: true,
+    themes: existsSync(place(`${SUITE_THEMES_DIR}/Android.bp`)),
+    nativeSuite: false,
+  };
+}
+
+function suiteModuleName(entry: SuiteAppEntry): string {
+  if (entry.id === "core") return "HeirOS";
+  const camel = entry.id
+    .split("-")
+    .map((part) => (part.length > 0 ? `${part[0]?.toUpperCase() ?? ""}${part.slice(1)}` : ""))
+    .join("");
+  return `Heir${camel}App`;
+}
+
+function suiteAppIsPrivileged(entry: SuiteAppEntry): boolean {
+  return entry.permissions.some((permission) => PRIVILEGED_SUITE_PERMISSIONS.has(permission));
+}
+
+function privilegedPermissionsForSuiteApp(entry: SuiteAppEntry): readonly string[] {
+  return entry.permissions.filter((permission) => PRIVILEGED_SUITE_PERMISSIONS.has(permission));
+}
+
+/** The suite's own apps: every registry entry but core, which is Heir's launcher and is staged as `pnpm aosp stage` stages it. */
+const suiteOwnApps = (apps: readonly SuiteAppEntry[]) => apps.filter((entry) => entry.id !== "core");
+
+interface ExtractedNativeLibrary {
+  readonly name: string;
+  readonly data: Buffer;
+  readonly sha256: string;
+}
+
+interface StagedNativeLibrary {
+  readonly appId: string;
+  readonly moduleName: string;
+  readonly nativeModuleName: string;
+  readonly name: string;
+  readonly src: string;
+  readonly relativeInstallPath: string;
+  readonly installPath: string;
+  readonly mode: "0755" | "0644";
+  readonly privileged: boolean;
+  readonly sha256: string;
+}
+
+/** Extracts all stored ELF64 `lib/<abi>/*.so` entries from an APK, verifying CRC-32 and target ELF architecture. */
+function extractStoredNativeLibraries(apkFile: string, abi: "x86_64" | "arm64-v8a"): readonly ExtractedNativeLibrary[] {
+  const bytes = readFileSync(apkFile);
+  const machine = NATIVE_ELF_MACHINE[abi];
+  const fail = (reason: string): never => {
+    throw new StageRefused({ problems: [`${apkFile}: ${reason}`], message: `Refusing suite stage: ${apkFile}: ${reason}` });
+  };
+  let eocd = -1;
+  for (let at = bytes.length - 22; at >= Math.max(0, bytes.length - 22 - 0xffff); at--) {
+    if (bytes.readUInt32LE(at) === 0x06054b50) {
+      eocd = at;
+      break;
+    }
+  }
+  if (eocd < 0) fail("missing ZIP end-of-central-directory record");
+  const count = bytes.readUInt16LE(eocd + 10);
+  const size = bytes.readUInt32LE(eocd + 12);
+  const offset = bytes.readUInt32LE(eocd + 16);
+  if (count === 0xffff || size === 0xffffffff || offset === 0xffffffff) fail("ZIP64 APKs are not supported");
+  if (offset + size > eocd) fail("ZIP central directory extends past EOCD");
+  const prefix = `lib/${abi}/`;
+  const seen = new Set<string>();
+  const libraries: ExtractedNativeLibrary[] = [];
+  let at = offset;
+  for (let index = 0; index < count; index++) {
+    if (at + 46 > offset + size || bytes.readUInt32LE(at) !== 0x02014b50) fail("malformed ZIP central directory");
+    const flags = bytes.readUInt16LE(at + 8);
+    const method = bytes.readUInt16LE(at + 10);
+    const expectedCrc = bytes.readUInt32LE(at + 16);
+    const compressed = bytes.readUInt32LE(at + 20);
+    const uncompressed = bytes.readUInt32LE(at + 24);
+    const nameLength = bytes.readUInt16LE(at + 28);
+    const extraLength = bytes.readUInt16LE(at + 30);
+    const commentLength = bytes.readUInt16LE(at + 32);
+    const local = bytes.readUInt32LE(at + 42);
+    const entryName = bytes.subarray(at + 46, at + 46 + nameLength).toString("utf8");
+    at += 46 + nameLength + extraLength + commentLength;
+    if (seen.has(entryName)) fail(`duplicate ZIP entry ${entryName}`);
+    seen.add(entryName);
+    if (!entryName.startsWith(prefix) || entryName.endsWith("/")) continue;
+    const fileName = entryName.slice(prefix.length);
+    if (!JNI_LIBRARY_NAME.test(fileName)) fail(`unexpected native library path ${entryName}`);
+    if ((flags & 0x1) !== 0) fail(`${entryName} is encrypted`);
+    if (method !== 0 || compressed !== uncompressed) fail(`${entryName} must be stored uncompressed`);
+    if (uncompressed < 64 || uncompressed > 1024 ** 3) fail(`${entryName} has an invalid size`);
+    if (local + 30 > bytes.length || bytes.readUInt32LE(local) !== 0x04034b50) fail(`${entryName} is missing its local header`);
+    const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
+    if (start + compressed > offset) fail(`${entryName} is truncated`);
+    const data = bytes.subarray(start, start + compressed);
+    if (crc32(data) !== expectedCrc) fail(`${entryName} failed CRC-32 verification`);
+    if (data.readUInt32BE(0) !== 0x7f454c46 || data[4] !== 2 || data[5] !== 1 || data.readUInt16LE(18) !== machine) {
+      fail(`${entryName} is not a little-endian ELF64 ${abi} library`);
+    }
+    libraries.push({
+      name: fileName,
+      data,
+      sha256: createHash("sha256").update(data).digest("hex"),
+    });
+  }
+  return libraries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+}
+
+function renderSuiteConfigFs(stagedLibraries: readonly StagedNativeLibrary[]): string {
+  return `${stagedLibraries
+    .map((library) => [
+      `[${library.installPath}]`,
+      `mode: ${library.mode}`,
+      "user: AID_ROOT",
+      "group: AID_ROOT",
+      "caps: 0",
+    ].join("\n"))
+    .join("\n\n")}\n`;
+}
+
+function writeSuitePrivappPermissions(outputDir: string, apps: readonly SuiteAppEntry[]): readonly string[] {
+  const privileged = apps.filter((entry) => suiteAppIsPrivileged(entry));
+  if (privileged.length === 0) return [];
+  mkdirSync(join(outputDir, "permissions"), { recursive: true });
+  writeFileSync(join(outputDir, "permissions/privapp-permissions-heir-suite.xml"), [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    "<permissions>",
+    ...privileged.map((entry) => [
+      `    <privapp-permissions package="${entry.applicationId}">`,
+      ...privilegedPermissionsForSuiteApp(entry).map((permission) => `        <permission name="${permission}" />`),
+      "    </privapp-permissions>",
+    ].join("\n")),
+    "</permissions>",
+    "",
+  ].join("\n"), { flag: "wx" });
+  return ["permissions/privapp-permissions-heir-suite.xml"];
+}
+
+function writeCuttlefishProductFiles(outputDir: string): { readonly androidProducts: string; readonly productMakefile: string } {
+  const androidProductsContent = [
+    "PRODUCT_MAKEFILES := \\",
+    "    $(LOCAL_DIR)/heir_cf_x86_64_phone.mk",
+    "",
+    "COMMON_LUNCH_CHOICES := \\",
+    "    heir_cf_x86_64_phone-trunk_staging-userdebug \\",
+    "    heir_cf_x86_64_phone-cp2a-userdebug",
+    "",
+  ].join("\n");
+  const productMakefileContent = [
+    "# Heir NEXT Cuttlefish x86_64 phone product definition.",
+    "heir_product_dir := $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))",
+    "",
+    "$(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit_only.mk)",
+    "$(call inherit-product, device/google/cuttlefish/vsoc_x86_64_only/phone/aosp_cf.mk)",
+    "$(call inherit-product, $(heir_product_dir)/heir-suite.mk)",
+    "",
+    "PRODUCT_NAME := heir_cf_x86_64_phone",
+    "PRODUCT_DEVICE := vsoc_x86_64_only",
+    "PRODUCT_BRAND := Heir",
+    "PRODUCT_MANUFACTURER := HEIR",
+    "PRODUCT_MODEL := HEIR (Cuttlefish)",
+    "PRODUCT_VIRTUAL_AB_COMPRESSION_METHOD := lz4",
+    "",
+  ].join("\n");
+  const androidProducts = join(outputDir, "AndroidProducts.mk");
+  const productMakefile = join(outputDir, "heir_cf_x86_64_phone.mk");
+  writeFileSync(androidProducts, androidProductsContent, { flag: "wx" });
+  writeFileSync(productMakefile, productMakefileContent, { flag: "wx" });
+  return { androidProducts, productMakefile };
+}
+
+function writeSuiteOverlayConfig(
+  outputDir: string,
+  modules: { readonly launcher3: SuiteModuleStatus; readonly sandboxedPlay: SuiteModuleStatus },
+): string {
+  const overlayConfigDir = join(outputDir, "overlay-config");
+  mkdirSync(overlayConfigDir, { recursive: true });
+  const hasBranding = existsSync(place(SUITE_BRANDING_MAKEFILE));
+  const immutablePackages = [
+    ...(hasBranding ? ["es.heir.phone.heir.overlay.framework"] : []),
+    "es.heir.phone.heir.overlay.roles",
+    ...(modules.sandboxedPlay.enabled ? ["es.heir.phone.heir.overlay.webview"] : []),
+    ...(modules.launcher3.enabled ? ["es.heir.phone.heir.overlay.launcher3"] : []),
+    ...(hasBranding
+      ? [
+        "es.heir.phone.heir.overlay.settingsprovider",
+        "es.heir.phone.heir.overlay.settings",
+        "es.heir.phone.heir.overlay.systemui",
+      ]
+      : []),
+  ];
+  const xml = [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    "<config>",
+    ...immutablePackages.map((pkg) => `    <overlay package="${pkg}" mutable="false" enabled="true" />`),
+    '    <overlay package="com.android.internal.systemui.navbar.gestural" mutable="true" enabled="true" />',
+    '    <overlay package="com.android.internal.systemui.navbar.threebutton" mutable="true" enabled="false" />',
+    "</config>",
+    "",
+  ].join("\n");
+  writeFileSync(join(overlayConfigDir, "config.xml"), xml, { flag: "wx" });
+  return "overlay-config/config.xml";
+}
+
+function renderSuiteMakefile(
+  target: Target,
+  apps: readonly SuiteAppEntry[],
+  modules: { readonly launcher3: SuiteModuleStatus; readonly controlBridge: SuiteModuleStatus; readonly sandboxedPlay: SuiteModuleStatus; readonly themes: SuiteModuleStatus; readonly nativeSuite: SuiteModuleStatus },
+  hasNatives: boolean,
+): string {
+  const own = suiteOwnApps(apps);
+  const packages = [
+    ...own.map((entry) => suiteModuleName(entry)),
+    HEIR_NEXT_ROLES_OVERLAY_MODULE,
+    ...(own.some((entry) => suiteAppIsPrivileged(entry)) ? [HEIR_SUITE_PRIVAPP_PERMISSIONS_MODULE] : []),
+    ...(modules.launcher3.enabled ? ["Launcher3QuickStep"] : []),
+  ];
+  const lines: string[] = [
+    `# Heir NEXT multi-APK suite product configuration (${target}).`,
+    "heir_suite_dir := $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))",
+    `$(call inherit-product, $(heir_suite_dir)/${SUITE_LAUNCHER_DIR}/product.mk)`,
+    `$(call inherit-product, $(heir_suite_dir)/${SUITE_LAUNCHER_POLICY_DIR}/product.mk)`,
+    "PRODUCT_PACKAGES += \\",
+    ...packages.map((name, index) => `    ${name}${index + 1 < packages.length ? " \\" : ""}`),
+    "PRODUCT_COPY_FILES += \\",
+    "    $(heir_suite_dir)/overlay-config/config.xml:$(TARGET_COPY_OUT_PRODUCT)/overlay/config/config.xml",
+    ...(hasNatives ? ["TARGET_FS_CONFIG_GEN += $(heir_suite_dir)/config.fs"] : []),
+  ];
+  if (existsSync(place(SUITE_BRANDING_MAKEFILE))) {
+    lines.push("$(call inherit-product, $(heir_suite_dir)/branding/branding.mk)");
+  }
+  if (existsSync(place(SUITE_BRANDING_LAUNCHER_POLICY_DIR))) {
+    lines.push("SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(heir_suite_dir)/branding/launcher-policy");
+  }
+  if (modules.launcher3.enabled) {
+    if (modules.launcher3.makefile !== null) {
+      lines.push("$(call inherit-product, $(heir_suite_dir)/launcher3/launcher3.mk)");
+    } else {
+      lines.push("PRODUCT_PACKAGES += HeirLauncher3Overlay HeirPartnerCustomization");
+    }
+  }
+  if (modules.controlBridge.enabled && modules.controlBridge.makefile !== null) {
+    lines.push("$(call inherit-product, $(heir_suite_dir)/control-bridge/control-bridge.mk)");
+  }
+  if (modules.sandboxedPlay.enabled && modules.sandboxedPlay.makefile !== null) {
+    lines.push("$(call inherit-product, $(heir_suite_dir)/sandboxed-play/sandboxed-play.mk)");
+  }
+  if (modules.themes.enabled && modules.themes.makefile !== null) {
+    lines.push("$(call inherit-product, $(heir_suite_dir)/themes/themes.mk)");
+  }
+  if (modules.nativeSuite.enabled && modules.nativeSuite.makefile !== null) {
+    lines.push("$(call inherit-product, $(heir_suite_dir)/native-suite/native-suite.mk)");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function renderSuiteBlueprint(
+  apps: readonly SuiteAppEntry[],
+  stagedLibraries: readonly StagedNativeLibrary[],
+  withNativeUi = false,
+): string {
+  const nativeByApp = new Map<string, StagedNativeLibrary[]>();
+  for (const library of stagedLibraries) {
+    const existing = nativeByApp.get(library.appId) ?? [];
+    existing.push(library);
+    nativeByApp.set(library.appId, existing);
+  }
+  const own = suiteOwnApps(apps);
+  const appBlocks = own.map((entry) => {
+    const privileged = suiteAppIsPrivileged(entry);
+    const appNative = nativeByApp.get(entry.id) ?? [];
+    const requiredModules = [
+      ...(privileged ? [HEIR_SUITE_PRIVAPP_PERMISSIONS_MODULE] : []),
+      ...appNative.map((library) => library.nativeModuleName),
+    ];
+    const baseOverrides = SUITE_STOCK_OVERRIDES[entry.id] ?? [];
+    const overrides = withNativeUi
+      ? baseOverrides.filter((name) => !NATIVE_SUITE_STOCK_OVERRIDES.has(name))
+      : baseOverrides;
+    return [
+      "android_app_import {",
+      `    name: "${suiteModuleName(entry)}",`,
+      `    apk: "apks/${entry.id}.apk",`,
+      "    presigned: true,",
+      "    preprocessed: true,",
+      "    product_specific: true,",
+      ...(privileged ? ["    privileged: true,"] : []),
+      ...(overrides.length > 0
+        ? [
+          "    overrides: [",
+          ...overrides.map((name) => `        "${name}",`),
+          "    ],",
+        ]
+        : []),
+      "    dex_preopt: {",
+      "        enabled: false,",
+      "    },",
+      ...(requiredModules.length > 0
+        ? [
+          "    required: [",
+          ...requiredModules.map((moduleName) => `        "${moduleName}",`),
+          "    ],",
+        ]
+        : []),
+      "}",
+    ].join("\n");
+  });
+  const nativeBlocks = stagedLibraries.map((library) => [
+    `${library.privileged ? "prebuilt_priv_app_native" : "prebuilt_app_native"} {`,
+    `    name: "${library.nativeModuleName}",`,
+    `    src: "${library.src}",`,
+    `    filename: "${library.name}",`,
+    `    relative_install_path: "${library.relativeInstallPath}",`,
+    "    product_specific: true,",
+    "}",
+  ].join("\n"));
+  const etcBlocks = own.some((entry) => suiteAppIsPrivileged(entry)) ? [
+    [
+      "prebuilt_etc {",
+      `    name: "${HEIR_SUITE_PRIVAPP_PERMISSIONS_MODULE}",`,
+      '    src: "permissions/privapp-permissions-heir-suite.xml",',
+      '    sub_dir: "permissions",',
+      '    filename: "privapp-permissions-heir-suite.xml",',
+      "    product_specific: true,",
+      "}",
+    ].join("\n"),
+  ] : [];
+  const blocks = [
+    'package {\n    default_applicable_licenses: ["Android-Apache-2.0"],\n}',
+    ...appBlocks,
+    ...nativeBlocks,
+    ...etcBlocks,
+  ];
+  return `${blocks.join("\n\n")}\n`;
+}
+
+function writeHeirNextRolesOverlay(
+  outputDir: string,
+  withNativeUi = false,
+): { readonly files: readonly string[]; readonly roles: Readonly<Record<string, string>> } {
+  const effectiveRoles = withNativeUi ? HEIR_NEXT_NATIVE_DEFAULT_ROLES : HEIR_NEXT_DEFAULT_ROLES;
+  const rolesDir = join(outputDir, "roles");
+  const valuesDir = join(rolesDir, "res", "values");
+  mkdirSync(valuesDir, { recursive: true });
+  const bp = [
+    'package {',
+    '    default_applicable_licenses: ["Android-Apache-2.0"],',
+    '}',
+    "",
+    "runtime_resource_overlay {",
+    `    name: "${HEIR_NEXT_ROLES_OVERLAY_MODULE}",`,
+    '    manifest: "AndroidManifest.xml",',
+    "    product_specific: true,",
+    '    certificate: "platform",',
+    '    sdk_version: "current",',
+    '    resource_dirs: ["res"],',
+    "}",
+    "",
+  ].join("\n");
+  const manifestXml = [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<manifest xmlns:android="http://schemas.android.com/apk/res/android"',
+    '    package="es.heir.phone.heir.overlay.roles">',
+    '    <application android:hasCode="false" />',
+    '    <overlay',
+    '        android:targetPackage="android"',
+    '        android:isStatic="true"',
+    '        android:priority="1000" />',
+    "</manifest>",
+    "",
+  ].join("\n");
+  const configXml = [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    "<resources>",
+    `    <string name="config_defaultBrowser" translatable="false">${effectiveRoles.BROWSER}</string>`,
+    `    <string name="config_defaultNotes" translatable="false">${effectiveRoles.NOTES}</string>`,
+    "</resources>",
+    "",
+  ].join("\n");
+  const bpPath = join(rolesDir, "Android.bp");
+  const manifestPath = join(rolesDir, "AndroidManifest.xml");
+  const configPath = join(valuesDir, "config.xml");
+  const jsonPath = join(rolesDir, "roles-overrides.json");
+  writeFileSync(bpPath, bp, { flag: "wx" });
+  writeFileSync(manifestPath, manifestXml, { flag: "wx" });
+  writeFileSync(configPath, configXml, { flag: "wx" });
+  writeFileSync(jsonPath, `${JSON.stringify({ schemaVersion: 1, roles: effectiveRoles }, null, 2)}\n`, { flag: "wx" });
+  return {
+    files: [
+      "roles/Android.bp",
+      "roles/AndroidManifest.xml",
+      "roles/res/values/config.xml",
+      "roles/roles-overrides.json",
+    ],
+    roles: effectiveRoles,
+  };
+}
+
+/** Rewrites Launcher3 partner_default_layout.xml in place for native-suite images, replacing skipped thin icons and pinning HeirAssistant. */
+export function renderNativePartnerDefaultLayout(baseXml: string): string {
+  let updated = baseXml;
+  for (const spec of NATIVE_SUITE_APKS) {
+    if (spec.replacesThinPackage === null || spec.launcherActivity === null) continue;
+    const escapedThinPkg = spec.replacesThinPackage.replaceAll(".", "\\.");
+    const pattern = new RegExp(
+      `(<favorite\\s+className=")ai\\.heir\\.thinapp\\.ThinAppActivity("\\s+packageName=")${escapedThinPkg}(")`,
+      "g",
+    );
+    updated = updated.replace(pattern, `$1${spec.launcherActivity}$2${spec.applicationId}$3`);
+  }
+  const assistant = NATIVE_SUITE_APKS.find((spec) => spec.moduleName === "HeirAssistant");
+  if (assistant !== undefined && assistant.launcherActivity !== null && !updated.includes(`packageName="${assistant.applicationId}"`)) {
+    const favoriteBlock = [
+      "    <favorite",
+      `        className="${assistant.launcherActivity}"`,
+      `        packageName="${assistant.applicationId}"`,
+      '        screen="0"',
+      '        x="2"',
+      '        y="4" />',
+      "</favorites>",
+    ].join("\n");
+    updated = updated.replace("</favorites>", favoriteBlock);
+  }
+  return updated;
+}
+
+function resolveNativeApkSource(nativeApksDir: string, spec: NativeSuiteApkSpec, sharedWithThinDir: boolean): string | undefined {
+  const candidates = [
+    spec.apkName,
+    `${spec.applicationId}.apk`,
+    ...spec.gradleAliases,
+    ...(sharedWithThinDir ? [] : spec.isolatedAliases),
+  ];
+  for (const name of candidates) {
+    const candidate = join(nativeApksDir, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function readApkSignerSha256(apkFile: string, apksigner: string, label: string): string {
+  let stdout: string;
+  try {
+    stdout = execFileSync(apksigner, ["verify", "--print-certs", apkFile], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new StageRefused({
+      problems: [`${label} failed apksigner verification: ${detail}`],
+      message: `Refusing suite stage: ${label} failed apksigner verification`,
+    });
+  }
+  const matches = [...stdout.matchAll(/Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]{64})/gi)].map((m) => (m[1] ?? "").toLowerCase());
+  if (matches.length !== 1 || matches[0] === undefined) {
+    throw new StageRefused({
+      problems: [`${label} must carry exactly one verified APK signer certificate (found ${matches.length})`],
+      message: `Refusing suite stage: ${label} does not carry a single verified APK signer certificate`,
+    });
+  }
+  return matches[0];
+}
+
+function copyDirectoryTreeClean(sourceDir: string, destinationDir: string): void {
+  cpSync(sourceDir, destinationDir, {
+    recursive: true,
+    filter: (src) => {
+      const normalized = src.replaceAll("\\", "/");
+      return !normalized.includes("/__pycache__") && !normalized.endsWith(".pyc") && !normalized.endsWith("/.git");
+    },
+  });
+}
+
+function resolveStagedApkSource(apksDir: string, appId: string): string | undefined {
+  const candidates = appId === "core"
+    ? [
+      "launcher.apk",
+      "launcher-debug.apk",
+      "launcher-release.apk",
+      "app-launcher-debug.apk",
+      "app-launcher-release.apk",
+      "heir-launcher-debug.apk",
+      "core.apk",
+      "core-debug.apk",
+      "core-release.apk",
+      "app-core-debug.apk",
+      "app-core-release.apk",
+      "heir-core-debug.apk",
+      "es.heir.phone.apk",
+    ]
+    : [`${appId}.apk`, `${appId}-debug.apk`, `${appId}-release.apk`, `es.heir.phone.${appId}.apk`];
+  for (const name of candidates) {
+    const candidate = join(apksDir, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function readReleaseSignerSha256(): string {
+  const raw = json(RELEASE_SIGNER);
+  if (!isRecord(raw) || typeof raw.signerSha256 !== "string" || !HEX_64.test(raw.signerSha256)) {
+    throw new InputUnreadable({ message: `${RELEASE_SIGNER} does not contain a valid signerSha256` });
+  }
+  return raw.signerSha256;
+}
+
+/** Validates the multi-APK suite registry and selected AOSP platform modules. */
+export function validateSuiteState(options: { readonly registryFile?: string; readonly selection: SuiteModuleSelection }) {
+  const registryPath = options.registryFile ?? place(SUITE_REGISTRY);
+  if (!existsSync(registryPath)) {
+    throw new StageRefused({ problems: [`missing suite registry ${registryPath}`], message: `Refusing suite command: missing ${registryPath}` });
+  }
+  const parsed = parseSuiteRegistry(JSON.parse(readFileSync(registryPath, "utf8")) as unknown);
+  const signerHex = readReleaseSignerSha256();
+  const launcher3 = validateLauncher3Module(options.selection.launcher3);
+  const controlBridge = validateControlBridgeModule(options.selection.controlBridge, signerHex);
+  const sandboxedPlay = validateSandboxedPlayModule(options.selection.sandboxedPlay);
+  const themes = validateThemesModule(options.selection.themes);
+  const nativeSuite = validateNativeSuiteModule(options.selection.nativeSuite === true);
+  const problems = [...parsed.problems, ...launcher3.problems, ...controlBridge.problems, ...sandboxedPlay.problems, ...themes.problems, ...nativeSuite.problems];
+  if (problems.length > 0 || parsed.registry === undefined) {
+    throw new StageRefused({ problems, message: `Refusing Heir suite: ${problems.join("; ")}` });
+  }
+  return {
+    registryPath,
+    registrySha256: sha256File(registryPath),
+    signerSha256: signerHex,
+    registry: parsed.registry,
+    modules: { launcher3: launcher3.status, controlBridge: controlBridge.status, sandboxedPlay: sandboxedPlay.status, themes: themes.status, nativeSuite: nativeSuite.status },
+  };
+}
+
+const validateSuiteFor = (switches: ReadonlySet<string>, registryFile: string | undefined) => {
+  const selection = suiteModuleSelection(switches);
+  return validateSuiteState({
+    ...(registryFile === undefined ? {} : { registryFile }),
+    selection,
+  });
+};
+
+/** Stages a headless Heir Core APK (no CATEGORY_HOME) into the privileged launcher overlay directory when Launcher3 owns Home (spec/app/image/index.md). */
+const stageHeadlessCore = (options: {
+  readonly output: string; readonly apk: string; readonly target: Target;
+  readonly descriptor: Readonly<Record<string, unknown>>; readonly tree: string;
+}) => Effect.gen(function* () {
+  const valid = yield* validateDescriptor(options.descriptor);
+  const facts = manifestFacts(options.tree);
+  if (!facts.application.declared || facts.packageName !== valid.packageName) {
+    return yield* new StageRefused({
+      problems: [`headless core APK package ${facts.packageName ?? "unknown"} does not match ${valid.packageName}`],
+      message: `Refusing suite stage: headless core APK must declare <application> for ${valid.packageName}`,
+    });
+  }
+  const autofillService = facts.components.find((component) => component.tag === "service" && component.permission === "android.permission.BIND_AUTOFILL_SERVICE")?.name;
+  if (autofillService === undefined) {
+    return yield* new StageRefused({
+      problems: ["headless core APK declares no Autofill service"],
+      message: "Refusing suite stage: a headless core APK must declare a service protected by android.permission.BIND_AUTOFILL_SERVICE",
+    });
+  }
+  const declared = new Set(facts.permissions);
+  const missingPermissions = [...heirPrivileged, ...firstBootGrants].filter((name) => !declared.has(name));
+  if (missingPermissions.length > 0) {
+    return yield* new StageRefused({
+      problems: missingPermissions.map((name) => `headless core APK missing permission ${name}`),
+      message: `Refusing suite stage: headless core APK does not declare ${missingPermissions.join(", ")}`,
+    });
+  }
+  const abi = NATIVE_ABI[options.target];
+  const abiTag = options.target === "Cuttlefish" ? "X86_64" : "Arm64";
+  const arch = NATIVE_ARCH[options.target];
+  const natives = yield* readNativeLibraries(yield* attempt(() => readFileSync(options.apk)), options.apk);
+  const forAbi = natives.filter((entry) => entry.library.abi === abiTag);
+  const invalidNatives = forAbi.filter((entry) => entry.library.check !== "EntryValid");
+  if (invalidNatives.length > 0) {
+    return yield* new StageRefused({
+      problems: invalidNatives.map((entry) => `${entry.entry}: ${entry.library.check}`),
+      message: `Refusing suite stage: invalid native library in headless core APK (${invalidNatives.map((entry) => entry.entry).join(", ")})`,
+    });
+  }
+  if (natives.some((entry) => entry.library.name === "libeliza_node.so") && !forAbi.some((entry) => entry.library.name === "libeliza_node.so")) {
+    return yield* new StageRefused({
+      problems: [`headless core APK missing libeliza_node.so for ${abi}`],
+      message: `Refusing suite stage: headless core APK carries libeliza_node.so but not for ${abi}`,
+    });
+  }
+  const nativeOverlay = forAbi.length === 0 ? undefined : {
+    abi,
+    rule: "soong" as const,
+    libraries: forAbi.map((entry) => ({ name: entry.library.name, sha256: entry.sha256 })),
+  };
+  const rendered = renderOverlay(valid, nativeOverlay);
+  yield* attempt(() => {
+    mkdirSync(options.output);
+    copyFileSync(options.apk, join(options.output, "Launcher.apk"));
+    for (const [relativePath, content] of Object.entries(rendered)) {
+      const targetPath = join(options.output, relativePath);
+      mkdirSync(dirname(targetPath), { recursive: true });
+      writeFileSync(targetPath, content, { flag: "wx" });
+    }
+    for (const entry of forAbi) {
+      const targetPath = join(options.output, `native-${arch}`, entry.library.name);
+      mkdirSync(dirname(targetPath), { recursive: true });
+      writeFileSync(targetPath, entry.data, { flag: "wx" });
+    }
+  });
+  return {
+    autofillService,
+    evidence: {
+      mode: "HeadlessCoreSuite" as const,
+      packageName: valid.packageName,
+      moduleName: valid.moduleName,
+      apkSha256: valid.apkSha256,
+      certificateSha256: valid.certificateSha256,
+      nativeLibraries: forAbi.map((entry) => entry.library.name),
+    },
+  };
+});
+
+/** Stages Heir's launcher into a suite as `pnpm aosp stage` does, with the same descriptor, provisioning and policy, or a headless core that keeps every access but Home when Launcher3 holds it, and refuses it unless it holds everything it asks for. */
+const stageSuiteLauncher = (options: {
+  readonly output: string; readonly apk: string; readonly aospSource: string; readonly aapt: string; readonly apksigner: string;
+  readonly target: Target; readonly moduleName: string; readonly packageName: string; readonly withLauncher3: boolean;
+}) => Effect.gen(function* () {
+  const sourceTree = yield* aaptManifestTree(options.apk, { aapt: options.aapt });
+  const core = coreShapeOf(sourceTree);
+  if (!coreAdmitted(core, options.withLauncher3)) {
+    return yield* new StageRefused({
+      problems: ["headless core APK requires --with-launcher3"],
+      message: "Refusing suite stage: a headless core APK declares no CATEGORY_HOME activity and requires --with-launcher3",
+    });
+  }
+  const descriptor = { ...(yield* createDevelopmentLauncherDescriptor({ identity: { brand: "heir", moduleName: options.moduleName, packageName: options.packageName }, apk: options.apk, apksigner: options.apksigner, development: true })), ...heirPermissions };
+  const scratch = yield* attempt(() => mkdtempSync(join(tmpdir(), "heir-suite-launcher-")));
+  return yield* Effect.ensuring(Effect.gen(function* () {
+    const launcherDir = join(options.output, SUITE_LAUNCHER_DIR);
+    const policyDir = join(options.output, SUITE_LAUNCHER_POLICY_DIR);
+    const writePolicy = Effect.gen(function* () {
+      yield* attempt(() => { mkdirSync(policyDir); writeFileSync(join(policyDir, "product.mk"), "", { flag: "wx" }); });
+      yield* writeLauncherPolicy(policyDir, options.packageName, yield* aaptManifestTree(join(launcherDir, "Launcher.apk"), { aapt: options.aapt }));
+    });
+    const evidence = core === "HeadlessCore"
+      ? yield* Effect.gen(function* () {
+        const staged = yield* stageHeadlessCore({ output: launcherDir, apk: options.apk, target: options.target, descriptor, tree: sourceTree });
+        yield* writePolicy;
+        yield* attempt(() => writeHeadlessCoreProvisioning(policyDir, options.packageName, staged.autofillService));
+        return staged.evidence;
+      })
+      : yield* Effect.gen(function* () {
+        const descriptorFile = join(scratch, "launcher.json");
+        yield* attempt(() => writeFileSync(descriptorFile, `${JSON.stringify(descriptor, null, 2)}\n`, { flag: "wx", mode: 0o600 }));
+        const staged = yield* stageLauncher({
+          descriptor: descriptorFile, apk: options.apk, output: launcherDir, aapt: options.aapt, apksigner: options.apksigner, development: true,
+          nativeAbi: NATIVE_ABI[options.target], nativeInstall: "soong", provisioning: launcherProvisioning(false),
+        });
+        yield* writePolicy;
+        return staged.evidence;
+      });
+    const report = yield* refuseUnheldLauncher(options.output, options.apk, options.aospSource, options.aapt, options.packageName, core);
+    return { evidence, apkSha256: descriptor.apkSha256, headlessCore: core === "HeadlessCore", ...report };
+  }), Effect.sync(() => rmSync(scratch, { recursive: true, force: true })));
+});
+
+function resolveAndVerifyNativeApks(options: {
+  readonly withNativeUi: boolean;
+  readonly nativeApksDir: string;
+  readonly sharedNativeDir: boolean;
+  readonly coreApk: string;
+  readonly apksigner: string;
+  readonly requireReleaseSigner: boolean;
+  readonly expectedReleaseSignerSha256: string;
+}) {
+  if (!options.withNativeUi) {
+    if (options.requireReleaseSigner) {
+      const coreSignerSha256 = readApkSignerSha256(options.coreApk, options.apksigner, "core APK");
+      if (coreSignerSha256 !== options.expectedReleaseSignerSha256) {
+        throw new StageRefused({
+          problems: [`core APK signer ${coreSignerSha256} does not match release-signer.json ${options.expectedReleaseSignerSha256}`],
+          message: `Refusing suite stage: core APK signer ${coreSignerSha256} does not match release-signer.json`,
+        });
+      }
+    }
+    return [];
+  }
+  const missing: string[] = [];
+  const rows = NATIVE_SUITE_APKS.map((spec) => {
+    const apkFile = resolveNativeApkSource(options.nativeApksDir, spec, options.sharedNativeDir);
+    if (apkFile === undefined) missing.push(`missing native APK ${spec.apkName} in ${options.nativeApksDir}`);
+    return {
+      spec,
+      apkFile: apkFile ?? "",
+      apkSha256: apkFile !== undefined ? sha256File(apkFile) : "",
+    };
+  });
+  if (missing.length > 0) {
+    throw new StageRefused({ problems: missing, message: `Refusing suite stage: ${missing.join("; ")}` });
+  }
+  const coreSignerSha256 = readApkSignerSha256(options.coreApk, options.apksigner, "core APK");
+  if (options.requireReleaseSigner && coreSignerSha256 !== options.expectedReleaseSignerSha256) {
+    throw new StageRefused({
+      problems: [`core APK signer ${coreSignerSha256} does not match release-signer.json ${options.expectedReleaseSignerSha256}`],
+      message: `Refusing suite stage: core APK signer ${coreSignerSha256} does not match release-signer.json`,
+    });
+  }
+  const signerProblems: string[] = [];
+  const verified = rows.map((row) => {
+    const certificateSha256 = readApkSignerSha256(row.apkFile, options.apksigner, `native APK ${row.spec.apkName}`);
+    const matchesCoreSigner = certificateSha256 === coreSignerSha256;
+    if (!matchesCoreSigner) {
+      signerProblems.push(`native APK ${row.spec.apkName} signer ${certificateSha256} does not match Core signer ${coreSignerSha256}`);
+    }
+    return {
+      ...row,
+      certificateSha256,
+      matchesCoreSigner,
+      matchesReleaseSigner: certificateSha256 === options.expectedReleaseSignerSha256,
+    };
+  });
+  if (signerProblems.length > 0) {
+    throw new StageRefused({ problems: signerProblems, message: `Refusing suite stage: ${signerProblems.join("; ")}` });
+  }
+  return verified;
+}
+
+function stageNativeSuiteDirectory(
+  output: string,
+  resolvedNativeApks: readonly { readonly spec: NativeSuiteApkSpec; readonly apkFile: string }[],
+): boolean {
+  if (!existsSync(place(SUITE_NATIVE_DIR))) return false;
+  const nativeOut = join(output, "native-suite");
+  const nativeApksOut = join(nativeOut, "apks");
+  mkdirSync(nativeApksOut, { recursive: true });
+  for (const filename of ["Android.bp", "native-suite.mk", "privapp-permissions-heir-native-suite.xml"]) {
+    copyFileSync(place(`${SUITE_NATIVE_DIR}/${filename}`), join(nativeOut, filename));
+  }
+  for (const row of resolvedNativeApks) {
+    copyFileSync(row.apkFile, join(nativeApksOut, row.spec.apkName));
+  }
+  return true;
+}
+
+const suite = (argv: readonly string[]) => Effect.gen(function* () {
+  const [subcommand, ...rest] = argv;
+  switch (subcommand) {
+    case "validate": {
+      const found = yield* attempt(() => flags(rest, {
+        valued: ["registry"],
+        switches: ["with-launcher3", "with-control-bridge", "with-sandboxed-play", "with-themes", "with-native-ui"],
+      }));
+      const checked = yield* attempt(() => validateSuiteFor(found.switches, found.values.registry));
+      const withNativeUi = checked.modules.nativeSuite.enabled;
+      const activeApps = withNativeUi
+        ? checked.registry.apps.filter((entry) => !NATIVE_SUITE_REPLACED_THIN_IDS.has(entry.id))
+        : checked.registry.apps;
+      return {
+        valid: true,
+        schemaVersion: checked.registry.schemaVersion,
+        registrySha256: checked.registrySha256,
+        signerSha256: checked.signerSha256,
+        corePackage: checked.registry.corePackage,
+        ipcPermission: checked.registry.ipcPermission,
+        appCount: activeApps.length,
+        thinAppCount: activeApps.filter((entry) => entry.surface === "app").length,
+        nativeAppCount: withNativeUi ? NATIVE_SUITE_APKS.length : 0,
+        skippedThinAppIds: withNativeUi
+          ? checked.registry.apps.filter((entry) => NATIVE_SUITE_REPLACED_THIN_IDS.has(entry.id)).map((entry) => entry.id)
+          : [],
+        imageOnlyIds: activeApps.filter((entry) => entry.imageOnly).map((entry) => entry.id),
+        modules: checked.modules,
+      };
+    }
+    case "stage": {
+      const found = yield* attempt(() => flags(rest, {
+        valued: ["target", "output", "registry", "apks-dir", "native-apks-dir", "aosp-source", "aapt", "apksigner"],
+        switches: ["with-launcher3", "with-control-bridge", "with-sandboxed-play", "with-themes", "with-native-ui", "require-release-signer"],
+      }));
+      const [targetName = "", output = "", apksDir = "", aospSource = ""] = yield* attempt(() => required(found, "target", "output", "apks-dir", "aosp-source"));
+      const nativeApksDir = found.values["native-apks-dir"] ?? apksDir;
+      const sharedNativeDir = resolve(nativeApksDir) === resolve(apksDir);
+      const requireReleaseSigner = found.switches.has("require-release-signer");
+      const aapt = found.values.aapt ?? "aapt";
+      const apksigner = found.values.apksigner ?? "apksigner";
+      if (targetName !== "cuttlefish" && targetName !== "pixel10a") {
+        return yield* new UsageError({ message: "--target must be cuttlefish or pixel10a" });
+      }
+      const target: Target = targetName === "pixel10a" ? "Pixel10a" : "Cuttlefish";
+      const checked = yield* attempt(() => validateSuiteFor(found.switches, found.values.registry));
+      const withNativeUi = checked.modules.nativeSuite.enabled;
+      if (existsSync(output)) {
+        return yield* new UsageError({ message: `--output ${output} already exists; provide a new directory` });
+      }
+      const activeRegistryApps = withNativeUi
+        ? checked.registry.apps.filter((entry) => !NATIVE_SUITE_REPLACED_THIN_IDS.has(entry.id))
+        : checked.registry.apps;
+      const skippedThinAppIds = withNativeUi
+        ? checked.registry.apps.filter((entry) => NATIVE_SUITE_REPLACED_THIN_IDS.has(entry.id)).map((entry) => entry.id)
+        : [];
+      const resolvedApks = yield* attempt(() => {
+        const missing: string[] = [];
+        const rows = activeRegistryApps.map((entry) => {
+          const apkFile = resolveStagedApkSource(apksDir, entry.id);
+          if (apkFile === undefined) missing.push(entry.id === "core" ? `missing Heir's launcher or core APK (launcher-debug.apk / core-debug.apk) in ${apksDir}` : `missing APK for ${entry.id} in ${apksDir}`);
+          return {
+            entry,
+            apkFile,
+            apkSha256: apkFile !== undefined ? sha256File(apkFile) : null,
+          };
+        });
+        if (missing.length > 0) {
+          throw new StageRefused({ problems: missing, message: `Refusing suite stage: ${missing.join("; ")}` });
+        }
+        return rows;
+      });
+      const coreApk = resolvedApks.find((row) => row.entry.id === "core")?.apkFile ?? "";
+      const resolvedNativeApks = yield* attempt(() => resolveAndVerifyNativeApks({
+        withNativeUi,
+        nativeApksDir,
+        sharedNativeDir,
+        coreApk,
+        apksigner,
+        requireReleaseSigner,
+        expectedReleaseSignerSha256: checked.signerSha256,
+      }));
+      const abi = NATIVE_ABI[target];
+      const arch = NATIVE_ARCH[target];
+      const extractedNative = yield* attempt(() => {
+        const records: { readonly item: StagedNativeLibrary; readonly data: Buffer }[] = [];
+        for (const { entry, apkFile } of resolvedApks) {
+          if (apkFile === undefined || entry.id === "core") continue;
+          const libs = extractStoredNativeLibraries(apkFile, abi);
+          const moduleName = suiteModuleName(entry);
+          const privileged = suiteAppIsPrivileged(entry);
+          const dirKind = privileged ? "priv-app" : "app";
+          for (const [index, lib] of libs.entries()) {
+            records.push({
+              item: {
+                appId: entry.id,
+                moduleName,
+                nativeModuleName: `${moduleName}_native_${String(index)}`,
+                name: lib.name,
+                src: `native-${arch}/${entry.id}/${lib.name}`,
+                relativeInstallPath: `${moduleName}/lib/${arch}`,
+                installPath: `product/${dirKind}/${moduleName}/lib/${arch}/${lib.name}`,
+                mode: EXECUTABLE_NATIVE_LIBS.has(lib.name) ? "0755" : "0644",
+                privileged,
+                sha256: lib.sha256,
+              },
+              data: lib.data,
+            });
+          }
+        }
+        return records;
+      });
+      const stagedNativeLibraries = extractedNative.map((record) => record.item);
+      const stagedApps = resolvedApks.map(({ entry, apkSha256 }) => ({
+        id: entry.id,
+        moduleName: suiteModuleName(entry),
+        applicationId: entry.applicationId,
+        surface: entry.surface,
+        privileged: entry.id === "core" || suiteAppIsPrivileged(entry),
+        preprocessedNative: entry.id === "core" || stagedNativeLibraries.some((lib) => lib.appId === entry.id),
+        imageOnly: entry.imageOnly,
+        defaultRoles: entry.defaultRoles,
+        apkSha256,
+      }));
+      const stagedNativeApps = resolvedNativeApks.map(({ spec, apkSha256, certificateSha256, matchesCoreSigner, matchesReleaseSigner }) => ({
+        moduleName: spec.moduleName,
+        apkName: spec.apkName,
+        applicationId: spec.applicationId,
+        partition: spec.partition,
+        privileged: spec.privileged,
+        overrides: spec.overrides,
+        apkSha256,
+        certificateSha256,
+        matchesCoreSigner,
+        matchesReleaseSigner,
+      }));
+      const makefileContent = renderSuiteMakefile(target, activeRegistryApps, checked.modules, stagedNativeLibraries.length > 0);
+      const blueprintContent = renderSuiteBlueprint(activeRegistryApps, stagedNativeLibraries, withNativeUi);
+      const configFsContent = renderSuiteConfigFs(stagedNativeLibraries);
+      const stagedDirs: string[] = [];
+      const stageOutputs = yield* attempt(() => {
+        mkdirSync(output, { recursive: true });
+        if (existsSync(place(SUITE_BRANDING_DIR))) {
+          copyDirectoryTreeClean(place(SUITE_BRANDING_DIR), join(output, "branding"));
+          stagedDirs.push("branding");
+        }
+        if (checked.modules.launcher3.enabled && existsSync(place(SUITE_LAUNCHER3_DIR))) {
+          copyDirectoryTreeClean(place(SUITE_LAUNCHER3_DIR), join(output, "launcher3"));
+          if (withNativeUi) {
+            const partnerLayoutPath = join(output, "launcher3/partner/res/xml/partner_default_layout.xml");
+            if (existsSync(partnerLayoutPath)) {
+              const baseLayout = readFileSync(partnerLayoutPath, "utf8");
+              writeFileSync(partnerLayoutPath, renderNativePartnerDefaultLayout(baseLayout));
+            }
+          }
+          stagedDirs.push("launcher3");
+        }
+        if (checked.modules.controlBridge.enabled && existsSync(place(SUITE_CONTROL_BRIDGE_DIR))) {
+          copyDirectoryTreeClean(place(SUITE_CONTROL_BRIDGE_DIR), join(output, "control-bridge"));
+          stagedDirs.push("control-bridge");
+        }
+        if (checked.modules.sandboxedPlay.enabled && existsSync(place(SUITE_SANDBOXED_PLAY_DIR))) {
+          copyDirectoryTreeClean(place(SUITE_SANDBOXED_PLAY_DIR), join(output, "sandboxed-play"));
+          stagedDirs.push("sandboxed-play");
+        }
+        if (checked.modules.themes.enabled && existsSync(place(SUITE_THEMES_DIR))) {
+          copyDirectoryTreeClean(place(SUITE_THEMES_DIR), join(output, "themes"));
+          stagedDirs.push("themes");
+        }
+        if (withNativeUi && stageNativeSuiteDirectory(output, resolvedNativeApks)) {
+          stagedDirs.push("native-suite");
+        }
+        const apksOut = join(output, "apks");
+        mkdirSync(apksOut, { recursive: true });
+        for (const item of resolvedApks) {
+          if (item.apkFile !== undefined && item.entry.id !== "core") copyFileSync(item.apkFile, join(apksOut, `${item.entry.id}.apk`));
+        }
+        stagedDirs.push("apks");
+        if (extractedNative.length > 0) {
+          for (const record of extractedNative) {
+            const destination = join(output, record.item.src);
+            mkdirSync(dirname(destination), { recursive: true });
+            writeFileSync(destination, record.data, { flag: "wx" });
+          }
+          stagedDirs.push(`native-${arch}`);
+        }
+        const permissionFiles = writeSuitePrivappPermissions(output, suiteOwnApps(activeRegistryApps));
+        if (permissionFiles.length > 0) stagedDirs.push("permissions");
+        const overlayConfigFile = writeSuiteOverlayConfig(output, checked.modules);
+        stagedDirs.push("overlay-config");
+        const roles = writeHeirNextRolesOverlay(output, withNativeUi);
+        stagedDirs.push("roles");
+        const productFiles = target === "Cuttlefish" ? writeCuttlefishProductFiles(output) : null;
+        return { roles, permissionFiles, overlayConfigFile, productFiles };
+      });
+      const launcher = yield* stageSuiteLauncher({ output, apk: coreApk, aospSource, aapt, apksigner, target, moduleName: "HeirOS", packageName: checked.registry.corePackage, withLauncher3: checked.modules.launcher3.enabled });
+      stagedDirs.push(SUITE_LAUNCHER_DIR, SUITE_LAUNCHER_POLICY_DIR);
+      const effectiveStagedApps = launcher.headlessCore
+        ? stagedApps.map((app) => (app.id === "core" ? { ...app, defaultRoles: app.defaultRoles.filter((role) => role !== "ROLE_HOME") } : app))
+        : stagedApps;
+      const manifest = {
+        schemaVersion: 1,
+        target,
+        abi,
+        arch,
+        registrySha256: checked.registrySha256,
+        signerSha256: checked.signerSha256,
+        modules: checked.modules,
+        stagedDirectories: stagedDirs,
+        permissionFiles: stageOutputs.permissionFiles,
+        overlayConfigFile: stageOutputs.overlayConfigFile,
+        roleOverrides: stageOutputs.roles.roles,
+        launcher,
+        nativeLibraries: stagedNativeLibraries,
+        skippedThinAppIds,
+        nativeApps: stagedNativeApps,
+        apps: effectiveStagedApps,
+        claims: "suite staging only: not an image build, a boot, an update or acceptance",
+      };
+      yield* attempt(() => {
+        writeFileSync(join(output, "heir-suite.mk"), makefileContent, { flag: "wx" });
+        writeFileSync(join(output, "Android.bp"), blueprintContent, { flag: "wx" });
+        writeFileSync(join(output, "config.fs"), configFsContent, { flag: "wx" });
+        writeFileSync(join(output, "suite-stage-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx" });
+      });
+      return {
+        output,
+        makefile: join(output, "heir-suite.mk"),
+        blueprint: join(output, "Android.bp"),
+        configFs: join(output, "config.fs"),
+        ...(stageOutputs.productFiles !== null
+          ? {
+            androidProducts: stageOutputs.productFiles.androidProducts,
+            productMakefile: stageOutputs.productFiles.productMakefile,
+          }
+          : {}),
+        manifestFile: join(output, "suite-stage-manifest.json"),
+        ...manifest,
+      };
+    }
+    default:
+      return yield* new UsageError({ message: `suite takes validate or stage, not ${subcommand ?? "nothing"}` });
+  }
+});
+
+const publicationCheck = (argv: readonly string[]) => Effect.gen(function* () {
+  const found = yield* attempt(() => flags(argv, { valued: ["candidate", "prior"] }));
+  const candidate = found.values.candidate;
+  if (!candidate) return yield* new UsageError({ message: "publication-check needs --candidate FILE" });
+  const channelFile = place(CHANNEL);
+  if (found.values.prior) yield* loadUpdate(channelFile, found.values.prior, candidate);
+  else yield* loadCandidate(channelFile, candidate);
+  return { compatible: true };
+});
+
+const commands = { stage, "publication-check": publicationCheck, "launcher-check": launcherCheck, "source-request": pixelSource, descriptor: productionDescriptor, ota, verify, sign, record, keys, enroll, "enrollment-check": enrollmentCheck, "qualification-check": qualificationCheck, os, suite } as const;
+
+/** One `pnpm aosp` command, as an effect over Node's services. */
+export const aosp = (argv: readonly string[]) => dispatch(commands, argv, (message) => new UsageError({ message }));
+
+if (import.meta.main) await runCli(aosp(process.argv.slice(2)), USAGE, (failure) => failure instanceof UsageError);

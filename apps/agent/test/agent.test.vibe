@@ -1,0 +1,663 @@
+// spec/agent/index.md, "Story: Run Heir's agent on the phone"
+// eslint-disable-next-line @typescript-eslint/consistent-type-imports -- ConversationRecord is the schema `schema Created` decodes with, a value the projection ESLint reads does not show
+import { ConversationRecord, TurnController, createRuntimeJsonClient, defineRoutes } from "@elizaos/agent"
+import { describe, expect, it } from "@effect/vitest"
+import { CleanupReceipt } from "@elizaos/plugin-notes-client"
+import { verifyWorkerArtifact } from "@elizaos/plugin-workflow-worker"
+import { type RecordedRequest, type Reply, consentToSlack, packagedWorkflowWorker, said, slackNetwork, startSlackProvider } from "@repo/eliza-harness"
+import {
+  calendarEdits, configurationExit, coreActions, entryCarried, gmailChanges, googleAdmitted, launchViews, loadList, packedPlugins, productPluginName, proposalsAdmitted, refusedActions,
+  serviceAvailable, pageBodyLimits, viewsAdmitted, workerAdmitted,
+} from "../gen/agent.effect.vibe"
+import { type Running, call, hostFile, launchFor, listed, manifest, pinnedWorker, policy, readWorkerWithExtra, ready, socketBridge, startInboxBroker, startPhoneAgent, startRun, taskStorageKey } from "./phone.ts"
+
+type Run = Awaited<ReturnType<typeof startRun>>
+
+/** The pack's agent started over `state` as the phone starts it, ready, and stopped when the scope ends. */
+function phoneAgent(run: Run, state: string) {
+  return acquireRelease(
+    promise(async () => {
+      const running = startPhoneAgent(await launchFor(run.cloud, run.key, state), state, run.cloud, run.key)
+      await ready(running)
+      return running
+    }),
+    (running) => promise(() => running.stop()),
+  )
+}
+
+const client = (running: Running) => createRuntimeJsonClient({ bridge: () => socketBridge(running), startupTimeoutMs: 120_000, pollMs: 100, requestTimeoutMs: 60_000 })
+
+/** A route of the conversation the run opened, or of its room. */
+const conversational = (route: string) => route.startsWith("/api/conversations/") || route.startsWith("/api/turns/")
+
+/** A route naming the scheduled task or the trigger the run saved, whose module answers a record it does not hold exactly as the agent answers a route nothing serves. */
+const namesHeldRecord = (route: string) => route.startsWith("/api/scheduled-tasks/{id}") || route.startsWith("/api/triggers/{id}")
+
+/** A route naming a record the run does not hold: an event, a workflow, an alarm, a reminder or a proposal. */
+const namesUnheldRecord = (route: string) => /\{[a-zA-Z]+\}/.test(route) && !conversational(route) && !namesHeldRecord(route)
+
+/** A concrete path that probes route admission without targeting an existing record outside the test conversation. */
+const filled = (route: string, conversation: ConversationRecord, taskId: string, triggerId: string) => {
+  const id = route.startsWith("/api/scheduled-tasks/") ? taskId : route.startsWith("/api/triggers/") ? triggerId : conversation.id
+  const path = route
+    .replace("{id}", id)
+    .replace("{roomId}", conversation.roomId)
+    .replace("{eventId}", "no-such-event")
+    .replace("{nodeId}", "review")
+    .replace("{iteration}", "0")
+    .replace("{mutationId}", conversation.id)
+    .replace("{submissionId}", conversation.id)
+    .replace("{accountId}", "T0NOSUCHTEAM")
+    .replace("{channel}", "C0NOSUCHCHANNEL")
+    .replace("{channelId}", "C0NOSUCHCHANNEL")
+    .replace("{draftId}", "no-such-draft")
+  return path === "/api/scheduled-tasks" ? `${path}?ownerVisibleOnly=1` : path
+}
+
+/** The agent's own answer to a route no module or plugin serves. */
+const unserved = { status: 404, body: { error: "not_found" } }
+const answerOf = (status: number, body: string) => {
+  try { return { status, body: JSON.parse(body) as unknown } } catch { return { status, body } }
+}
+
+/** The collection a route naming one record by `{id}` belongs to, as `/api/triggers` for `/api/triggers/{id}`. */
+const collectionOf = (path: string) => /^(\/api\/[^{]+)\/\{id\}/.exec(path)?.[1]
+const ofListedCollection = (path: string) => {
+  const collection = collectionOf(path)
+  return collection !== undefined && listed().some((route) => route.path === collection)
+}
+const isUnserved = (answer: { status: number; body: unknown }) =>
+  answer.status === unserved.status && JSON.stringify(answer.body) === JSON.stringify(unserved.body)
+
+/**
+ * What a listed route answered, as the check expects it: a stream opened and sent something; a route naming a record
+ * the run does not hold answered as its plugin or module, not as the agent's own unserved route; any other route was
+ * found, or belongs to a listed collection whose module answers a missing record with the same not-found body.
+ */
+const served = (route: { path: string; stream?: boolean }, answer: { status: number; body: unknown }) =>
+  route.stream === true ? answer.status === 200 && typeof answer.body === "number" && answer.body > 0
+    : namesUnheldRecord(route.path) ? !isUnserved(answer)
+    : answer.status !== 404 || ofListedCollection(route.path)
+
+schema Created { conversation: ConversationRecord }
+schema Listed { conversations: { id: string }[] }
+schema History { messages: { id: string; timestamp: Schema.Int }[] }
+error MissingHistoryMessages { expected: number; received: number }
+schema Replied { fullText: string }
+error InboxTurnRefused { prompt: string; kind: string }
+const inboxTool = (name: "INBOX_READ" | "INBOX_COMPOSE_EMAIL", input: Record<string, string | number | string[]>, descriptionIncludes: string): Reply => ({ kind: "tool", name, input, descriptionIncludes })
+schema Interacted { success: boolean; result: { state?: { notes: { title: string; body: string }[] } } }
+schema Approvals { approvals: Schema.Unknown[] }
+schema WorkflowStatus { status: string; hostedNativeSourceProtocol?: number }
+schema Operation { id: string; available: boolean }
+schema Catalog { palette: { kind: string; operations: Operation[] }[] }
+schema ResidentScope { userId: string; organizationId: string; agentId: string; epoch: Schema.Int }
+const Receipts = Schema.Array(CleanupReceipt)
+schema CleanupQueue { success: boolean; data: Receipts }
+schema VoiceCreated { success: boolean; result: { data: { note: { id: string } }; state: { revision: Schema.Int } } }
+schema NoteRevision { success: boolean; data: { revision: Schema.Int } }
+schema CleanupStatus { status: string }
+schema RouteTasks { tasks: { taskId: string; promptInstructions: string }[] }
+schema SavedTrigger { trigger: { id: string } }
+
+describe("Build the pack only from the pinned eliza", () => {
+  // spec/agent/index.md, "A pack is admitted only when its manifest names the pinned commit, Node 26, the local speech module, the plugins it carries, the Heir product plugin, a pinned workflow worker and every allowed action"
+  // spec/agent/index.md, "Every package the bundle carries is the pinned eliza's, except the pack's entry and Heir's product plugin"
+  // spec/agent/index.md, "Only Android's native speech transport can call the resident recognizer"
+  // spec/agent/index.md, "The agent may run the actions the old phone's agent ran plus Heir's Clock, Reminders and Device Control actions, the wallet's action and the owner's Slack and Telegram actions, and every other action the bundle registers is listed as refused"
+  // spec/agent/index.md, "The pack carries the plugins the old phone's agent loaded, under the pinned eliza's names, and the launch loads them with the agent's own modules the old agent had"
+  // spec/agent/index.md, "A proposed device step goes through eliza's device-action module, and the phone says which steps it takes"
+  // spec/agent/index.md, "The launch names Home and every Heir app but Notes and Browser as a view the agent may show, by the id the phone opens it by"
+  // spec/agent/index.md, "The agent changes the owner's mail and calendar through Google only where the launch consents, and the pack's host file consents to neither"
+  // spec/agent/index.md, "Only Android's native control executor can post UI observations, poll queued operations, submit receipts, or fire native interrupts"
+  // spec/agent/index.md, "The page reaches exactly the routes its platform services call, and nothing else"
+  it("Build the pack only from the pinned eliza", async () => {
+    const built = manifest()
+    const registered = built.actions.map(({ name }) => name)
+    const { actions, plugins } = policy()
+    const host = hostFile()
+    expect({ plugins: [...built.plugins].sort(), productPlugin: built.productPlugin, localInference: built.localInference, worker: /^[a-f0-9]{64}$/.test(built.workflowWorkerSha256 ?? "") })
+      .toEqual({ plugins: [...packedPlugins].sort(), productPlugin: productPluginName, localInference: true, worker: true })
+    const gate = defineRoutes(listed())
+    const encoder = new TextEncoder()
+    const emptyBody = encoder.encode(JSON.stringify({ padding: "" })).length
+    for (const { path, bytes } of pageBodyLimits) {
+      const admittedAt = (size: number) => gate.admit({
+        method: "POST", target: path.replace(/\{[a-zA-Z]+\}/g, "x"), streamed: false,
+        body: encoder.encode(JSON.stringify({ padding: "x".repeat(size - emptyBody) })),
+      }).tag
+      expect([admittedAt(bytes), admittedAt(bytes + 1)], path).toEqual(["Admitted", "TooLarge"])
+    }
+    expect(gate.admit({ method: "GET", target: "/api/telegram/account/contacts", streamed: false, body: undefined }).tag).not.toBe("Admitted")
+    const native = listed("nativeRoutes")
+    expect(native).toEqual([
+      { method: "GET", path: "/api/heir-speech/scope", stream: false },
+      { method: "POST", path: "/api/asr/local-inference/live", stream: false },
+      { method: "GET", path: "/api/heir-runtime/scope", stream: false },
+      { method: "GET", path: "/api/workflow/status", stream: false },
+      { method: "GET", path: "/api/workflow/hosted/results", stream: false,
+        query: [{ key: "clientId", accepts: { kind: "pattern", pattern: "[A-Za-z0-9][A-Za-z0-9_-]{0,127}" } }] },
+      { method: "POST", path: "/api/workflow/hosted/results/ack", stream: false, maxBodyBytes: 1024 },
+      { method: "POST", path: "/api/heir-runtime/notes-recording-cleanup", stream: false, maxBodyBytes: 2048 },
+      { method: "POST", path: "/api/heir-control/observe", stream: false, maxBodyBytes: 1572864 },
+      { method: "GET", path: "/api/heir-control/next", stream: false },
+      { method: "POST", path: "/api/heir-control/receipt", stream: false, maxBodyBytes: 65536 },
+      { method: "POST", path: "/api/heir-control/interrupt", stream: false, maxBodyBytes: 2048 },
+      { method: "POST", path: "/api/host/scheduled-messages-review/prepare", stream: false, maxBodyBytes: 4096 },
+      { method: "POST", path: "/api/host/scheduled-messages-review", stream: false, maxBodyBytes: 4096 },
+    ])
+    expect(listed().some(({ path }) => ["/api/heir-speech/scope", "/api/asr/local-inference/live", "/api/heir-runtime/scope", "/api/heir-runtime/notes-recording-cleanup", "/api/notes/trash/recordings/complete", "/api/heir-control/observe", "/api/heir-control/next", "/api/heir-control/receipt", "/api/heir-control/interrupt", "/api/host/scheduled-messages-review/prepare", "/api/host/scheduled-messages-review"].includes(path))).toBe(false)
+    expect(plugins.product).toBe(productPluginName)
+    expect(registered).toContain("TELEGRAM_READ_DAY")
+    expect(registered).not.toContain("TELEGRAM_MESSAGES_TODAY")
+    expect(entryCarried(built.packages.map(({ name }) => name))).toBe(true)
+    expect(built.packages.filter(({ name }) => name.startsWith("@repo/") || name.startsWith("@heir/") || name === productPluginName).map(({ name }) => name).sort())
+      .toEqual(["@repo/agent-pack-entry", productPluginName].sort())
+    expect(Object.keys(actions.refused).sort()).toEqual(refusedActions(registered).sort())
+    expect(Object.keys(actions.refused)).toContain("CALCULATE")
+    expect({ loaded: plugins.load, proposals: proposalsAdmitted(plugins.load, actions.allowed) }).toEqual({ loaded: loadList, proposals: true })
+    expect({ google: googleAdmitted(host.google.gmailChanges, host.google.calendarEdits), consented: host.google }).toEqual({ google: true, consented: { gmailChanges, calendarEdits } })
+    expect(viewsAdmitted(host.views.map(({ id, label, path, aliases }) => ({ id, label, path, aliases: aliases ?? [] })))).toBe(true)
+    expect(host.views.filter(({ path }) => path.startsWith("/settings/")).map(({ id, path }) => [id, path])).toEqual([
+      ["account", "/settings/account"],
+      ["billing", "/settings/billing"],
+      ["ai", "/settings/ai"],
+      ["google", "/settings/google"],
+      ["updates", "/settings/updates"],
+      ["general", "/settings/general"],
+      ["display", "/settings/display"],
+      ["sound", "/settings/sound"],
+      ["notifications", "/settings/notifications"],
+      ["battery", "/settings/battery"],
+      ["privacy", "/settings/privacy"],
+      ["permissions", "/settings/permissions"],
+      ["chats", "/settings/chats"],
+    ])
+    expect(coreActions.every((name) => actions.allowed.includes(name))).toBe(true)
+    expect(Object.values(actions.refused).every((reason) => reason.trim() !== "")).toBe(true)
+    const worker = await packagedWorkflowWorker()
+    const closure = await runPromise(verifyWorkerArtifact(worker.runtimeDir))
+    expect(workerAdmitted(worker.sha256, built.workflowWorkerSha256 ?? "")).toBe(true)
+    expect(closure.manifest.files[worker.executable]).toBe(worker.sha256)
+    await expect(readWorkerWithExtra(worker.runtimeDir)).rejects.toMatchObject({ reason: "Unexpected worker file" })
+    const admitted = (target: string) => gate.admit({ method: "GET", target, streamed: false, body: undefined }).tag === "Admitted"
+    expect([
+      "/api/notifications?nativeTransport=true",
+      "/api/notifications?nativeTransport=true&nativeEpoch=00000000-0000-0000-0000-000000000000&afterSequence=1&throughSequence=5",
+      "/api/notifications?category=workflow&limit=50",
+    ].map(admitted)).toEqual([true, true, false])
+  })
+})
+
+describe("Run Heir's agent on the phone", () => {
+  // spec/agent/index.md, "The page reaches exactly the routes its platform services call, and nothing else"
+  // spec/agent/index.md, "The agent keeps its memory across restarts, without embeddings"
+  // spec/agent/index.md, "The agent swaps the owner's secrets and personal details out of what it sends the cloud"
+  // spec/agent/index.md, "The launch names the pack's pinned workflow worker, and the agent refuses any other with its configuration code"
+  // spec/agent/index.md, "The pack carries the plugins the old phone's agent loaded, under the pinned eliza's names, and the launch loads them with the agent's own modules the old agent had"
+  // spec/agent/index.md, "A proposed device step goes through eliza's device-action module, and the phone says which steps it takes"
+  // spec/agent/index.md, "The launch names Home and every Heir app but Notes and Browser as a view the agent may show, by the id the phone opens it by"
+  it.live("Run Heir's agent on the phone", () => scoped(effect {
+    const run = try acquireRelease(promise(() => startRun()), (started) => promise(() => started.stop()))
+    const phone = try Effect.try(() => run.place("phone"))
+    const conversation = try scoped(effect {
+      const first = try phoneAgent(run, phone)
+      const runtime = client(first)
+      const controller = new TurnController(runtime)
+      const { conversation: opened } = try Schema.decodeUnknownEffect(Created)(try promise(() => runtime.request("/api/conversations", { title: "Ask Arthur" })))
+      try promise(() => controller.bind(opened))
+      const result = try promise(() => controller.send({ text: "Remember the word heron." }, { stream: { onPreview: () => {} } }))
+      try Effect.try(() => expect(result.kind === "Replied" ? result.reply.text : result.kind).toContain("You said: Remember the word heron."))
+      // spec/agent/index.md, "The page names the query values each gated route can receive"
+      const history = `/api/conversations/${opened.id}/messages`
+      const latest = try promise(() => call(first, "GET", history))
+      const { messages } = try Schema.decodeUnknownEffect(Schema.fromJsonString(History))(latest.body)
+      const anchor = messages.at(-1)
+      const prior = messages.at(-2)
+      if (anchor === undefined || prior === undefined) throw new MissingHistoryMessages({ expected: 2, received: messages.length })
+      const id = encodeURIComponent(anchor.id)
+      const centered = `${history}?around=${id}`
+      const cursor = `${history}?before=${anchor.timestamp}&beforeId=${id}`
+      const older = `${cursor}&limit=1`
+      try Effect.try(() => {
+        const gate = defineRoutes(listed())
+        const admitted = (target: string) => gate.admit({ method: "GET", target, streamed: false, body: undefined }).tag === "Admitted"
+        expect([history, centered, older, `${older}&beforeId=${id}`, `${cursor}&limit=2`, `${history}?before=01&beforeId=${id}&limit=1`].map(admitted))
+          .toEqual([true, true, true, false, false, false])
+      })
+      const near = try promise(() => call(first, "GET", centered))
+      const edge = try promise(() => call(first, "GET", older))
+      const nearPage = try Schema.decodeUnknownEffect(Schema.fromJsonString(History))(near.body)
+      const edgePage = try Schema.decodeUnknownEffect(Schema.fromJsonString(History))(edge.body)
+      try Effect.try(() => expect([
+        latest.status, near.status, edge.status, nearPage.messages.some((message) => message.id === anchor.id), edgePage.messages.map(({ id }) => id),
+      ]).toEqual([200, 200, 200, true, [prior.id]]))
+
+      const createdAlarm = try promise(() => call(first, "POST", "/api/heir/clock/alarms", { hour: 7, minute: 30, label: "Wake up" }))
+      const createdReminder = try promise(() => call(first, "POST", "/api/heir/reminders/items", { title: "Buy heron seed", dueDate: "2026-11-25" }))
+      const title = "Route admission check"
+      const routine = try promise(() => call(first, "POST", "/api/personal-assistant/routines", { title, idempotencyKey: "route-admission", times: ["14:20"] }))
+      const listing = try promise(() => call(first, "GET", "/api/scheduled-tasks?ownerVisibleOnly=1"))
+      const saved = try Schema.decodeUnknownEffect(Schema.fromJsonString(RouteTasks))(listing.body)
+      const task = saved.tasks.find((one) => one.promptInstructions === title)
+      const queued = try promise(() => call(first, "POST", "/api/triggers", {
+        kind: "prompt", displayName: title, instructions: "Review the receipt", timezone: "UTC",
+        triggerType: "event", eventKind: "MESSAGE_SENT", wakeMode: "inject_now", enabled: false,
+      }))
+      const { trigger } = try Schema.decodeUnknownEffect(Schema.fromJsonString(SavedTrigger))(queued.body)
+      try Effect.try(() => expect({ alarm: createdAlarm.status, reminder: createdReminder.status, routine: routine.status, task: task !== undefined, trigger: queued.status }).toEqual({ alarm: 201, reminder: 201, routine: 201, task: true, trigger: 201 }))
+      const taskId = task?.taskId ?? ""
+      const unanswered: { method: string; route: string; answer: { status: number; body: unknown } }[] = []
+      for (const route of try Effect.try(() => listed())) {
+        const target = filled(route.path, opened, taskId, trigger.id)
+        const answer = route.stream === true
+          ? try promise(async () => {
+            const streamed = await runtime.stream(target, { text: "Again." })
+            const chunks: Uint8Array[] = []
+            for await (const chunk of streamed.body) chunks.push(chunk)
+            return { status: streamed.status, body: chunks.length as unknown }
+          })
+          : try promise(async () => {
+            const body = route.method === "GET" || route.method === "DELETE" ? undefined
+              : target.endsWith("/messages") ? { text: "Again." }
+              : route.path === "/api/triggers/{id}/execute" || route.path === "/api/scheduled-tasks/{id}/fire" ? { probe: true } : {}
+            const replied = await call(first, route.method, target, body)
+            return answerOf(replied.status, replied.body)
+          })
+        if (!served(route, answer)) unanswered.push({ method: route.method, route: route.path, answer })
+      }
+      try Effect.try(() => expect(unanswered).toEqual([]))
+      const created = try promise(() => call(first, "POST", "/api/notes/interact", { capability: "create-note", params: { content: "Heron food on Thursday" } }))
+      const notes = try promise(() => call(first, "POST", "/api/notes/interact", { capability: "get-notes", params: {} }))
+      const read = try Schema.decodeUnknownEffect(Schema.fromJsonString(Interacted))(notes.body)
+      try Effect.try(() => expect({ created: created.status, notes: read.result.state?.notes.map(({ title, body }) => body === "" ? title : `${title}\n${body}`) })
+        .toEqual({ created: 200, notes: ["Heron food on Thursday"] }))
+      const shown: Record<string, number> = {}
+      for (const id of ["notes", "browser", ...launchViews.map((view) => view.id)]) {
+        const prepared = try promise(() => call(first, "POST", `/api/views/${id}/navigate`, {
+          clientId: `journey-${id}`, delivery: "completed-action", prepareOnly: true, viewType: "gui", completedActionHandoffId: `open-${id}`,
+        }))
+        shown[id] = prepared.status
+      }
+      try Effect.try(() => expect(shown).toEqual(Object.fromEntries(["notes", "browser", ...launchViews.map((view) => view.id)].map((id) => [id, 200]))))
+      // spec/agent/index.md, "Only the phone's native channel can verify that a reviewed recording was erased"
+      const audioId = "retained-voice-at-home"
+      const captured = try promise(() => call(first, "POST", "/api/notes/interact", {
+        capability: "create-note", params: { content: "Recording to erase", color: "yellow", forceNew: true,
+          format: { kind: "voice", data: { recordingId: audioId, audio: { audioId, durationMs: 3000 } } } },
+      }))
+      const { result: voice } = try Schema.decodeUnknownEffect(Schema.fromJsonString(VoiceCreated))(captured.body)
+      const noteId = voice.data.note.id
+      const movedToTrash = try promise(() => call(first, "POST", "/api/notes/interact", {
+        capability: "delete-note", params: { id: noteId, expectedRevision: voice.state.revision },
+      }))
+      const state = try promise(() => call(first, "GET", "/api/notes/state"))
+      const { data: { revision } } = try Schema.decodeUnknownEffect(Schema.fromJsonString(NoteRevision))(state.body)
+      const erased = try promise(() => call(first, "POST", "/api/notes/trash/erase", { scope: "all", expectedRevision: revision }))
+      const pendingRecordings = () => call(first, "GET", "/api/notes/trash/recordings")
+      const beforePurge = try promise(pendingRecordings)
+      const { data: [receipt] } = try Schema.decodeUnknownEffect(Schema.fromJsonString(CleanupQueue))(beforePurge.body)
+      try Effect.try(() => expect({ status: [captured.status, movedToTrash.status, erased.status], ids: [receipt?.noteId, receipt?.audioId] })
+        .toEqual({ status: [200, 200, 200], ids: [noteId, audioId] }))
+      const answerScope = try promise(() => call(first, "GET", "/api/heir-runtime/scope"))
+      const scope = try Schema.decodeUnknownEffect(Schema.fromJsonString(ResidentScope))(answerScope.body)
+      const cleanup = "/api/heir-runtime/notes-recording-cleanup"
+      const wrongEpoch = try promise(() => call(first, "POST", cleanup, { phase: "prepare", receipt, scope: { ...scope, epoch: scope.epoch - 1 } }))
+      const prepared = try promise(() => call(first, "POST", cleanup, { phase: "prepare", receipt, scope }))
+      const readyToErase = try Schema.decodeUnknownEffect(Schema.fromJsonString(CleanupStatus))(prepared.body)
+      const proven = try promise(() => call(first, "POST", cleanup, { phase: "confirm", receipt, scope }))
+      const confirmed = try Schema.decodeUnknownEffect(Schema.fromJsonString(CleanupStatus))(proven.body)
+      const afterPurge = try promise(pendingRecordings)
+      const { data: remaining } = try Schema.decodeUnknownEffect(Schema.fromJsonString(CleanupQueue))(afterPurge.body)
+      try Effect.try(() => expect({ statuses: [wrongEpoch.status, prepared.status, proven.status], receipts: [readyToErase.status, confirmed.status], remaining })
+        .toEqual({ statuses: [403, 200, 200], receipts: ["pending", "confirmed"], remaining: [] }))
+      const proposals = try promise(() => call(first, "GET", "/api/approvals"))
+      const pending = try Schema.decodeUnknownEffect(Schema.fromJsonString(Approvals))(proposals.body)
+      try Effect.try(() => expect({ status: proposals.status, approvals: pending.approvals }).toEqual({ status: 200, approvals: [] }))
+      return opened
+    })
+    const second = try phoneAgent(run, phone)
+    const kept = try promise(() => call(second, "GET", "/api/conversations"))
+    const known = try Schema.decodeUnknownEffect(Schema.fromJsonString(Listed))(kept.body)
+    const answer = try promise(() => call(second, "POST", `/api/conversations/${conversation.id}/messages`, { text: "Which word?" }))
+    const { fullText } = try Schema.decodeUnknownEffect(Schema.fromJsonString(Replied))(answer.body)
+    const keptClock = try promise(() => call(second, "GET", "/api/heir/clock"))
+    const keptReminders = try promise(() => call(second, "GET", "/api/heir/reminders"))
+    try Effect.try(() => expect({ kept: known.conversations.some(({ id }) => id === conversation.id), status: answer.status, clockStatus: keptClock.status, remindersStatus: keptReminders.status })
+      .toEqual({ kept: true, status: 200, clockStatus: 200, remindersStatus: 200 }))
+    try Effect.try(() => {
+      expect(fullText).toContain("You said: Which word?")
+      expect(keptClock.body).toContain("Wake up")
+      expect(keptReminders.body).toContain("Buy heron seed")
+    })
+    const refused = try Effect.try(() => run.place("refused"))
+    const worker = { workflowWorker: { ...(try promise(() => pinnedWorker())), sha256: "0".repeat(64) } }
+    const launch = try promise(() => launchFor(run.cloud, run.key, refused, worker))
+    const code = try promise(() => startPhoneAgent(launch, refused, run.cloud, run.key).exited)
+    try Effect.try(() => expect(code).toBe(configurationExit))
+  }), 900_000)
+})
+
+schema WalletStanding { custody: string; canHold: boolean; accounts: Schema.Unknown[] }
+schema TaskStorage { taskStorage: string }
+
+schema SlackConsent { authorizeUrl: string }
+schema SlackSeed { ts: string }
+schema SlackReviews { drafts: { id: string; channel: string; destination: string; text: string; revision: Schema.Int; phase: string }[] }
+schema SlackPosted { phase: string }
+schema SlackRecapSaved { automation: { id: string } }
+schema SlackRecapHistory { messages: { role: string; text: string }[] }
+
+describe(`Ask about the Slack account I connected (spec/agent/index.md, "Slack questions use the owner's dated message history, and an exact Slack send waits for review")`, () => {
+  it.live("finds today's DM, recaps connected workspaces, and sends hello to Camilla only after review", () => scoped(effect {
+    const run = try acquireRelease(promise(() => startRun()), (started) => promise(() => started.stop()))
+    const slack = try acquireRelease(promise(() => startSlackProvider()), (provider) => promise(() => provider.stop()))
+    const system = "You are the owner's Slack assistant."
+    const phone = try Effect.try(() => run.place("phone"))
+    const agent = try acquireRelease(
+      promise(async () => {
+        const launch = await launchFor(run.cloud, run.key, phone, {
+          workflowWorker: await pinnedWorker(), character: { name: "Heir", system, bio: [] }, timeZone: "UTC",
+        })
+        const running = startPhoneAgent(launch, phone, run.cloud, run.key, taskStorageKey(), { preload: slackNetwork(slack.origin) })
+        await ready(running)
+        return running
+      }),
+      (running) => promise(() => running.stop()),
+    )
+    const connect = effect (team?: string) => {
+      const start = try promise(() => call(agent, "POST", "/api/slack/oauth/start", {}))
+      const { authorizeUrl } = try Schema.decodeUnknownEffect(Schema.fromJsonString(SlackConsent))(start.body)
+      const grant = try tryPromise(() => consentToSlack(slack.origin, authorizeUrl, team))
+      const connected = try promise(() => call(agent, "POST", "/api/slack/oauth/complete", grant))
+      try Effect.try(() => expect([start.status, connected.status], connected.body).toEqual([200, 200]))
+    }
+    try connect()
+
+    const seed = (channel: string, user: string, text: string, team = "T01HEIR") =>
+      tryPromise(() => said<unknown>(slack.origin + "/__control/inject", { body: { team_id: team, channel, user, text } }))
+    const incoming = "Maya says the review moved to Friday."
+    const outgoing = "I shared the review agenda."
+    const publicPost = "A public channel announcement about lunch."
+    const { ts } = try Schema.decodeUnknownEffect(SlackSeed)(try seed("D01MAYA", "U02MAYA", incoming))
+    try seed("D01MAYA", "U01OWNER", outgoing)
+    try seed("C01GENERAL", "U03DEVON", publicPost)
+    const marked = try promise(() => call(agent, "POST", "/api/slack/accounts/T01HEIR/conversations/D01MAYA/mark", { ts }))
+    try Effect.try(() => expect(marked.status, marked.body).toBe(200))
+    const today = new Date(Number(ts) * 1000).toISOString().slice(0, 10)
+
+    const runtime = client(agent)
+    const controller = new TurnController(runtime)
+    const { conversation } = try Schema.decodeUnknownEffect(Created)(try promise(() => runtime.request("/api/conversations", { title: "Ask Arthur about Slack" })))
+    try promise(() => controller.bind(conversation))
+    const ask = effect (prompt: string, replies: readonly Reply[], timeZone = "UTC") => {
+      for (const reply of replies) try tryPromise(() => said<unknown>(run.cloud.provider + "/operator/model", { body: { prompt, system, reply } }))
+      const answer = try promise(() => controller.send({ text: prompt, metadata: { observation: { view: "home", revision: 1, sensitive: false, timeZone } } }, { stream: { onPreview: () => {} } }))
+      return answer.kind === "Replied" ? answer.reply : { text: answer.kind, actionResults: [] }
+    }
+    const search = (query: string, descriptionIncludes: string): Reply => ({ kind: "tool", name: "SLACK_SEARCH_MESSAGES", input: { query, limit: 20 }, descriptionIncludes })
+    const heard = () => tryPromise(() => said<{ role: string; content?: unknown }[][]>(run.cloud.provider + "/operator/asked?system=" + encodeURIComponent(system)))
+    const reads = () => tryPromise(() => said<{ requests: RecordedRequest[] }>(slack.origin + "/__control/requests?path=/api/search.messages"))
+    const posts = () => tryPromise(() => said<{ requests: RecordedRequest[] }>(slack.origin + "/__control/requests?path=/api/chat.postMessage"))
+
+    const todayQuery = "to:me on:" + today
+    const { text: who } = try ask("Did anyone send me any messages on Slack today?", [search("to:me on:today", "to:me on:YYYY-MM-DD"), { kind: "text", parts: ["[answer] Maya Chen sent you a direct message today."] }])
+    const calls = try heard()
+    const firstEvidence = JSON.stringify(calls)
+    const examined = (try reads()).requests.map(({ body }) => body)
+    try Effect.try(() => {
+      const returned = calls.flatMap((call) => call.filter(({ role }) => role === "tool").map(({ content }) => content))
+      expect(examined, JSON.stringify({ calls: calls.length, returned, who })).toEqual([expect.objectContaining({ query: todayQuery })])
+      expect(firstEvidence.includes(incoming), JSON.stringify({ calls: calls.length, returned, who })).toBe(true)
+      expect(firstEvidence).toContain("Maya Chen")
+      expect([outgoing, publicPost, "Grabbing coffee and joining in 5."].every((text) => !firstEvidence.includes(text))).toBe(true)
+      expect(who).toContain("Maya Chen sent you a direct message today.")
+    })
+
+    const since = new Date(Number(ts) * 1000 - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const sentQuery = "from:me after:" + since
+    const receivedQuery = "to:me after:" + since
+    const { text: recap } = try ask("Summarize the Slack messages I’ve sent and received", [
+      search(sentQuery, "search from:me and to:me in separate calls"), search(receivedQuery, "past week"),
+      { kind: "text", parts: ["[answer] This week, you shared the agenda and Maya confirmed the review moved to Friday."] },
+    ])
+    const recapEvidence = JSON.stringify(try heard())
+    const searches = (try reads()).requests.map(({ body }) => body)
+    try Effect.try(() => {
+      expect(recapEvidence).toContain(outgoing)
+      expect(recapEvidence).toContain(incoming)
+      expect(recap).toContain("you shared the agenda and Maya confirmed the review moved to Friday")
+      expect(searches).toEqual([todayQuery, sentQuery, receivedQuery].map((query) => expect.objectContaining({ query })))
+    })
+
+    try ask('Send a message to Camilla on slack, titled "hello"', [
+      { kind: "tool", name: "SLACK_SEND_MESSAGE", input: { person: "Camilla", text: "hello" }, descriptionIncludes: "even if they are phrased as a title" },
+      { kind: "text", parts: ["[answer] Review your draft to Camilla in Slack."] },
+    ])
+    const waiting = try promise(() => call(agent, "GET", "/api/slack/drafts"))
+    const { drafts } = try Schema.decodeUnknownEffect(Schema.fromJsonString(SlackReviews))(waiting.body)
+    const [draft] = drafts
+    const beforeReview = (try posts()).requests
+    try Effect.try(() => expect({ drafts, beforeReview }).toEqual({
+      drafts: [expect.objectContaining({ destination: "Camilla", text: "hello", phase: "open" })], beforeReview: [],
+    }))
+    if (draft === undefined) return
+    const approve = () => call(agent, "POST", "/api/slack/drafts/" + draft.id + "/approve", { revision: draft.revision })
+    const approved = try promise(approve)
+    const sent = try Schema.decodeUnknownEffect(Schema.fromJsonString(SlackPosted))(approved.body)
+    try promise(approve)
+    const afterReview = (try posts()).requests.map(({ body }) => body)
+    try Effect.try(() => expect({ sent: sent.phase, writes: afterReview }).toEqual({
+      sent: "sent", writes: [expect.objectContaining({ channel: draft.channel, text: "hello" })],
+    }))
+
+    const window = try ask("Recap the Slack DMs in the saved October 27 window", [
+      {
+        kind: "tool", name: "SLACK_SEARCH_MESSAGES",
+        input: {
+          query: "on:yesterday to:me after:today on:2024-10-27",
+          startAt: "2024-10-27T03:39:00.000Z", endAt: "2024-10-27T03:40:00.000Z", limit: 20,
+        },
+        descriptionIncludes: "Describe the indexed search coverage",
+      },
+      { kind: "text", parts: ["[answer] Maya was grabbing coffee before joining."] },
+    ])
+    const windowSearch = (try reads()).requests.at(-1)?.body
+    const windowEvidence = JSON.stringify(window.actionResults.find(({ action }) => action === "SLACK_SEARCH_MESSAGES")?.data ?? {})
+    try Effect.try(() => {
+      expect(windowSearch).toMatchObject({ query: "to:me on:2024-10-27" })
+      expect(windowEvidence).toContain("Grabbing coffee and joining in 5.")
+      expect(windowEvidence).not.toContain("Let us align on the messaging rollout.")
+      expect(windowEvidence).toContain("indexed-search-page")
+    })
+
+    try connect("T02DESIGN")
+    const heirText = "The Heir team approved the synthetic release plan."
+    const designText = "Design Guild reviewed the synthetic typography proposal."
+    const omittedText = "The end of the long Design Guild note."
+    try seed("C01GENERAL", "U01OWNER", heirText)
+    try seed("D11SORA", "U12SORA", `${designText} ${"More design notes. ".repeat(300)}${omittedText}`, "T02DESIGN")
+
+    const zone = new Date().getUTCHours() < 12 ? "Asia/Dhaka" : "America/Regina"
+    const name = "Nightly communications recap"
+    const instruction = "Summarize Slack, Telegram and email for the day. Report any partial or unavailable source."
+    const create = try ask("Create a workflow every day at 10pm to summarize Slack, Telegram and email for the day", [
+      { kind: "tool", name: "WORKFLOW", input: { action: "create", name, instruction, cron: "0 22 * * *" } },
+    ], zone)
+    const saved = create.actionResults.find(({ action }) => action === "WORKFLOW")?.data
+    const { automation } = try Schema.decodeUnknownEffect(SlackRecapSaved)(saved)
+    const trigger = `/api/triggers/${automation.id}`
+    const recorded = try promise(() => call(agent, "GET", trigger))
+    try Effect.try(() => expect(answerOf(recorded.status, recorded.body)).toMatchObject({ status: 200, body: {
+      trigger: { program: "communications-recap-v1", deliveryConversationId: conversation.id, timezone: zone, enabled: true },
+    } }))
+
+    const fired = `Scheduled trigger "${name}" fired. Do this now: ${instruction}`
+    const recordedPrompt = JSON.stringify(fired).slice(1, -1)
+    const summary = "The Heir team approved the release plan. Design Guild reviewed typography."
+    const previousSearches = (try reads()).requests.length
+    try tryPromise(() => said<unknown>(run.cloud.provider + "/operator/model", {
+      body: { prompt: fired, system, reply: { kind: "text", parts: [`[answer] ${summary}`] } },
+    }))
+    const executed = try promise(() => call(agent, "POST", `${trigger}/execute`, {}))
+    const searched = (try reads()).requests.slice(previousSearches)
+    const provided = (try heard()).map((batch) => JSON.stringify(batch)).filter((batch) => batch.includes(recordedPrompt)).join("\n")
+    const history = try promise(() => call(agent, "GET", `/api/conversations/${conversation.id}/messages`))
+    const { messages } = try Schema.decodeUnknownEffect(Schema.fromJsonString(SlackRecapHistory))(history.body)
+    const report = messages.at(-1)
+    const newPosts = (try posts()).requests.length - afterReview.length
+    try Effect.try(() => {
+      expect(answerOf(executed.status, executed.body)).toEqual({ status: 200, body: { ok: true, result: { status: "success" } } })
+      expect(searched.map(({ body }) => body)).toEqual(Array.from({ length: 2 }, () =>
+        expect.objectContaining({ query: expect.stringMatching(/^after:\d{4}-\d{2}-\d{2} before:\d{4}-\d{2}-\d{2}$/u) })))
+      expect(new Set(searched.map(({ headers }) => headers.authorization)).size).toBe(2)
+      expect(provided).toContain(heirText)
+      expect(provided).toContain(designText)
+      expect(provided).not.toContain(omittedText)
+      expect([history.status, report?.role]).toEqual([200, "assistant"])
+      expect(report?.text).toContain(summary)
+      expect(report?.text).toContain("Slack: partial")
+      expect(report?.text).toContain("Heir Team complete")
+      expect(report?.text).toMatch(/Design Guild partial[^)\n]*incomplete/u)
+      expect(newPosts).toBe(0)
+    })
+  }), 300_000)
+})
+
+describe("Make the wallet on the signed-in phone", () => {
+  // spec/agent/index.md, "The wallet can be made only on a launch with the signed-in account's storage key"; spec/agent/index.md, "The wallet runs on Sepolia and Solana's devnet until its keys can be backed up"
+  it.live("Only an owner with a storage key can make a wallet, once, on the two test networks", () => scoped(effect {
+    const run = try acquireRelease(promise(() => startRun()), (started) => promise(() => started.stop()))
+    const phone = try Effect.try(() => run.place("wallet"))
+    const standing = (body: string) => Schema.decodeUnknownEffect(Schema.fromJsonString(WalletStanding))(body)
+    try scoped(effect {
+      const keyless = try phoneAgent(run, phone)
+      const before = try promise(() => call(keyless, "GET", "/api/wallet"))
+      const refused = try promise(() => call(keyless, "POST", "/api/wallet", {}))
+      const held = try standing(before.body)
+      try Effect.try(() => expect([before.status, held, refused.status]).toEqual([200, { custody: "none", canHold: false, accounts: [] }, 409]))
+    })
+    const keyed = try acquireRelease(
+      promise(async () => {
+        const running = startPhoneAgent(await launchFor(run.cloud, run.key, phone), phone, run.cloud, run.key, taskStorageKey())
+        await ready(running)
+        return running
+      }),
+      (running) => promise(() => running.stop()),
+    )
+    const before = try promise(() => call(keyed, "GET", "/api/wallet"))
+    const made = try promise(() => call(keyed, "POST", "/api/wallet", {}))
+    const after = try promise(() => call(keyed, "GET", "/api/wallet"))
+    const storage = try promise(() => call(keyed, "GET", "/api/tasks/storage"))
+    const empty = try standing(before.body)
+    const created = try standing(made.body)
+    const current = try standing(after.body)
+    const again = try promise(() => call(keyed, "POST", "/api/wallet", {}))
+    const repeated = try standing(again.body)
+    const tasks = try Schema.decodeUnknownEffect(Schema.fromJsonString(TaskStorage))(storage.body)
+    try Effect.try(() => {
+      expect([before.status, made.status, after.status, again.status, storage.status, tasks.taskStorage]).toEqual([200, 200, 200, 200, 200, "ok"])
+      expect(empty).toEqual({ custody: "none", canHold: true, accounts: [] })
+      expect(created).toMatchObject({ custody: "ready", canHold: true, accounts: [
+        { family: "evm", chainId: "11155111", connected: true, address: expect.stringMatching(/^0x[0-9a-fA-F]{40}$/) },
+        { family: "solana", chainId: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG", connected: true, address: expect.stringMatching(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/) },
+      ] })
+      expect([current, repeated]).toEqual([created, created])
+    })
+  }), 300_000)
+})
+
+describe("Give the plugins the phone's device services, and say plainly which it cannot give yet", () => {
+  // spec/agent/index.md, "The pack's entry gives the workflow plugin the enrolled phone's steps and Maps its saved places"
+  // spec/agent/index.md, "The native digest sources the phone does not give its plugins yet are named, and nothing in the pack fakes them"
+  it.live("Give the plugins the phone's device services, and say plainly which it cannot give yet", () => scoped(effect {
+    const run = try acquireRelease(promise(() => startRun()), (started) => promise(() => started.stop()))
+    const agent = try phoneAgent(run, try Effect.try(() => run.place("phone")))
+    const workflows = try promise(() => call(agent, "GET", "/api/workflow/status"))
+    const engine = try Schema.decodeUnknownEffect(Schema.fromJsonString(WorkflowStatus))(workflows.body)
+    const offered = try promise(() => call(agent, "GET", "/api/workflow/phone/catalog"))
+    const catalog = try Schema.decodeUnknownEffect(Schema.fromJsonString(Catalog))(offered.body)
+    const calendarRange = catalog.palette.flatMap(({ operations }) => operations).find(({ id }) => id === "calendar_range")
+    try Effect.try(() => expect({ status: workflows.status, engine: engine.status, native: engine.hostedNativeSourceProtocol !== undefined, catalog: offered.status, deviceStep: calendarRange?.available })
+      .toEqual({ status: 200, engine: "ready", native: serviceAvailable("workflow-native-digests"), catalog: 200, deviceStep: serviceAvailable("workflow-device") }))
+  }), 300_000)
+})
+
+it.live(`Read queried Gmail and hand blank unsent drafts to the phone (spec/agent/index.md, "Inbox reads today's incoming mail or important reply candidates through the connected account")`, () => scoped(effect {
+  const zone = "America/New_York"
+  const broker = try acquireRelease(promise(() => startInboxBroker(zone)), (started) => promise(() => started.stop()))
+  const run = try acquireRelease(promise(() => startRun()), (started) => promise(() => started.stop()))
+  const state = try Effect.try(() => run.place("inbox-asks"))
+  const system = "Resident Inbox journeys with the owner's Gmail read broker."
+  const agent = try acquireRelease(
+    promise(async () => {
+      const launch = await launchFor(run.cloud, run.key, state, {
+        character: { name: "Heir", system, bio: [] }, workflowWorker: await pinnedWorker(), timeZone: zone,
+      })
+      const running = startPhoneAgent(launch, state, run.cloud, run.key, taskStorageKey(), { environment: broker.environment })
+      await ready(running)
+      return running
+    }),
+    (running) => promise(() => running.stop()),
+  )
+  const runtime = client(agent)
+  const controller = new TurnController(runtime)
+  const { conversation } = try Schema.decodeUnknownEffect(Created)(try promise(() => runtime.request("/api/conversations", { title: "Ask Arthur about Inbox" })))
+  try promise(() => controller.bind(conversation))
+  const uiClientId = "inbox-journey"
+  const metadata = {
+    observation: { view: "home", revision: 1, sensitive: false, timeZone: zone },
+    viewDelivery: "completed-action" as const, viewClientId: uiClientId,
+    voiceUi: { viewDelivery: "completed-action" as const, uiClientId, uiViews: ["home", "inbox"], uiTimeZone: zone },
+  }
+  const ask = effect (prompt: string, tool: Reply, answer: string, keyed = true) => {
+    const text: Reply = { kind: "text", parts: [`[answer] ${answer}`] }
+    for (const reply of [tool, text]) try tryPromise(() => said<unknown>(`${run.cloud.provider}/operator/model`, { body: { ...(keyed ? { prompt } : {}), system, reply } }))
+    return try promise(() => controller.send({ text: prompt, metadata }, { stream: { onPreview: () => {} } }))
+  }
+  const today = try ask("Who did I get emails from today?", inboxTool("INBOX_READ", { purpose: "today", limit: 25 }, "use purpose today"), "Camilla emailed you today.")
+  const important = try ask("Do I need to respond to any important emails?", inboxTool("INBOX_READ", { purpose: "reply-needed", limit: 25 }, "use purpose reply-needed"), "Camilla asked you to confirm the agenda by tomorrow.")
+  const read = try tryPromise(() => said<unknown>(`${run.cloud.provider}/operator/asked?system=${encodeURIComponent(system)}`))
+  const evidence = JSON.stringify(read)
+  try Effect.try(() => {
+    expect(broker.queries).toEqual([broker.incomingQuery, broker.importantQuery])
+    expect(evidence).toContain(`incoming mail for ${broker.date} (${zone})`)
+    expect(evidence).toContain("Could you confirm the agenda by tomorrow?")
+    expect(evidence).not.toContain("Yesterday's note")
+    expect(evidence).not.toContain("An outgoing email")
+    expect(today.kind === "Replied" ? today.reply.text : today.kind).toContain("Camilla emailed you today.")
+    expect(important.kind === "Replied" ? important.reply.text : important.kind).toContain("confirm the agenda by tomorrow")
+  })
+  const recap = try ask("Summarize today's sent and received email", inboxTool("INBOX_READ", {
+    purpose: "today", limit: 25, startAt: broker.recap.startAt, endAt: broker.recap.endAt,
+  }, "give the UTC startAt and endAt"), "Camilla requested an agenda confirmation, and you sent one email.")
+  try Effect.try(() => {
+    expect(broker.queries).toEqual([broker.incomingQuery, broker.importantQuery, broker.recap.query])
+    const data = recap.kind === "Replied" ? recap.reply.actionResults.find(({ action }) => action === "INBOX_READ")?.data : undefined
+    expect(data).toMatchObject({ scope: "headers-and-snippets", complete: true, messages: [
+      { id: "today", direction: "received" }, { id: "sent", direction: "sent" },
+    ] })
+  })
+  const drafts: { prompt: string; input: Record<string, string[]>; values: object }[] = [
+    { prompt: "Create a new email to alex.rivera@example.com", input: { to: ["alex.rivera@example.com"] }, values: { mode: "local-compose", emailDraft: { version: 1, to: ["alex.rivera@example.com"], subject: "", body: "" } } },
+    { prompt: "Create a new email to my contact Alex Rivera", input: { toContacts: ["Alex Rivera"] }, values: { mode: "local-compose", emailDraft: { version: 1, to: [], contacts: ["Alex Rivera"], subject: "", body: "" } } },
+  ]
+  for (const { prompt, input, values } of drafts) {
+    const prepared = try ask(prompt, inboxTool("INBOX_COMPOSE_EMAIL", input, "Call at once with what was said"), "Your draft is ready to review.", input.to === undefined)
+    if (prepared.kind !== "Replied") throw new InboxTurnRefused({ prompt, kind: prepared.kind })
+    const receipt = prepared.reply.actionResults.find(({ action }) => action === "INBOX_COMPOSE_EMAIL")
+    if (receipt === undefined) {
+      const requests = try tryPromise(() => said<readonly (readonly { role: string; name?: string; content?: unknown }[])[]>(`${run.cloud.provider}/operator/asked?system=${encodeURIComponent(system)}`))
+      const tools = requests.slice(-3).flatMap((messages) => messages.filter(({ role }) => role === "tool"))
+      throw new InboxTurnRefused({ prompt, kind: `${prepared.reply.text} ${JSON.stringify(tools).slice(-2000)}` })
+    }
+    try Effect.try(() => {
+      const draftValues = Schema.decodeUnknownSync(Schema.Struct({ values: Schema.Struct({
+        mode: Schema.String,
+        emailDraft: Schema.Record(Schema.String, Schema.Unknown),
+      }) }))(receipt.data).values
+      expect(draftValues, prepared.reply.text).toMatchObject(values)
+      expect(draftValues.emailDraft.requestMessageId).toBe(prepared.reply.userMessageId)
+    })
+  }
+}), 300_000)

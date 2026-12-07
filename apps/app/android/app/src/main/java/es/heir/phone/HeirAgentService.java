@@ -1,0 +1,662 @@
+// spec/agent/index.md, "Story: Run Heir's agent on the phone"; spec/app/platform/adoption.md, "The earlier store is brought in only for the account that signed in to the earlier Heir"; spec/app/settings/preferences.md, "The agent is launched allowed to change Gmail and Calendar exactly as the phone last read or saved, allowed neither once it could not read them, and Heir says nothing of it before the first answer"; spec/app/workflows/recap.md, "Story: Let a recap read my Phone Messages"
+package es.heir.phone;
+
+import es.heir.phone.ipc.HeirPreferencesProvider;
+import es.heir.phone.linux.HeirLinuxLoopbackBridge;
+import es.heir.phone.overlay.HeirControlRuntimeBridge;
+import es.heir.phone.runtime.RuntimeUpdatePause;
+import es.heir.phone.ipc.HeirIpcContract;
+import es.heir.phone.ipc.HeirScheduledMessagesReader;
+import es.heir.phone.ipc.ScheduledMessagesWire;
+import es.heir.phone.localllm.HeirLocalInferenceHost;
+import es.heir.phone.localllm.HeirLocalLlmCatalog;
+import es.heir.phone.localllm.HeirLocalModelManager;
+import ai.eliza.os.agent.AgentChannel;
+import ai.eliza.os.agent.AgentConfig;
+import ai.eliza.os.agent.AgentCredentials;
+import ai.eliza.os.agent.AgentService;
+import ai.eliza.os.agent.ChannelPolicy.CallerKind;
+import ai.eliza.os.agent.ChannelPolicy.Outcome;
+import ai.eliza.os.agent.ScheduledMessagesTransport;
+import ai.eliza.os.agent.inference.InferenceHost;
+import ai.eliza.plugins.messages.ScheduledMessageReader;
+import ai.eliza.plugins.signin.CredentialReader;
+import ai.eliza.plugins.signin.DeviceCustody;
+import ai.eliza.voice.LocalInferenceHost;
+import ai.eliza.voice.VoiceAssets;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.role.RoleManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.os.CancellationSignal;
+import android.os.OperationCanceledException;
+import android.os.UserManager;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.BooleanSupplier;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+public final class HeirAgentService extends AgentService {
+  private static final String STORE = "heir-agent";
+  private static final String GMAIL = "google-gmail-changes";
+  private static final String CALENDAR = "google-calendar-edits";
+
+  private static final String SPEECH_SOCKET = "HEIR_LOCAL_SPEECH_SOCKET";
+  private static final String LOCAL_LLM_SOCKET = "HEIR_LOCAL_LLM_SOCKET";
+  private static final String AI_MODE_ENV = "HEIR_AI_MODE";
+  private static final String LLM_MODE_ENV = "HEIR_LLM_MODE";
+  private static final String VOICE_MODE_ENV = "HEIR_VOICE_MODE";
+  private static final String LOCAL_MODEL_ENV = "HEIR_LOCAL_MODEL";
+  private static final String LOCAL_LLM_MODE_PATH = "/api/heir/local-llm/mode";
+  private static final Object CONSENT_LOCK = new Object();
+  private static final Object AI_MODE_LOCK = new Object();
+  private static final Object SHARED_SPEECH_LOCK = new Object();
+  private static final ExecutorService MODE_SYNC_EXECUTOR = Executors.newSingleThreadExecutor(task -> {
+    Thread thread = new Thread(task, "HeirLlmModeSync");
+    thread.setDaemon(true);
+    return thread;
+  });
+  private static final ExecutorService MESSAGES_READS = Executors.newSingleThreadExecutor(task -> {
+    Thread thread = new Thread(task, "HeirScheduledMessages");
+    thread.setDaemon(true);
+    return thread;
+  });
+  private static SpeechHost sharedSpeech;
+  private static AutoCloseable pendingStartModeSync;
+
+  private record SpeechHost(String name, InferenceHost host) {}
+
+  private AgentCredentials.Account launchAccount() {
+    try {
+      AgentCredentials.Active active = credentials().current();
+      return active == null ? null : active.account();
+    } catch (Exception unavailable) {
+      return null;
+    }
+  }
+
+  /** Resolves the persisted LLM mode ({@code local}, {@code cloud}, or {@code own-key}) with legacy {@code heir.aiMode} fallback. */
+  public static String resolvedLlmMode(Context context) {
+    if (context == null) return "cloud";
+    Context appContext = context.getApplicationContext();
+    String llmPref = HeirPreferencesProvider.readForCore(appContext, HeirIpcContract.KEY_LLM_MODE);
+    if (llmPref != null && HeirLocalModelManager.VALID_MODES.contains(llmPref.trim())) {
+      return llmPref.trim();
+    }
+    String legacyPref = HeirPreferencesProvider.readForCore(appContext, HeirIpcContract.KEY_AI_MODE);
+    if (legacyPref != null && HeirLocalModelManager.VALID_MODES.contains(legacyPref.trim())) {
+      return legacyPref.trim();
+    }
+    return HeirLocalModelManager.shared(appContext).mode();
+  }
+
+  /** True when the owner selected on-device Local LLM mode in shared preferences or model state. */
+  public static boolean isLocalLlmMode(Context context) {
+    return "local".equals(resolvedLlmMode(context));
+  }
+
+  /** True when the owner selected on-device Local Voice mode ({@code heir.voiceMode}, falling back to legacy {@code heir.aiMode}). */
+  public static boolean isLocalVoiceMode(Context context) {
+    if (context == null) return false;
+    Context appContext = context.getApplicationContext();
+    String voicePref = HeirPreferencesProvider.readForCore(appContext, HeirIpcContract.KEY_VOICE_MODE);
+    if (voicePref != null) {
+      String trimmed = voicePref.trim();
+      if ("local".equals(trimmed)) return true;
+      if ("cloud".equals(trimmed)) return false;
+    }
+    String legacyPref = HeirPreferencesProvider.readForCore(appContext, HeirIpcContract.KEY_AI_MODE);
+    return legacyPref != null && "local".equals(legacyPref.trim());
+  }
+
+  /** Compatibility alias for {@link #isLocalLlmMode(Context)}. */
+  public static boolean isLocalAiMode(Context context) {
+    return isLocalLlmMode(context);
+  }
+
+  /** True when a non-expired Eliza Cloud device credential is held in custody. */
+  public static boolean hasCloudCredentials(Context context) {
+    if (context == null) return false;
+    try {
+      CredentialReader.Credential active = DeviceCustody
+        .reader(context.getApplicationContext(), BuildConfig.CLOUD_API_ORIGIN)
+        .current();
+      return active != null
+        && active.account() != null
+        && active.account().complete()
+        && (active.keyExpiresAt() <= 0L || active.keyExpiresAt() > System.currentTimeMillis());
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
+  }
+
+  /**
+   * True when the zero-cloud {@link HeirLocalAgentRunner} should supervise Node 26 (on-device LLM
+   * selected without Cloud credentials). When signed in, {@link AgentService} stays resident and
+   * hot-switches LLM routing per turn with zero restart.
+   */
+  public static boolean shouldUseLocalRunner(Context context) {
+    return isLocalLlmMode(context) && !hasCloudCredentials(context);
+  }
+
+  /** Unified resident agent status across both zero-cloud local runner and Cloud {@link AgentService}. */
+  public static JSONObject status(Context context) {
+    if (context == null) return AgentService.status(null);
+    Context appContext = context.getApplicationContext();
+    HeirLocalAgentRunner runner = HeirLocalAgentRunner.shared(appContext);
+    if (runner.isActive() || shouldUseLocalRunner(appContext)) {
+      return runner.statusJson();
+    }
+    return AgentService.status(appContext);
+  }
+
+  /** Subscribes to status updates from both {@link AgentService} and {@link HeirLocalAgentRunner}. */
+  public static AutoCloseable observe(Runnable observer) {
+    AutoCloseable upstream = AgentService.observe(observer);
+    AutoCloseable local = HeirLocalAgentRunner.observe(observer);
+    return () -> {
+      closeQuietly(upstream);
+      closeQuietly(local);
+    };
+  }
+
+  /** Subscribes to ready signals from both {@link AgentService} and {@link HeirLocalAgentRunner}. */
+  public static AutoCloseable onReady(Runnable observer) {
+    AutoCloseable upstream = AgentService.onReady(observer);
+    AutoCloseable local = HeirLocalAgentRunner.onReady(observer);
+    return () -> {
+      closeQuietly(upstream);
+      closeQuietly(local);
+    };
+  }
+
+  /**
+   * True when this process belongs to the active foreground Android user. Secondary background
+   * users must not keep a duplicate resident Node and speech runtime pinned in RAM on 8 GB devices.
+   */
+  public static boolean isForegroundUser(Context context) {
+    if (context == null) return false;
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true;
+    try {
+      UserManager users = context.getSystemService(UserManager.class);
+      return users == null || users.isUserForeground();
+    } catch (RuntimeException unavailable) {
+      return true;
+    }
+  }
+
+  /** Starts the resident agent in zero-cloud local mode or Cloud mode as configured. */
+  public static void startAgent(Context context) {
+    if (context == null) return;
+    Context appContext = context.getApplicationContext();
+    if (!isForegroundUser(appContext)) {
+      stopAgent(appContext);
+      return;
+    }
+    if (shouldUseLocalRunner(appContext)) {
+      launchLocalRunner(appContext, false);
+      AgentService.stop(appContext);
+      return;
+    }
+    HeirLocalAgentRunner.shared(appContext).stop();
+    HeirControlRuntimeBridge.attach(appContext);
+    AgentService.start(appContext);
+  }
+
+  /** Stops whichever resident agent supervisor is running. */
+  public static void stopAgent(Context context) {
+    if (context == null) return;
+    Context appContext = context.getApplicationContext();
+    teardownLocalRuntime(appContext);
+    AgentService.stop(appContext);
+  }
+
+  /** Restarts the resident agent in the currently active AI mode. */
+  public static void restartAgent(Context context) {
+    if (context == null) return;
+    Context appContext = context.getApplicationContext();
+    if (!isForegroundUser(appContext)) {
+      stopAgent(appContext);
+      return;
+    }
+    if (shouldUseLocalRunner(appContext)) {
+      launchLocalRunner(appContext, true);
+      AgentService.stop(appContext);
+      return;
+    }
+    HeirLocalAgentRunner.shared(appContext).stop();
+    HeirControlRuntimeBridge.attach(appContext);
+    String state = AgentService.status(appContext).optString("state", "");
+    if ("running".equals(state) || "starting".equals(state)) {
+      AgentService.restart(appContext);
+    } else {
+      AgentService.start(appContext);
+    }
+  }
+
+  /** Launches the local inference host, speech host, and zero-cloud local runner directly for debug self-tests. */
+  static void startLocalForSelfTest(Context context) {
+    if (context == null) return;
+    Context appContext = context.getApplicationContext();
+    launchLocalRunner(appContext, false);
+    AgentService.stop(appContext);
+  }
+
+  @Override public void onCreate() {
+    super.onCreate();
+    HeirNotificationChannels.describe(this);
+    HeirControlRuntimeBridge.attach(this);
+  }
+
+  @Override protected NotificationChannel runtimeNotificationChannel() {
+    return HeirNotificationChannels.configureAgentStatusChannel(super.runtimeNotificationChannel());
+  }
+
+  @Override protected Notification runtimeNotification() {
+    return HeirNotificationChannels.configureAgentStatusNotification(this, super.runtimeNotification());
+  }
+
+  @Override public int onStartCommand(Intent intent, int flags, int startId) {
+    String action = intent == null ? null : intent.getAction();
+    if (ACTION_STOP.equals(action)) {
+      HeirLocalAgentRunner.shared(this).stop();
+      return super.onStartCommand(intent, flags, startId);
+    }
+    if (!isForegroundUser(this)) {
+      teardownLocalRuntime(this);
+      return super.onStartCommand(new Intent(this, HeirAgentService.class).setAction(ACTION_STOP), flags, startId);
+    }
+    if (shouldUseLocalRunner(this)) {
+      launchLocalRunner(this, ACTION_RESTART.equals(action));
+      return super.onStartCommand(new Intent(this, HeirAgentService.class).setAction(ACTION_STOP), flags, startId);
+    }
+    HeirLocalAgentRunner.shared(this).stop();
+    return super.onStartCommand(intent, flags, startId);
+  }
+
+  @Override protected void configureLaunch(Map<String, String> variables) throws LaunchRefused {
+    if (!isForegroundUser(this)) {
+      throw new LaunchRefused("Resident agent runs only for the foreground user");
+    }
+    if (shouldUseLocalRunner(this)) {
+      throw new LaunchRefused("Local AI mode uses HeirLocalAgentRunner");
+    }
+    RuntimeUpdatePause.beforeStart();
+    HeirLegacyAgentArchive.prepareLaunch(this, launchAccount(), variables);
+    configureLocalLlm(this, variables);
+    String speechName = ensureSpeechHost(this);
+    if (speechName != null) {
+      variables.put(SPEECH_SOCKET, speechName);
+    }
+  }
+
+  private static void launchLocalRunner(Context context, boolean restart) {
+    Context appContext = context.getApplicationContext();
+    RuntimeUpdatePause.beforeStart();
+    HeirControlRuntimeBridge.attach(appContext);
+    Map<String, String> variables = new LinkedHashMap<>();
+    configureLocalLlm(appContext, variables);
+    variables.put(AI_MODE_ENV, "local");
+    variables.put(LLM_MODE_ENV, "local");
+    String speechName = ensureSpeechHost(appContext);
+    if (speechName != null) {
+      variables.put(SPEECH_SOCKET, speechName);
+    }
+    HeirLocalAgentRunner runner = HeirLocalAgentRunner.shared(appContext);
+    if (restart) {
+      runner.restart(variables, kept(appContext));
+    } else {
+      runner.start(variables, kept(appContext));
+    }
+  }
+
+  private static void configureLocalLlm(Context context, Map<String, String> variables) {
+    HeirLocalModelManager manager = HeirLocalModelManager.shared(context);
+    String llmMode = resolvedLlmMode(context);
+    String voiceMode = isLocalVoiceMode(context) ? "local" : "cloud";
+    String prefModel = HeirPreferencesProvider.readForCore(context, HeirIpcContract.KEY_LOCAL_MODEL);
+    String localModel = prefModel != null && !prefModel.isBlank()
+      ? prefModel.trim()
+      : manager.activeModelId();
+    if (localModel == null || localModel.isBlank()) {
+      localModel = HeirLocalLlmCatalog.DEFAULT_MODEL_ID;
+    }
+    if (!llmMode.equals(manager.mode()) || !localModel.equals(manager.activeModelId())) {
+      try {
+        manager.setMode(llmMode, HeirLocalLlmCatalog.byId(localModel) != null ? localModel : null);
+      } catch (Exception ignored) {
+      }
+    }
+    manager.fetchSelectedWhenLocal();
+    variables.put(AI_MODE_ENV, llmMode);
+    variables.put(LLM_MODE_ENV, llmMode);
+    variables.put(VOICE_MODE_ENV, voiceMode);
+    variables.put(LOCAL_MODEL_ENV, localModel);
+    try {
+      HeirLocalInferenceHost localHost = HeirLocalInferenceHost.shared(context);
+      localHost.start();
+      variables.put(LOCAL_LLM_SOCKET, localHost.socketPath().toString());
+    } catch (IOException | RuntimeException unavailable) {
+    }
+  }
+
+  private static String ensureSpeechHost(Context context) {
+    synchronized (SHARED_SPEECH_LOCK) {
+      if (sharedSpeech != null) return sharedSpeech.name();
+    }
+    SpeechHost started;
+    try {
+      Context appContext = context.getApplicationContext();
+      String name = "heir-talk-" + UUID.randomUUID();
+      File models = new File(appContext.getNoBackupFilesDir(), "resident-speech-models");
+      if (!models.isDirectory() && !models.mkdirs()) return null;
+      started = new SpeechHost(name, LocalInferenceHost.start(appContext, name, VoiceAssets.install(appContext), models));
+    } catch (IOException | IllegalStateException | LinkageError unavailable) {
+      return null;
+    }
+    synchronized (SHARED_SPEECH_LOCK) {
+      if (sharedSpeech == null) {
+        sharedSpeech = started;
+        return started.name();
+      }
+      String existing = sharedSpeech.name();
+      started.host().stop();
+      return existing;
+    }
+  }
+
+  /**
+   * Synchronizes {@code HeirLocalModelManager} and hot-notifies a running resident agent when
+   * {@code heir.llmMode}, {@code heir.aiMode}, or {@code heir.localModel} changes, restarting
+   * only when transitioning between signed-out local supervision and Cloud supervision.
+   */
+  public static void onAiPreferenceChanged(Context context) {
+    if (context == null) return;
+    Context appContext = context.getApplicationContext();
+    synchronized (AI_MODE_LOCK) {
+      HeirLocalModelManager manager = HeirLocalModelManager.shared(appContext);
+      String resolvedMode = resolvedLlmMode(appContext);
+      String prefModel = HeirPreferencesProvider.readForCore(appContext, HeirIpcContract.KEY_LOCAL_MODEL);
+      String resolvedModel = prefModel != null && HeirLocalLlmCatalog.byId(prefModel.trim()) != null
+        ? prefModel.trim()
+        : manager.activeModelId();
+      if (!resolvedMode.equals(manager.mode()) || !Objects.equals(resolvedModel, manager.activeModelId())) {
+        try {
+          manager.setMode(resolvedMode, resolvedModel);
+        } catch (Exception ignored) {
+        }
+      }
+      if (!isForegroundUser(appContext)) {
+        cancelPendingStartModeSyncLocked();
+        stopAgent(appContext);
+        return;
+      }
+      manager.fetchSelectedWhenLocal();
+      if ("local".equals(resolvedMode)) {
+        try {
+          HeirLocalInferenceHost.shared(appContext).start();
+        } catch (IOException | RuntimeException ignored) {
+        }
+      }
+      HeirLocalAgentRunner localRunner = HeirLocalAgentRunner.shared(appContext);
+      if (shouldUseLocalRunner(appContext)) {
+        cancelPendingStartModeSyncLocked();
+        if (localRunner.isRunning()) {
+          notifyRunningAgentModeAsync(resolvedMode, resolvedModel);
+        } else {
+          launchLocalRunner(appContext, false);
+        }
+        AgentService.stop(appContext);
+        return;
+      }
+      if (localRunner.isActive()) {
+        cancelPendingStartModeSyncLocked();
+        localRunner.stop();
+        if (hasCloudCredentials(appContext)) {
+          try {
+            AgentService.start(appContext);
+          } catch (IllegalStateException ignored) {
+          }
+        }
+        return;
+      }
+      String state = AgentService.status(appContext).optString("state");
+      if ("running".equals(state)) {
+        cancelPendingStartModeSyncLocked();
+        notifyRunningAgentModeAsync(resolvedMode, resolvedModel);
+      } else if ("starting".equals(state)) {
+        scheduleStartModeSyncLocked(appContext);
+      }
+    }
+  }
+
+  private static String resolvedLocalModel(Context appContext) {
+    HeirLocalModelManager manager = HeirLocalModelManager.shared(appContext);
+    String prefModel = HeirPreferencesProvider.readForCore(appContext, HeirIpcContract.KEY_LOCAL_MODEL);
+    return prefModel != null && HeirLocalLlmCatalog.byId(prefModel.trim()) != null
+      ? prefModel.trim()
+      : manager.activeModelId();
+  }
+
+  private static void cancelPendingStartModeSyncLocked() {
+    closeQuietly(pendingStartModeSync);
+    pendingStartModeSync = null;
+  }
+
+  private static void scheduleStartModeSyncLocked(Context appContext) {
+    cancelPendingStartModeSyncLocked();
+    pendingStartModeSync = AgentService.onReady(() -> {
+      synchronized (AI_MODE_LOCK) {
+        cancelPendingStartModeSyncLocked();
+      }
+      if (!shouldUseLocalRunner(appContext)) {
+        notifyRunningAgentModeAsync(resolvedLlmMode(appContext), resolvedLocalModel(appContext));
+      }
+    });
+    if ("running".equals(AgentService.status(appContext).optString("state"))) {
+      cancelPendingStartModeSyncLocked();
+      notifyRunningAgentModeAsync(resolvedLlmMode(appContext), resolvedLocalModel(appContext));
+    }
+  }
+
+  private static void notifyRunningAgentModeAsync(String mode, String modelId) {
+    MODE_SYNC_EXECUTOR.execute(() -> {
+      AgentChannel channel = AgentService.channel();
+      if (channel.policy().servingEpoch() <= 0L) return;
+      try {
+        JSONObject payload = new JSONObject().put("mode", mode);
+        if (modelId != null && !modelId.isBlank()) {
+          payload.put("modelId", modelId);
+        }
+        byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
+        String id = "llm-mode-" + UUID.randomUUID();
+        channel.ask(
+          CallerKind.RENDERER,
+          "heir-llm-mode-sync",
+          id,
+          "POST",
+          LOCAL_LLM_MODE_PATH,
+          false,
+          body,
+          Map.of("content-type", "application/json"),
+          new AgentChannel.Listener() {
+            @Override public void head(String callId, long index, int status, Map<String, String> headers) {}
+            @Override public void chunk(String callId, long index, byte[] bytes) {}
+            @Override public void event(String callId, long index, JSONObject event) {}
+            @Override public void settled(String callId, Outcome outcome, byte[] bytes) {}
+          }
+        );
+      } catch (JSONException | RuntimeException ignored) {
+      }
+    });
+  }
+
+  /**
+   * Releases local LLM and resident speech weights before a heavy external workload such as AVF
+   * Linux Terminal, on the caller's thread, answering whether local LLM weights were resident.
+   */
+  public static boolean evictLocalMemory(Context context, String reason) {
+    if (context == null) return false;
+    Context appContext = context.getApplicationContext();
+    String label = (reason == null || reason.isBlank()) ? "external_workload" : reason.trim();
+    boolean evicted = HeirLocalModelManager.shared(appContext).evictForWorkload(label);
+    SpeechHost active = residentSpeech();
+    if (active != null) active.host().release(label);
+    return evicted;
+  }
+
+  /** Releases resident speech contexts off the calling thread after the local model was trimmed. */
+  static void releaseSpeechForMemoryPressure(String reason) {
+    SpeechHost active = residentSpeech();
+    if (active != null) {
+      Thread worker = new Thread(() -> active.host().release(reason), "HeirResidentSpeechTrim");
+      worker.setDaemon(true);
+      worker.start();
+    }
+  }
+
+  private static SpeechHost residentSpeech() {
+    synchronized (SHARED_SPEECH_LOCK) {
+      return sharedSpeech;
+    }
+  }
+
+  static boolean localSpeechHostReady() {
+    synchronized (SHARED_SPEECH_LOCK) {
+      return sharedSpeech != null;
+    }
+  }
+
+  private static void teardownLocalRuntime(Context context) {
+    Context appContext = context.getApplicationContext();
+    HeirLinuxLoopbackBridge.stopIfRunning();
+    HeirControlRuntimeBridge.detach();
+    HeirLocalAgentRunner.shared(appContext).stop();
+    SpeechHost stopped;
+    synchronized (SHARED_SPEECH_LOCK) {
+      stopped = sharedSpeech;
+      sharedSpeech = null;
+    }
+    HeirLocalInferenceHost.shared(appContext).stop();
+    if (stopped != null) {
+      Thread worker = new Thread(stopped.host()::stop, "HeirResidentSpeechStop");
+      worker.setDaemon(true);
+      worker.start();
+    }
+  }
+
+  @Override public void onDestroy() {
+    synchronized (AI_MODE_LOCK) {
+      cancelPendingStartModeSyncLocked();
+    }
+    if (!HeirLocalAgentRunner.shared(this).isActive()) {
+      teardownLocalRuntime(this);
+    }
+    super.onDestroy();
+  }
+
+  /** The consent the owner's Settings last gave, in place of the host file's; none until Settings first read the owner's choice. */
+  @Override protected AgentConfig.GoogleConsent googleConsent() { return kept(this); }
+
+  /**
+   * The phone's Messages, read for a reviewed recap's window while the resident keeps confirming its grant: here where Heir holds
+   * the SMS role, as the one app does, and otherwise from the suite's Messages app that holds it. An ended read answers nothing.
+   */
+  @Override protected ScheduledMessagesTransport.Reader scheduledMessagesReader() {
+    Context context = getApplicationContext();
+    return (window, current, canceled) -> {
+      CancellationSignal cancel = new CancellationSignal();
+      canceled.thenRun(cancel::cancel);
+      if (!holdsSmsRole(context)) {
+        return HeirScheduledMessagesReader.read(context, new ScheduledMessagesWire.Window(window.startAt(), window.endAt()), current, cancel)
+          .thenApply(HeirAgentService::fromSuite);
+      }
+      return CompletableFuture.supplyAsync(() -> readMessages(context, window, current, cancel), MESSAGES_READS);
+    };
+  }
+
+  /** Whether this app holds the SMS role, asked of the role itself: the default SMS package reads null while Android cannot repair an SMS app-op. */
+  private static boolean holdsSmsRole(Context context) {
+    RoleManager roles = context.getSystemService(RoleManager.class);
+    return roles != null && roles.isRoleHeld(RoleManager.ROLE_SMS);
+  }
+
+  private static ScheduledMessagesTransport.Result fromSuite(ScheduledMessagesWire.Result result) {
+    if (!(result instanceof ScheduledMessagesWire.Read read)) return ScheduledMessagesTransport.Unavailable.INSTANCE;
+    List<ScheduledMessagesTransport.Text> texts = new ArrayList<>(read.texts().size());
+    for (ScheduledMessagesWire.Text text : read.texts()) {
+      texts.add(new ScheduledMessagesTransport.Text(ScheduledMessagesTransport.Kind.valueOf(text.kind()),
+        ScheduledMessagesTransport.Direction.valueOf(text.direction()), text.date(), text.body()));
+    }
+    return new ScheduledMessagesTransport.Read(texts, read.partial());
+  }
+
+  private static ScheduledMessagesTransport.Result readMessages(Context context, ScheduledMessagesTransport.Window window,
+      BooleanSupplier current, CancellationSignal cancel) {
+    ScheduledMessageReader.Result read;
+    try {
+      read = ScheduledMessageReader.read(context, new ScheduledMessageReader.Window(window.startAt(), window.endAt()), current, cancel);
+    } catch (IllegalArgumentException | OperationCanceledException refused) {
+      return ScheduledMessagesTransport.Unavailable.INSTANCE;
+    }
+    if (!(read instanceof ScheduledMessageReader.Snapshot snapshot)) return ScheduledMessagesTransport.Unavailable.INSTANCE;
+    List<ScheduledMessagesTransport.Text> texts = new ArrayList<>(snapshot.texts().size());
+    for (ScheduledMessageReader.Text text : snapshot.texts()) {
+      texts.add(new ScheduledMessagesTransport.Text(ScheduledMessagesTransport.Kind.valueOf(text.kind().name()),
+        ScheduledMessagesTransport.Direction.valueOf(text.direction().name()), text.date(), text.body()));
+    }
+    return new ScheduledMessagesTransport.Read(texts, snapshot.partial());
+  }
+
+  /**
+   * Keeps {@code consent} for every launch from now on, restarting an agent that runs or is starting with another. Whether it is kept:
+   * where it cannot be saved, or a running agent cannot be restarted with it, what was kept before stays, so the agent and Settings agree.
+   */
+  public static boolean keep(Context context, AgentConfig.GoogleConsent consent) {
+    synchronized (CONSENT_LOCK) {
+      AgentConfig.GoogleConsent before = kept(context);
+      if (Objects.equals(consent, before)) return true;
+      if (!save(context, consent)) return false;
+      String state = status(context).optString("state");
+      if (!state.equals("running") && !state.equals("starting")) return true;
+      try { restartAgent(context); return true; }
+      catch (IllegalStateException refused) { save(context, before); return false; }
+    }
+  }
+
+  /** Saves {@code consent}, or forgets the one saved where it is null. */
+  private static boolean save(Context context, AgentConfig.GoogleConsent consent) {
+    SharedPreferences.Editor edit = context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit();
+    if (consent == null) edit.remove(GMAIL).remove(CALENDAR);
+    else edit.putBoolean(GMAIL, consent.gmailChanges()).putBoolean(CALENDAR, consent.calendarEdits());
+    return edit.commit();
+  }
+
+  private static AgentConfig.GoogleConsent kept(Context context) {
+    SharedPreferences store = context.getSharedPreferences(STORE, Context.MODE_PRIVATE);
+    if (!store.contains(GMAIL) || !store.contains(CALENDAR)) return null;
+    return new AgentConfig.GoogleConsent(store.getBoolean(GMAIL, false), store.getBoolean(CALENDAR, false));
+  }
+
+  private static void closeQuietly(AutoCloseable closeable) {
+    if (closeable == null) return;
+    try {
+      closeable.close();
+    } catch (Exception ignored) {
+    }
+  }
+}

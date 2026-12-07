@@ -1,0 +1,278 @@
+// spec/app/assistant/attachments.md, "Story: Choose files to attach"; spec/app/files/index.md, "Story: Browse my storage"; spec/app/files/recent.md, "Story: Pick a file with the system picker"; spec/app/files/change.md, "Story: Change my files"
+import {
+  FilesVolume, type FilesFilter, LibraryStore, type RowOutcome, type SelectedFile, type VolumeRefused,
+  decodeBase64, importLibraryFile, importLibraryFolder, indexedLibrary, librarySelections, libraryVolume, parentOf, validName,
+} from "@elizaos/plugin-files-client"
+import type { OpaqueMailAttachment } from "@elizaos/plugin-inbox-client"
+import type { ElizaFilesPlugin, FileOutcomeRow, FilesResult } from "@elizaos/os-bridges"
+import type { DocumentHandoff, PdfPage, SelectedDocument, SelectedDocumentsClient, SelectionId } from "@elizaos/os-bridges"
+import { bytesOf, pdfPage, previewOf, releasePreview, selectedFile, shareCopy } from "./browser-library.ts"
+import { Documents, browserDocuments, parseStorageAttachmentReceipt, type StorageAttachmentRow } from "./documents.vibe"
+import { Files, browserFiles } from "./files.vibe"
+import { InboxAttachmentFiles, type SaveResult, attachmentDownloads, saveBrowserCopy } from "./inboxAttachments.vibe"
+
+module web {
+  /** The browser has an origin-private library when IndexedDB is available. @throws {never} */
+  export const supported = () => typeof indexedDB !== "undefined"
+}
+import { supported } from web
+
+/** The files already kept by Heir's web renderer. */
+const database = "heir.browser.files.v1"
+const downloads = "Download"
+
+function storageFailure(error: VolumeRefused): FilesResult {
+  return { status: error.status === "cancelled" ? "unavailable" : error.status, message: error.message }
+}
+
+function answer<A, B extends object>(read: A!VolumeRefused, fields: (value: A) => B): Promise<(FilesResult & B) | FilesResult> {
+  return Effect.runPromise(Effect.match(read, { onFailure: storageFailure, onSuccess: (value) => ({ status: "ready", ...fields(value) } as const) }))
+}
+
+function outcomes(rows: readonly RowOutcome[]): { outcomes: readonly FileOutcomeRow[] } {
+  return { outcomes: rows.flatMap(({ path, status, to }) => (status === "unknown" ? [] : [{ path, status, ...(to === undefined ? {} : { to }) }])) }
+}
+
+function filterOf(input: Parameters<ElizaFilesPlugin["storageQuery"]>[0]): FilesFilter {
+  const kind = input.folders ? "folder" : input.documents ? "document" : input.mimePrefix === "application/pdf" ? "pdf"
+    : input.mimePrefix === "image/" ? "image" : input.mimePrefix === "video/" ? "video" : input.mimePrefix === "audio/" ? "audio" : undefined
+  return {
+    ...(kind === undefined ? {} : { kind }),
+    ...(input.text === undefined ? {} : { text: input.text }),
+    ...(input.folder === undefined ? {} : { folder: input.folder }),
+    ...(input.from === undefined ? {} : { from: new Date(input.from).toISOString() }),
+    ...(input.to === undefined ? {} : { to: new Date(input.to).toISOString() }),
+  }
+}
+
+function selected(file: SelectedFile): SelectedDocument {
+  return { status: "selected", action: "files", selectionId: file.selectionId as SelectionId, name: file.name, mimeType: file.mimeType, size: file.size, canRename: true }
+}
+
+const unavailable = (error: VolumeRefused) => ({ status: "unavailable" as const, message: error.message })
+
+/** Each ancestor has a revision of its own, so a folder moved out and back changes the path's proof. */
+function attachmentPaths(path: string): string[] {
+  const parts = path.split("/")
+  return parts.map((_, index) => parts.slice(0, index + 1).join("/"))
+}
+
+function samePathReceipts(before: readonly string[], after: readonly string[]): boolean {
+  return before.length === after.length && before.every((receipt, index) => receipt === after[index])
+}
+
+function matchesAttachment(row: Pick<StorageAttachmentRow, "name" | "mimeType" | "size">, expected: StorageAttachmentRow): boolean {
+  return row.name === expected.name && row.mimeType === expected.mimeType && row.size === expected.size
+}
+
+/** The same browser library is used by the folders, file picker, and file preview. */
+const webLibrary = Layer.effectContext(effect {
+  const lifetime = try Effect.scope
+  const volume = try FilesVolume
+  const store = try LibraryStore
+  const selections = try librarySelections()
+  const changed = try PubSub.unbounded<void>()
+  const changes = Stream.fromPubSub(changed)
+  effect function saveCopy(name: string, blob: Blob): DocumentHandoff!! {
+    return (try saveBrowserCopy(name, blob)) ? { status: "opened", message: "" } : { status: "failed", message: "The file could not be downloaded." }
+  }
+  const blobs = new Map<string, { readonly uri: string; readonly blob: Blob; readonly size: number; readonly mimeType: string; readonly name: string }>()
+  const pages = new Map<string, Map<number, PdfPage>>()
+  try addFinalizer(() => sync(() => {
+    for (const id of new Set([...blobs.keys(), ...pages.keys()])) forgetUrl(id)
+  }))
+  const selectionId = Schema.decodeUnknownSync(Schema.NonEmptyString.pipe(Schema.brand("SelectionId")))
+  const notify = <A>(write: A!VolumeRefused): A!VolumeRefused => Effect.tap(write, () => PubSub.publish(changed, undefined))
+  const announce = <A>(work: A!VolumeRefused, painted: (value: A) => object) => answer(notify(work), painted)
+  effect function saveMailCopy(_attempt: number, file: OpaqueMailAttachment): SaveResult!! {
+    const name = validName(file.name)
+    const bytes = decodeBase64(file.dataBase64)
+    if (name === undefined || name.startsWith(".") || bytes === undefined || bytes.byteLength !== file.size) return "refused"
+    const result = effect {
+      const path = try notify(provideService(importLibraryFile("", { name, mimeType: file.mimeType, bytes }), LibraryStore, store))
+      return { kind: "written", path } as const
+    } catch (failure) => ({ kind: "failed", status: failure.status } as const)
+    if (result.kind === "failed") return result.status === "exists" || result.status === "invalid" ? "refused" : "unknown"
+    const matched = effect {
+      const { selectionId } = try selections.select(result.path)
+      return try ensuring(effect {
+        const read = try selections.bytes(selectionId)
+        const kept = try tryPromise(() => bytesOf(read.blob))
+        return kept.byteLength === bytes.byteLength && kept.every((byte, index) => byte === bytes[index])
+      }, selections.forget(selectionId))
+    } catch () => false
+    return matched ? "saved" : "unknown"
+  }
+  function forgetUrl(id: string): void {
+    const entry = blobs.get(id)
+    if (entry !== undefined) releasePreview(entry.uri)
+    blobs.delete(id)
+    for (const page of pages.get(id)?.values() ?? []) if (page.imageUri !== undefined) releasePreview(page.imageUri)
+    pages.delete(id)
+  }
+  effect function rendered(id: SelectionId, index: number): PdfPage!! {
+    const file = selections.bytes(id) catch () => undefined
+    if (file === undefined) return { status: "unavailable", message: "Select this file again." }
+    const papers = pages.get(id) ?? new Map<number, PdfPage>()
+    pages.set(id, papers)
+    const known = papers.get(index)
+    if (known !== undefined) return known
+    const page = try promise(() => pdfPage(file.blob, index))
+    if (page.status !== "rendered") return page
+    const unchanged = selections.bytes(id) catch () => undefined
+    if (pages.get(id) !== papers || unchanged === undefined) {
+      if (page.imageUri !== undefined) releasePreview(page.imageUri)
+      return { status: "unavailable", message: "Select this file again." }
+    }
+    const duplicate = papers.get(index)
+    if (duplicate !== undefined) {
+      if (page.imageUri !== undefined) releasePreview(page.imageUri)
+      return duplicate
+    }
+    papers.set(index, page)
+    if (papers.size > 8) {
+      const oldest = papers.keys().next().value
+      if (oldest !== undefined) {
+        const uri = papers.get(oldest)?.imageUri
+        if (uri !== undefined) releasePreview(uri)
+        papers.delete(oldest)
+      }
+    }
+    return page
+  }
+  const library: ElizaFilesPlugin = {
+    storageState: () => answer(volume.state(), (state) => ({ access: state.access, volumes: state.volumes })),
+    storageRequestAccess: (input) => answer(volume.requestAccess(input?.settings === true), (access) => ({ access })),
+    storageList: ({ path }) => answer(volume.list(path), (listing) => ({ entries: listing.entries, truncated: !listing.complete })),
+    storageCategory: ({ category, countOnly }) => answer(volume.category(category), (listing) => ({
+      ...(countOnly ? {} : { entries: listing.entries }), count: listing.count ?? listing.entries.length,
+      bytes: listing.entries.reduce((sum, entry) => sum + entry.size, 0), truncated: !listing.complete,
+      ...(listing.folders === undefined ? {} : { folders: listing.folders }),
+    })),
+    storageQuery: (input) => answer(volume.query(filterOf(input)), (listing) => ({ entries: listing.entries, truncated: !listing.complete })),
+    storageReviewedIdentities: ({ paths }) => answer(volume.reviewedIdentities(paths), (reviewed) => ({ reviewed })),
+    storageTransfer: (input) => announce(volume.transfer(input), outcomes),
+    storageRename: ({ path, name }) => announce(volume.rename(path, name), (path) => ({ path })),
+    storageCreateFolder: ({ parent, name }) => announce(volume.createFolder(parent, name), (path) => ({ path })),
+    storageTrash: (input) => announce(volume.trash(input), outcomes),
+    storageTrashList: () => answer(volume.trashList(), (items) => ({ items: items.flatMap((item) =>
+      item.unreadable === true ? [] : [{ ...item, origin: parentOf(item.origin) }],
+    ) })),
+    storageRestore: ({ ids }) => announce(volume.restore(ids), outcomes),
+    storageEmptyTrash: ({ ids, confirmed }) => announce(volume.emptyTrash(ids, confirmed), (count) => ({ count })),
+    storageShare: ({ paths }) => Effect.runPromise(Effect.match(volume.share(paths), { onFailure: storageFailure, onSuccess: (count) => ({ status: "opened", count } as const) })),
+    storageOpen: ({ path }) => Effect.runPromise(Effect.match(effect {
+      const chosen = try selections.select(path)
+      return try ensuring(flatMap(selections.bytes(chosen.selectionId), effect ({ name, blob }) => {
+        try saveCopy(name, blob)
+        return { status: "opened", count: 1 } as const
+      }), selections.forget(chosen.selectionId))
+    }, { onFailure: storageFailure, onSuccess: (value) => value })),
+    storageSelect: ({ path }) => Effect.runPromise(Effect.match(selections.select(path), {
+      onFailure: storageFailure,
+      onSuccess: (file) => ({ ...file, status: "selected", action: "files", canRename: true } as const),
+    })),
+    storageWatch: () => Promise.resolve({ status: "ready" }),
+    storageUnwatch: () => Promise.resolve({ status: "ready" }),
+    async addListener(event, listener) {
+      if (event !== "storageChanged") return { remove: () => Promise.resolve() }
+      const fiber = Effect.runSync(Effect.forkIn(Stream.runForEach(changes, () => sync(listener)), lifetime))
+      return { remove: async () => { await Effect.runPromise(Fiber.interrupt(fiber)) } }
+    },
+  }
+  const client: SelectedDocumentsClient = {
+    restore: () => Promise.resolve({ status: "unavailable" }),
+    describe: (id) => Effect.runPromise(Effect.match(selections.bytes(id), {
+      onFailure: unavailable,
+      onSuccess: ({ name, mimeType, blob }) => {
+        const cached = blobs.get(id)
+        const same = cached !== undefined && cached.blob === blob && cached.size === blob.size && cached.mimeType === mimeType && cached.name === name
+        const uri = same ? cached.uri : previewOf(blob)
+        if (!same) {
+          if (cached !== undefined) releasePreview(cached.uri)
+          blobs.set(id, { uri, blob, size: blob.size, mimeType, name })
+        }
+        return { status: "selected", action: "files", selectionId: id, name, mimeType, uri, size: blob.size, canRename: true } as const
+      },
+    })),
+    rename: (id, name) => Effect.runPromise(Effect.match(notify(selections.rename(id, name)), {
+      onFailure: unavailable, onSuccess: (file) => { forgetUrl(id); return selected(file) },
+    })),
+    pdf: (id, index) => Effect.runPromise(rendered(id, index)),
+    read: (id) => Effect.runPromise(Effect.match(selections.readText(id), {
+      onFailure: unavailable,
+      onSuccess: (text) => text.kind === "read" ? { ...text, status: "read", message: "" } as const
+        : text.kind === "large" ? { status: "too-large", message: "This document is too large to preview." } as const
+          : { ...text, status: "unsupported", message: "This document is not text." } as const,
+    })),
+    open: (id) => Effect.runPromise(Effect.matchEffect(selections.bytes(id), { onFailure: (error) => succeed(unavailable(error)), onSuccess: ({ name, blob }) => saveCopy(name, blob) })),
+    share: (id) => Effect.runPromise(Effect.matchEffect(selections.bytes(id), {
+      onFailure: (error) => succeed(unavailable(error)),
+      onSuccess: ({ name, blob }) => promise(() => shareCopy(name, blob)),
+    })),
+    forget: (id) => Effect.runPromise(Effect.andThen(selections.forget(id), sync(() => forgetUrl(id)))),
+  }
+  const docs: Documents.Shape = {
+    client: Option.some(client),
+    effect pick() {
+      return effect {
+        const file = try tryPromise(selectedFile)
+        if (file === undefined) return Option.none()
+        const name = validName(file.name)
+        if (name === undefined) return Option.none()
+        const bytes = try tryPromise(() => bytesOf(file))
+        const mimeType = file.type || "application/octet-stream"
+        const saved = provideService(importLibraryFile(downloads, { name, mimeType, bytes }), LibraryStore, store)
+        const imported = Effect.catch(saved, effect (failure) => {
+          if (failure.status !== "missing") throw failure
+          const folder = provideService(importLibraryFolder(downloads, [{ path: name, mimeType, bytes }]), LibraryStore, store)
+            catch effect (refused) => {
+              if (refused.status !== "exists") throw refused
+              return undefined
+            }
+          return folder === undefined ? try saved : `${folder}/${name}`
+        })
+        const path = try notify(imported)
+        const picked = try selections.select(path)
+        const id = try Effect.try(() => selectionId(picked.selectionId))
+        return Option.some(id)
+      } catch () => Option.none()
+    },
+    attachment: (id) => Effect.match(selections.attachment(id, "mail"), { onFailure: () => Option.none(), onSuccess: Option.some }),
+    effect reviewStorageAttachment(input) {
+      if (input.volume !== undefined && input.volume !== "primary") return undefined
+      return effect {
+        const paths = attachmentPaths(input.path)
+        const before = try volume.reviewedIdentities(paths)
+        const listing = try volume.list(parentOf(input.path))
+        const row = listing.entries.find((entry) => entry.path === input.path)
+        if (row === undefined || row.directory || row.modified !== input.modified || !matchesAttachment(row, input)) return undefined
+        if (!samePathReceipts(before, try volume.reviewedIdentities(paths))) return undefined
+        return Option.getOrUndefined(parseStorageAttachmentReceipt(before.at(-1)))
+      } catch () => undefined
+    },
+    effect readStorageAttachment(input) {
+      if (input.volume !== undefined && input.volume !== "primary") return undefined
+      return effect {
+        const paths = attachmentPaths(input.path)
+        const before = try volume.reviewedIdentities(paths)
+        if (before.at(-1) !== input.reviewed) return undefined
+        return try Effect.acquireUseRelease(selections.select(input.path), effect (choice) => {
+          if (!matchesAttachment(choice, input)) return undefined
+          const bytes = try selections.attachment(choice.selectionId, "chat")
+          return bytes.name === input.name && bytes.mimeType === input.mimeType && samePathReceipts(before, try volume.reviewedIdentities(paths))
+            ? bytes : undefined
+        }, (choice) => selections.forget(choice.selectionId))
+      } catch () => undefined
+    },
+  }
+  const files = Context.add(Context.make(Files, { plugin: Option.some(library), changed: changes }), Documents, docs)
+  return Context.add(files, InboxAttachmentFiles, { destination: "library", save: saveMailCopy, cancel: () => Effect.void })
+})
+
+const indexed = Layer.provideMerge(libraryVolume("Heir files.zip"), indexedLibrary(database))
+
+/** Browser storage is local to this origin and never requests Android's broad storage permission. */
+export const browserLibrary = Layer.unwrap(sync(() =>
+  supported() ? Layer.provide(webLibrary, indexed) : Layer.mergeAll(browserFiles, browserDocuments, attachmentDownloads),
+))

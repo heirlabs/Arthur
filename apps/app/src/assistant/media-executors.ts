@@ -1,0 +1,179 @@
+// spec/app/browser/index.md, "Story: Let the agent open a page"
+import { type ExecutorCall, NOT_DISPATCHED, type DeviceOperation } from "@elizaos/agent";
+import { Effect } from "effect";
+import type { Heir } from "../runtime/ui.tsx";
+import type { ReviewAuthority } from "./media-review.vibe";
+
+const refused = { kind: "refused", code: NOT_DISPATCHED } as const;
+
+/** Route an admitted operation to the owning area's normal, retained runtime. */
+export async function executeMedia(heir: Heir, operation: DeviceOperation, call: ExecutorCall, authority: ReviewAuthority): Promise<unknown> {
+  if (operation.type === "phone_keypad" || operation.type === "phone_dial" || operation.type === "phone_call") {
+    const { phoneAction } = await import("../phone/agent.vibe");
+    return heir.runtime.runPromise(phoneAction(operation, authority.current, authority.phone));
+  }
+  if (operation.type === "screen_press" || operation.type === "screen_fill") {
+    const [{ default: assistant }, { screenAction }] = await Promise.all([import("./index.tsx"), import("./screen-control.vibe")]);
+    return assistant.runtime(heir).runPromise(screenAction(operation, authority.current, authority.reviewed, authority.screenVisit, async (setting, press) => {
+      const [{ default: camera }, { cameraScreenPress }] = await Promise.all([import("../camera/index.tsx"), import("../camera/camera.vibe")]);
+      const current = Effect.tryPromise(authority.current).pipe(Effect.orElseSucceed(() => false));
+      return camera.runtime(heir).runPromise(cameraScreenPress(setting, press, current));
+    }));
+  }
+  if (operation.type === "contact_create") {
+    const { draftContact, saveNewContact } = await import("../contacts/contacts.vibe");
+    return heir.runtime.runPromise(
+      authority.contactCreateMode === "save"
+        ? saveNewContact(operation, authority.current)
+        : draftContact(operation, authority.current),
+    );
+  }
+  if (operation.type === "contact_show") {
+    const { showReviewedContact } = await import("../contacts/reads.vibe");
+    return heir.runtime.runPromise(showReviewedContact(operation, authority.current));
+  }
+  if (operation.type === "contact_update" || operation.type === "contact_delete") {
+    const { contactAction } = await import("../contacts/requests.vibe");
+    return heir.runtime.runPromise(contactAction(operation, authority.current));
+  }
+  if (operation.type === "calls_read_recent") {
+    const { shareRecentCalls } = await import("../phone/calls-read.vibe");
+    return heir.runtime.runPromise(shareRecentCalls(operation, authority.current));
+  }
+  if (operation.type === "sms_compose") {
+    const { composeDraftOnly, messageAction } = await import("../messages/agent.vibe");
+    if (!composeDraftOnly(operation)) {
+      const { sendReviewedCompose } = await import("../messages/agent-send.vibe");
+      return heir.runtime.runPromise(sendReviewedCompose(operation, call, authority.current, authority.composeLine, authority.sms, authority.phone, authority.approvedText));
+    }
+    return heir.runtime.runPromise(messageAction(operation, authority.target, authority.current, authority.continueDraft, authority.phone));
+  }
+  if (operation.type === "sms_reply_selected") {
+    const { messageAction } = await import("../messages/agent.vibe");
+    return heir.runtime.runPromise(messageAction(operation, authority.target, authority.current));
+  }
+  if (operation.type === "sms_send") {
+    const { reviewAgentSms } = await import("../messages/agent-send.vibe");
+    return heir.runtime.runPromise(reviewAgentSms(operation, call, authority.current, authority.sms, authority.approvedText));
+  }
+  if (operation.type === "messages_read_selected") {
+    const { shareSelectedMessage } = await import("../messages/agent.vibe");
+    return heir.runtime.runPromise(shareSelectedMessage(authority.target, authority.current));
+  }
+  if (operation.type === "messages_read_recent") {
+    const { readRecentTexts } = await import("../messages/agent-read.vibe");
+    return heir.runtime.runPromise(readRecentTexts(operation, authority.current));
+  }
+  if (operation.type === "voicemail_read_selected") {
+    const { shareSelectedVoicemail } = await import("../contacts/reads.vibe");
+    return heir.runtime.runPromise(shareSelectedVoicemail(authority.voicemail, authority.current));
+  }
+  if (operation.type === "voicemail_delete_selected") {
+    if (authority.voicemailDeletion === undefined) return refused;
+    const { deleteReviewedVoicemail } = await import("../phone/agent.vibe");
+    return heir.runtime.runPromise(deleteReviewedVoicemail(authority.voicemailDeletion, authority.current));
+  }
+  if (operation.type === "sms_latest_sender") {
+    const { shareLatestSender } = await import("../contacts/reads.vibe");
+    return heir.runtime.runPromise(shareLatestSender(operation, authority.current));
+  }
+  if (operation.type === "camera_capture_photo") {
+    const [{ default: camera }, { requestCapture }, { default: assistant }, { capturePhotoDraft }] = await Promise.all([
+      import("../camera/index.tsx"), import("../camera/camera.vibe"), import("./index.tsx"), import("./attachments.vibe"),
+    ]);
+    const draft = await assistant.runtime(heir).runPromise(capturePhotoDraft()).catch(() => undefined);
+    if (!(await authority.current().catch(() => false))) return refused;
+    const cameraRuntime = camera.runtime(heir);
+    const answer = await cameraRuntime.runPromise(requestCapture(operation.lens, draft));
+    if (answer.result === "Uncertain") return undefined;
+    if (answer.result !== "Taken") return refused;
+    const media = answer.media;
+    const mediaId = media?.libraryId?.match(/:i:([1-9][0-9]{0,24})$/)?.[1];
+    if (media === undefined || mediaId === undefined || media.width <= 0 || media.height <= 0) return undefined;
+    if (answer.offerDraft !== undefined) cameraRuntime.runFork(answer.offerDraft);
+    return { kind: "applied", result: { version: 1, kind: operation.type, operationId: call.operationId, mediaId, libraryId: media.libraryId, width: Math.round(media.width), height: Math.round(media.height), mime: "image/jpeg" } };
+  }
+  if (operation.type === "read_selected_notes" || operation.type === "create_note") {
+    const { createWorkflowNote, selectedWorkflowNotes } = await import("../notes/workflow-device.vibe");
+    if (operation.type === "create_note") return heir.runtime.runPromise(createWorkflowNote(operation, call, authority.current));
+    const result = await heir.runtime.runPromise(selectedWorkflowNotes(operation, authority.current));
+    return result === undefined ? refused : { kind: "applied", result };
+  }
+  if (operation.type === "read_calendar_range" && authority.workflow) {
+    const { readWorkflowCalendar } = await import("../calendar/workflow-device.vibe");
+    const current = Effect.tryPromise(authority.current).pipe(Effect.orElseSucceed(() => false));
+    const result = await heir.runtime.runPromise(readWorkflowCalendar(operation, current));
+    return result === undefined ? refused : { kind: "applied", result };
+  }
+  if (operation.type === "calendar_availability") {
+    const [{ default: sheet }, { availabilityRead }] = await Promise.all([import("../calendar/availability.tsx"), import("../calendar/availability.vibe")]);
+    return sheet.runtime(heir).runPromise(availabilityRead(operation, authority.current));
+  }
+  if (operation.type === "calendar_create_local") {
+    const [{ default: calendar }, { draftEvent }] = await Promise.all([import("../calendar/index.tsx"), import("../calendar/editor.vibe")]);
+    return calendar.runtime(heir).runPromise(draftEvent(operation, authority.current));
+  }
+  if (operation.type === "calendar_edit_local") {
+    const [{ default: calendar }, { draftChange }] = await Promise.all([import("../calendar/index.tsx"), import("../calendar/editor.vibe")]);
+    return calendar.runtime(heir).runPromise(draftChange(operation, authority.current));
+  }
+  if (operation.type === "calendar_read_day") {
+    const { readDays } = await import("../calendar/day-read.vibe");
+    return heir.runtime.runPromise(readDays(operation, authority.current));
+  }
+  if (operation.type === "calendar_read_next") {
+    const { readNext } = await import("../calendar/day-read.vibe");
+    return heir.runtime.runPromise(readNext(operation, authority.current));
+  }
+  if (operation.type === "read_calendar_range" || operation.type.startsWith("calendar_")) {
+    const [{ default: calendar }, { calendarOperation, executeCalendar }] = await Promise.all([import("../calendar/index.tsx"), import("../calendar/device-actions.vibe")]);
+    const exact = calendarOperation(operation);
+    return exact === undefined ? refused : calendar.runtime(heir).runPromise(executeCalendar(exact, call, authority.current));
+  }
+  if (operation.type === "maps_read_selected") {
+    const [{ default: maps }, { readSelected }] = await Promise.all([import("../maps/index.tsx"), import("../maps/agent.vibe")]);
+    return maps.runtime(heir).runPromise(readSelected(operation, authority.current));
+  }
+  if (operation.type === "read_selected_reminders") {
+    const { readWorkflowReminders } = await import("../reminders/workflow-device.vibe");
+    const current = Effect.tryPromise(authority.current).pipe(Effect.orElseSucceed(() => false));
+    const result = await heir.runtime.runPromise(readWorkflowReminders(operation, current));
+    return result === undefined ? refused : { kind: "applied", result };
+  }
+  if (operation.type === "post_notification" || operation.type === "speak_text") {
+    const scope = authority.workflow;
+    if (scope === undefined) return refused;
+    if (operation.type === "post_notification") {
+      const { postWorkflowStepNotice } = await import("../workflows/native-approval.vibe");
+      return heir.runtime.runPromise(postWorkflowStepNotice(operation, call, scope, authority.current));
+    }
+    const { speakWorkflowStep } = await import("../workflows/presentation.vibe");
+    return heir.runtime.runPromise(speakWorkflowStep(operation.text, scope, authority.current));
+  }
+  if (operation.type === "system_volume" || operation.type === "system_appearance" || operation.type === "system_text_size") {
+    const { systemAction } = await import("../settings/agent.vibe");
+    return heir.runtime.runPromise(systemAction(operation, authority.current));
+  }
+  if (operation.type === "browser_navigate") {
+    const [{ default: browser }, { openApproved }] = await Promise.all([import("../browser/index.tsx"), import("../browser/agent.vibe")]);
+    return (await browser.runtime(heir).runPromise(openApproved(operation.url, operation.newTab === true, authority.current))) ? { kind: "applied" } : refused;
+  }
+  if (operation.type === "browser_search" || operation.type === "browser_tab_new" || operation.type === "browser_tab_switch"
+    || operation.type === "browser_tab_close" || operation.type === "browser_tabs_show" || operation.type === "browser_find"
+    || operation.type === "browser_history") {
+    const [{ default: browser }, { runBrowserControl }] = await Promise.all([import("../browser/index.tsx"), import("../browser/agent.vibe")]);
+    return (await browser.runtime(heir).runPromise(runBrowserControl(operation, authority.current))) ? { kind: "applied" } : refused;
+  }
+  if (operation.type.startsWith("files_")) {
+    const [{ default: files }, { fileAction }] = await Promise.all([import("../files/index.tsx"), import("../files/agent.vibe")]);
+    return files.runtime(heir).runPromise(fileAction(operation, call, authority.files, authority.current, authority.reportFiles));
+  }
+  if (operation.type.startsWith("notes_")) {
+    const { executeNotes, notesOperation } = await import("../notes/device-actions.vibe");
+    const notes = notesOperation(operation);
+    return notes === undefined ? refused : heir.runtime.runPromise(executeNotes(notes));
+  }
+  const [{ default: photos }, { photoAction }] = await Promise.all([import("../photos/index.tsx"), import("../photos/agent.vibe")]);
+  const result = await photos.runtime(heir).runPromise(photoAction(operation));
+  return result === undefined ? refused : { kind: "applied", result };
+}

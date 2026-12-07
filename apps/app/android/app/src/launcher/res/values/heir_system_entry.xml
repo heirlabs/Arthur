@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="heir_quick_settings_label">HEIR</string>
+    <string name="heir_quick_settings_open">Open assistant</string>
+    <string name="heir_quick_settings_locked">Unlock to open</string>
+    <string name="heir_quick_settings_description">Open HEIR.</string>
+</resources>

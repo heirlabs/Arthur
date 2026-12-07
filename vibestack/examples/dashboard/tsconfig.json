@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "module": "nodenext",
+    "strict": true,
+    "incremental": true,
+    "tsBuildInfoFile": ".cache/tsbuildinfo/tsconfig.tsbuildinfo",
+    "skipLibCheck": true,
+    "types": ["node"],
+    "rootDir": ".",
+    "rootDirs": [".", ".vibe/declarations"],
+    "outDir": "dist",
+    "noEmitOnError": true,
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["src", "test", "gen/*.ts", "gen/*.vibe"],
+  "vibe": { "sidecarDir": ".vibe/declarations" }
+}

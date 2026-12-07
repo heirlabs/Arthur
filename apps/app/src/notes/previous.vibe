@@ -1,0 +1,131 @@
+// spec/app/notes/previous.md, "Story: Look at the notes from before"; spec/app/notes/previous.md, "The phone says whether there are notes from before, and only then is Previous notes offered"
+import * as Previous from "../../gen/app__notes__previous.effect.vibe"
+import type { Actor, Kind } from "../../gen/app__notes__note.effect.vibe"
+import type { Agent } from "../platform/index.vibe"
+import { NoteDevice } from "../platform/index.vibe"
+import { ownerAt } from "../platform/index.vibe"
+import { type Job, answer, reacting, type SentBy } from "../runtime/index.vibe"
+import { createShelf } from "../runtime/index.vibe"
+import { numberOf } from "./content.vibe"
+import { From } from "../runtime/index.vibe"
+
+const phone = From.phone
+const Entry = Schema.Struct({
+  id: Schema.NonEmptyString,
+  kind: Schema.Literals(["text", "list", "voice", "link"]),
+  title: Schema.String,
+  body: Schema.optionalKey(Schema.String),
+  items: Schema.optionalKey(Schema.Array(Schema.Struct({ t: Schema.String, done: Schema.optionalKey(Schema.Boolean) }))),
+  lines: Schema.optionalKey(Schema.Array(Schema.Struct({ t: Schema.String }))),
+  summary: Schema.optionalKey(Schema.Array(Schema.String)),
+  actions: Schema.optionalKey(Schema.Array(Schema.Struct({ t: Schema.String }))),
+  clips: Schema.optionalKey(Schema.Array(Schema.String)),
+  url: Schema.optionalKey(Schema.String),
+})
+const Legacy = Schema.fromJsonString(Schema.Struct({ version: Schema.Literal(1), currentRaw: Schema.String }))
+const Current = Schema.fromJsonString(Schema.Struct({ version: Schema.Literal(2), records: Schema.Array(Entry) }))
+const Bin = Schema.fromJsonString(Schema.Struct({ version: Schema.Literal(1), entries: Schema.Array(Schema.Struct({ note: Entry })) }))
+
+const kinds: Record<typeof Entry.Type.kind, Kind> = { text: "Text", list: "Checklist", voice: "Voice", link: "Link" }
+
+export interface PreviousNote {
+  readonly id: number
+  readonly kind: Kind
+  readonly title: string
+  readonly body: string
+  readonly details: ReadonlyArray<string>
+}
+
+function shaped(namespace: "old-note" | "old-trash", entry: typeof Entry.Type): PreviousNote {
+  return {
+    id: numberOf(namespace, entry.id),
+    kind: kinds[entry.kind], title: entry.title, body: entry.body ?? "",
+    details: [
+      ...(entry.url === undefined ? [] : [entry.url]),
+      ...(entry.items?.map((item) => `${item.done ? "✓" : "○"} ${item.t}`) ?? []),
+      ...(entry.lines?.map((line) => line.t) ?? []),
+      ...(entry.summary ?? []),
+      ...(entry.actions?.map((item) => item.t) ?? []),
+      ...(entry.clips ?? []),
+    ],
+  }
+}
+
+export service EarlierNotes {
+  readonly snapshot: () => ReadonlyMap<number, PreviousNote>
+  readonly subscribe: (listener: () => void) => () => void
+  get(id: number): (PreviousNote | undefined)!!
+  replace(notes: ReadonlyArray<PreviousNote>): void!!
+}
+
+const earlier = Layer.effect(EarlierNotes, effect {
+  const shelf = createShelf<ReadonlyMap<number, PreviousNote>>(new Map(), { reset: () => new Map() })
+  try Effect.addFinalizer(() => sync(() => { shelf.reset() }))
+  return {
+    snapshot: shelf.snapshot,
+    subscribe: shelf.subscribe,
+    get: (id: number) => sync(() => shelf.get().get(id)),
+    replace: (notes: ReadonlyArray<PreviousNote>) => sync(() => { shelf.set(new Map(notes.map((note) => [note.id, note]))) }),
+  }
+})
+
+effect function listed(ticket: number, owner: number): Previous.Event!!(NoteDevice | Agent | Previous.Machine | EarlierNotes) {
+  const failed: Previous.Event = { type: "listed", ticket, ok: false, olds: [], binned: [] }
+  const identity = ownerAt() catch () => ""
+  if (identity === "" || numberOf("owner", identity) !== owner) return failed
+  const device = try NoteDevice
+  const recordsRaw = device.earlier("records") catch () => undefined
+  const trashRaw = device.earlier("trash") catch () => undefined
+  if (recordsRaw === undefined && trashRaw === undefined) return failed
+  const saved = recordsRaw === null || recordsRaw === undefined
+    ? []
+    : (effect {
+        const legacy = try Schema.decodeUnknownEffect(Legacy)(recordsRaw)
+        return (try Schema.decodeUnknownEffect(Current)(legacy.currentRaw)).records.map((entry) => shaped("old-note", entry))
+      } catch () => undefined)
+  const binned = trashRaw === null || trashRaw === undefined
+    ? []
+    : (effect {
+        return (try Schema.decodeUnknownEffect(Bin)(trashRaw)).entries.map((row) => shaped("old-trash", row.note))
+      } catch () => undefined)
+  if (saved === undefined && binned === undefined) return failed
+  const okSaved = saved ?? []
+  const okBinned = binned ?? []
+  if (saved === undefined && okBinned.length === 0) return failed
+  const state = try (try Previous.Machine).get()
+  if (!Previous.canListed(state, ticket, phone) || state.owner !== owner || (ownerAt() catch () => "") !== identity) return failed
+  try (try EarlierNotes).replace([...okSaved, ...okBinned])
+  return { type: "listed", ticket, ok: true, olds: okSaved.map(({ id, kind }) => ({ id, kind })), binned: okBinned.map(({ id, kind }) => ({ id, kind })) }
+}
+
+function carry(fx: Previous.Effect): Job<Previous.Event, NoteDevice | Agent | Previous.Machine | EarlierNotes, SentBy<Actor>> {
+  return answer("read previous notes", listed(fx.ticket, fx.owner), { type: "listed", ticket: fx.ticket, ok: false, olds: [], binned: [] }, phone)
+}
+
+/** Waits for the same read accepted by Previous notes or for that visit to leave. */
+export effect function earlierReadLoaded(request: Previous.Effect): boolean!!(Previous.Machine) {
+  const machine = try Previous.Machine
+  const current = (state: Previous.Previous) => state.showing && state.owner === request.owner && state.asked === request.owner
+    && state.read.ticket === request.ticket
+  const ended = (state: Previous.Previous) => !current(state) || state.read.status !== "Loading"
+  const before = try machine.get()
+  const after = ended(before) ? before : Option.getOrUndefined(Option.flatten(try Effect.timeoutOption(
+    Stream.runHead(Stream.filter(machine.changes, ended)), "4 seconds")))
+  return after !== undefined && current(after) && after.read.status === "Loaded"
+}
+
+/** Read only from the device's previous Notes store, and start clean when ownership changes. */
+export effect function ownerEarlier(owner: number): void!!(Previous.Machine | NoteDevice | EarlierNotes) {
+  const previous = try Previous.Machine
+  const before = try previous.get()
+  if (before.owner !== owner) {
+    try (try EarlierNotes).replace([])
+    try ignore(previous.send({ type: "ownerChanged", owner }, phone))
+  }
+  if (owner <= 0) return
+  const device = try NoteDevice
+  const exists = try device.previousExists()
+  try ignore(previous.send({ type: "previousFound", present: exists }, phone))
+}
+
+export const previous = Layer.provideMerge(reacting(Previous, { carry }), earlier)

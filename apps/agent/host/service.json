@@ -1,0 +1,8 @@
+{
+  "service": "es.heir.phone.HeirAgentService",
+  "hostContextRevision": 1,
+  "notification": {
+    "channel": "Heir assistant", "title": "Heir", "text": "Heir is running on this phone.",
+    "failure": { "channel": "Heir alerts", "title": "Heir stopped", "text": "Heir stopped running on this phone. Tap to open Heir, or restart the phone if it stays stopped." }
+  }
+}

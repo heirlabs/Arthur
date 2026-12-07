@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<favorites>
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.phone"
+        screen="0"
+        x="0"
+        y="0" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.messages"
+        screen="0"
+        x="1"
+        y="0" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.browser"
+        screen="0"
+        x="2"
+        y="0" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.camera"
+        screen="0"
+        x="3"
+        y="0" />
+
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.notes"
+        screen="0"
+        x="0"
+        y="1" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.reminders"
+        screen="0"
+        x="1"
+        y="1" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.calendar"
+        screen="0"
+        x="2"
+        y="1" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.clock"
+        screen="0"
+        x="3"
+        y="1" />
+
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.inbox"
+        screen="0"
+        x="0"
+        y="2" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.contacts"
+        screen="0"
+        x="1"
+        y="2" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.photos"
+        screen="0"
+        x="2"
+        y="2" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.files"
+        screen="0"
+        x="3"
+        y="2" />
+
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.maps"
+        screen="0"
+        x="0"
+        y="3" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.workflows"
+        screen="0"
+        x="1"
+        y="3" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.wallet"
+        screen="0"
+        x="2"
+        y="3" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.settings"
+        screen="0"
+        x="3"
+        y="3" />
+
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.telegram"
+        screen="0"
+        x="0"
+        y="4" />
+    <favorite
+        className="es.heir.phone.thinapp.ThinAppActivity"
+        packageName="es.heir.phone.slack"
+        screen="0"
+        x="1"
+        y="4" />
+</favorites>

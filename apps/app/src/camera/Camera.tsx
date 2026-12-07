@@ -1,0 +1,511 @@
+// spec/app/camera/index.md, "Story: Open the camera"; spec/app/camera/index.md, "Story: Frame the shot"; spec/app/camera/index.md, "Story: Take photos and videos"; spec/app/camera/index.md, "Story: Let Heir take a photo"
+import { Button, cn, focusRing, pageMark } from "@repo/ui";
+import { Camera as CameraIcon, ChevronLeft, MicOff, SwitchCamera, Video, Zap, ZapOff } from "lucide-react";
+import { useCallback, useRef, useState, useSyncExternalStore, type PointerEvent, type RefCallback } from "react";
+import type { Camera as Visit, Event, FlashSetting, Lens, Mode, Said } from "../../gen/app__camera.ts";
+import { chosenLens, flashOf, free, maxZoom, minZoom, oneTime, ready, recording } from "../../gen/app__camera.ts";
+import { Machine as CameraMachine } from "../../gen/app__camera.effect.vibe";
+import { useMachine } from "../../gen/app__camera.react.ts";
+import type { Clock as Reading, Film } from "../../gen/app__camera__recording.ts";
+import { nearLimit, remaining, timer as elapsedClock } from "../../gen/app__camera__recording.ts";
+import { allows } from "../../gen/kit__permission.ts";
+import { CameraPort, type CameraMedia, type LensFacts, type Point } from "../platform/index.vibe";
+import type { Resident, Shown } from "../runtime/ui.tsx";
+import { shallow, useTimed } from "../runtime/ui.tsx";
+import { useStandaloneAppSurface } from "../shell/ui.tsx";
+import { untimed } from "../runtime/index.vibe";
+import { drawsAppBack, type Shell } from "../../gen/app__shell.ts";
+import type { Canvas } from "../../gen/app__shell__keyboard.ts";
+import { useMachine as useShell } from "../../gen/app__shell.react.ts";
+import { useMachine as useCanvas } from "../../gen/app__shell__keyboard.react.ts";
+import { approveCapture, CameraAssets, cameraScreenPress, focus, shutter, zoomStops, type CameraThumbnails, type ZoomSetting, type camera } from "./camera.vibe";
+import { thinScreenConfirmation } from "../assistant/thin-web-screen.ts";
+import { Effect, type Layer } from "effect";
+import { From } from "../runtime/index.vibe";
+
+type Runtime = Layer.Success<typeof camera> | Resident;
+type Can = (event: Event) => boolean;
+type Fire = (event: Event) => void;
+
+const notices = { Quiet: "", NotTaken: "Not saved", NothingRecorded: "Not saved", NotSaved: "Save unconfirmed", LightUnchanged: "Light unchanged" } satisfies Record<Said, string>;
+
+/**
+ * Camera's portrait bands, as Heir's earlier build placed them on a 915px screen: header 0 to 52, viewfinder from 96,
+ * zoom chips at 585, modes at 656 and the capture row at 712. Each moves up to stay clear of the Ask Arthur dock
+ * (`--heir-dock-clearance`). With the Ask Arthur sheet half open (`sheet`), the viewfinder fills the screen above it
+ * and the controls lie over its bottom.
+ */
+function bands(sheet: boolean) {
+  return sheet
+    ? {
+      finder: "top-0 bottom-(--heir-dock-clearance)",
+      zoom: "top-[calc(100%_-_var(--heir-dock-clearance,0px)_-_194px)]",
+      modes: "top-[calc(100%_-_var(--heir-dock-clearance,0px)_-_146px)]",
+      capture: "top-[calc(100%_-_var(--heir-dock-clearance,0px)_-_98px)]",
+      below: "top-[calc(100%_-_var(--heir-dock-clearance,0px))]",
+    }
+    : {
+      finder: "top-24 h-[min(549px,calc(100%_-_var(--heir-dock-clearance,102px)_-_258px))]",
+      zoom: "top-[min(585px,calc(100%_-_var(--heir-dock-clearance,102px)_-_217px))]",
+      modes: "top-[min(656px,calc(100%_-_var(--heir-dock-clearance,102px)_-_162px))]",
+      capture: "top-[min(712px,calc(100%_-_var(--heir-dock-clearance,102px)_-_106px))]",
+      below: "top-[calc(6rem_+_min(549px,calc(100%_-_var(--heir-dock-clearance,102px)_-_258px)))]",
+    };
+}
+/** In landscape the capture row is a 132px rail at the right, and what lies over the viewfinder stops at it. */
+const railed = "landscape:right-33";
+const headerButton = cn("relative flex size-13 shrink-0 items-center justify-center rounded-tile text-foreground active:bg-accent disabled:cursor-default", focusRing);
+
+/** The lens switch names the lens a press shows, so the lens in use is never guessed. */
+const flipLabels = { Back: "Switch to front camera", Front: "Switch to back camera" } satisfies Record<Lens, string>;
+
+const lightNames = { FlashOff: "off", FlashAuto: "auto", FlashOn: "on" } satisfies Record<FlashSetting, string>;
+
+interface LightChoice {
+  readonly setting: FlashSetting;
+  readonly chosen: boolean;
+  /** Present while a press may choose this setting. */
+  readonly choose: (() => void) | undefined;
+}
+
+/** The flash, or a video's light: one control for each setting, the one in use checked, so a single press reaches any of them. */
+function Lights({ video, choices, busy, bind }: { video: boolean; choices: readonly LightChoice[]; busy: boolean; bind?: (setting: FlashSetting) => RefCallback<HTMLButtonElement> }) {
+  const noun = video ? "Light" : "Flash";
+  return (
+    <div role="radiogroup" aria-label={noun} aria-busy={busy} data-heir-camera="light" className="flex h-13 shrink-0 items-center">
+      {choices.map(({ setting, chosen, choose }) => (
+        <button key={setting} type="button" role="radio" aria-checked={chosen} aria-label={`${noun} ${lightNames[setting]}`}
+          data-heir-camera-setting={setting} data-heir-thin-control={bind === undefined ? undefined : ""} ref={bind?.(setting)}
+          disabled={!chosen && choose === undefined} className={cn("grid size-11 place-items-center rounded-full", focusRing)} onClick={choose}>
+          <span className={cn("relative grid size-10 place-items-center rounded-full transition-colors duration-base motion-reduce:transition-none", chosen ? "bg-foreground text-background" : "text-foreground/55")}>
+            {setting === "FlashOff" ? <ZapOff className="size-5" aria-hidden /> : <Zap className="size-5" aria-hidden />}
+            {setting === "FlashAuto" && <span aria-hidden className="absolute right-1 bottom-0.5 text-camera-badge font-bold">A</span>}
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+const read = ({ minutes, seconds }: Reading) => `${minutes}:${seconds.toString().padStart(2, "0")}`;
+
+const timed = (film: Film) => nearLimit(film) ? `${read(elapsedClock(film))} · ${read(remaining(film))} left` : read(elapsedClock(film));
+
+/** The web preview's scale at a zoom in tenths, mirrored for the front lens. */
+const previewScale = (lens: Lens, zoom: number) => `${(lens === "Front" ? -1 : 1) * zoom / 10} ${zoom / 10}`;
+
+const launcherOf = (canvas: Canvas | undefined) => canvas?.launcher ?? false;
+
+/** What Camera reads of the shell: whether Ask Arthur's sheet is half open, and whether Back is drawn on and off the launcher. */
+function cameraShell(shell: Shell | undefined) {
+  return shell === undefined ? undefined : {
+    sheet: shell.assistant === "Sheet", backOnLauncher: drawsAppBack(shell, true, "FirstPage"), back: drawsAppBack(shell, false, "FirstPage"),
+  };
+}
+
+/** Solid-black 1x1 PNG data URI preventing WebView's default play-icon video poster before a live frame renders. */
+const blackVideoPoster = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+function Viewfinder({ state, native, nativePreview, sheet, zoom, clamp, focusAt, bind }: {
+  state: Visit;
+  native: boolean;
+  nativePreview: boolean;
+  sheet: boolean;
+  zoom: (tenths: number) => number;
+  /** The zoom the lens can take nearest to `tenths`, which a pinch shows while the fingers move. */
+  clamp: (tenths: number) => number;
+  focusAt: (point: Point) => void;
+  bind: (video: HTMLVideoElement | null) => (() => void) | undefined;
+}) {
+  const pointersRef = useRef(new Map<number, Point>());
+  const pinchRef = useRef<{ distance: number; zoom: number; level: number } | undefined>(undefined);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const attach = useCallback((video: HTMLVideoElement | null) => {
+    if (!video) return;
+    videoRef.current = video;
+    const release = bind(video);
+    return () => {
+      videoRef.current = null;
+      release?.();
+    };
+  }, [bind]);
+  const pinchedRef = useRef(false);
+  const [target, setTarget] = useState<(Point & { preview: number }) | undefined>(undefined);
+  const input = (event: PointerEvent<HTMLButtonElement>) => ({ x: event.clientX, y: event.clientY });
+  function spread() {
+    const [a, b] = pointersRef.current.values();
+    return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
+  }
+  function down(event: PointerEvent<HTMLButtonElement>) {
+    const held = pointersRef.current;
+    if (held.size === 0) pinchedRef.current = false;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    held.set(event.pointerId, input(event));
+    if (held.size === 2) {
+      pinchRef.current = { distance: spread(), zoom: state.zoom, level: state.zoom };
+      pinchedRef.current = true;
+    }
+  }
+  function move(event: PointerEvent<HTMLButtonElement>) {
+    if (!pointersRef.current.has(event.pointerId)) return;
+    pointersRef.current.set(event.pointerId, input(event));
+    const start = pinchRef.current;
+    if (!start || start.distance <= 0 || pointersRef.current.size !== 2) return;
+    const level = clamp(Math.round(start.zoom * spread() / start.distance));
+    if (nativePreview) {
+      zoom(level);
+      return;
+    }
+    start.level = level;
+    if (videoRef.current) videoRef.current.style.scale = previewScale(state.lens, level);
+  }
+  function up(event: PointerEvent<HTMLButtonElement>) {
+    pointersRef.current.delete(event.pointerId);
+    const pinch = pinchRef.current;
+    if (pointersRef.current.size >= 2 || pinch === undefined) return;
+    pinchRef.current = undefined;
+    if (nativePreview) return;
+    const applied = zoom(pinch.level);
+    if (videoRef.current) videoRef.current.style.scale = previewScale(state.lens, applied);
+  }
+  return (
+    <button
+      type="button"
+      aria-label="Viewfinder. Tap to focus or pinch to zoom"
+      data-heir-camera="viewfinder"
+      className={cn(
+        "absolute inset-x-0 block touch-none overflow-hidden landscape:top-0 landscape:right-33 landscape:bottom-(--heir-dock-clearance,0px) landscape:h-auto",
+        bands(sheet).finder,
+        !native && "bg-background",
+        focusRing,
+      )}
+      onPointerDown={down}
+      onPointerMove={move}
+      onPointerUp={up}
+      onPointerCancel={up}
+      onLostPointerCapture={up}
+      onClick={(event) => {
+        if (event.detail === 0) pinchedRef.current = false;
+        else if (pinchedRef.current) {
+          pinchedRef.current = false;
+          return;
+        }
+        if (!ready(state)) return;
+        const box = event.currentTarget.getBoundingClientRect();
+        if (!box.width || !box.height) return;
+        const x = event.detail === 0 ? box.left + box.width / 2 : event.clientX;
+        const y = event.detail === 0 ? box.top + box.height / 2 : event.clientY;
+        const page = event.currentTarget.ownerDocument.documentElement;
+        const relX = Math.max(0, Math.min(1, (x - box.left) / box.width));
+        const relY = Math.max(0, Math.min(1, (y - box.top) / box.height));
+        const point = {
+          x: relX,
+          y: relY,
+          viewportX: page.clientWidth > 0 ? Math.max(0, Math.min(1, x / page.clientWidth)) : relX,
+          viewportY: page.clientHeight > 0 ? Math.max(0, Math.min(1, y / page.clientHeight)) : relY,
+        };
+        setTarget({ ...point, preview: state.preview });
+        focusAt(point);
+      }}
+    >
+      <video
+        ref={attach}
+        autoPlay
+        muted
+        playsInline
+        poster={blackVideoPoster}
+        aria-hidden
+        className={cn("pointer-events-none absolute inset-0 size-full object-cover", (nativePreview || !ready(state)) && "invisible")}
+        style={nativePreview ? undefined : { scale: previewScale(state.lens, state.zoom) }}
+      />
+      <span aria-hidden className="pointer-events-none absolute top-1/2 -left-[4%] block aspect-3/4 w-[108%] -translate-y-1/2" />
+      {state.focus > 0 && target !== undefined && target.preview === state.preview && (
+        <span
+          key={state.focus}
+          role="status"
+          aria-label={state.confirmed === state.focus ? "Camera focus applied" : "Focus target"}
+          className="pointer-events-none absolute z-10 size-10.5 -translate-1/2 rounded-frame border-2 border-camera-focus shadow-focus-target motion-safe:transition-opacity"
+          style={{ left: `${target.x * 100}%`, top: `${target.y * 100}%` }}
+        />
+      )}
+      {state.shot !== 0 && (
+        <span
+          key={state.shot}
+          aria-hidden
+          className={cn("pointer-events-none absolute inset-0 block bg-foreground opacity-0 transition-opacity duration-slow ease-out motion-reduce:hidden", state.flash ? "starting:opacity-100" : "starting:opacity-85")}
+        />
+      )}
+    </button>
+  );
+}
+
+function Access({ state, present, native, can, fire, takeSilent }: {
+  state: Visit;
+  present: boolean;
+  native: boolean;
+  can: Can;
+  fire: Fire;
+  takeSilent: () => void;
+}) {
+  const video = state.mode === "Video";
+  const noCamera = !allows(state.permission);
+  const failed = state.phase === "Failed" || !present;
+  const noMic = !noCamera && !failed && video && !allows(state.mic) && !recording(state);
+  if (!state.showing || !noCamera && !failed && !noMic) return null;
+  const title = failed ? "Can’t start camera" : noCamera ? "Camera off" : "Mic off";
+  const ask = { type: noCamera ? "askAccess" : "askMicrophone" } as const;
+  const allow = failed ? undefined : can(ask) ? ask : native && can({ type: "openSettings" }) ? { type: "openSettings" } as const : undefined;
+  const action = cn("min-h-11 rounded-tile bg-foreground/16 px-4 text-base font-normal text-foreground", focusRing);
+  return (
+    <section role="alert" aria-label={title} data-heir-camera-access="" className="absolute inset-x-4 top-[38%] z-50 flex max-h-[max(160px,calc(62%_-_var(--heir-dock-clearance,108px)))] flex-col gap-3 overflow-y-auto overscroll-contain rounded-xl bg-camera-panel p-4 text-center text-foreground landscape:right-37">
+      <span aria-hidden className="relative flex self-center">
+        {noMic ? <MicOff className="size-8" /> : <CameraIcon className="size-8" />}
+        {!noMic && <span className="absolute -top-0.5 left-1/2 -ml-px h-9 w-[2.5px] -rotate-45 rounded-full bg-current ring-2 ring-camera-panel" />}
+      </span>
+      <strong>{title}</strong>
+      <div className="flex flex-wrap justify-center gap-2">
+        {allow && <button type="button" className={action} aria-label={allow.type === "openSettings" ? "Allow in Settings" : undefined} onClick={() => fire(allow)}>{native ? "Allow" : "Retry"}</button>}
+        {failed && can({ type: "retry" }) && <button type="button" className={action} onClick={() => fire({ type: "retry" })}>Retry</button>}
+        {noMic && can({ type: "startRecording", sound: false }) && (
+          <button type="button" className={action} aria-label="Record without sound" data-consequence="outward" onClick={takeSilent}>No sound</button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ZoomStops({ state, lens, top, zoom, can, hidden, bind }: {
+  state: Visit; lens: LensFacts | undefined; top: string; zoom: (level: number) => void; can: Can; hidden: boolean;
+  bind?: (setting: ZoomSetting, sourceZoom: number) => RefCallback<HTMLButtonElement>;
+}) {
+  const enabled = zoomStops.filter(([level]) => level >= (lens?.minimum ?? 10) && level <= (lens?.maximum ?? 10));
+  if (hidden || !ready(state) || enabled.length < 2) return null;
+  const nearest = enabled.reduce((a, b) => Math.abs(a[0] - state.zoom) < Math.abs(b[0] - state.zoom) ? a : b);
+  return (
+    <div role="radiogroup" aria-label="Zoom" data-heir-camera="zoom" className={cn("pointer-events-none absolute inset-x-0 z-10 flex h-11 items-center justify-center landscape:top-auto landscape:bottom-[calc(var(--heir-dock-clearance,0px)+--spacing(15))]", top, railed)}>
+      {enabled.map(([level, label, setting]) => (
+        <button
+          key={level}
+          type="button"
+          role="radio"
+          aria-label={setting}
+          aria-checked={nearest[0] === level}
+          disabled={!can({ type: "zoomTo", level })}
+          data-heir-camera-setting={bind === undefined ? undefined : setting}
+          data-heir-thin-control={bind === undefined ? undefined : ""}
+          ref={bind?.(setting, state.zoom)}
+          className={cn("pointer-events-auto grid size-11 place-items-center rounded-full font-bold", focusRing)}
+          onClick={() => zoom(level)}
+        >
+          <span className={cn("relative isolate grid size-10 place-items-center transition-colors duration-base before:absolute before:inset-0 before:-z-10 before:rounded-full before:transition-[scale,background-color] before:duration-base motion-reduce:transition-none motion-reduce:before:transition-none", state.zoom === level ? "text-meta text-background before:bg-foreground" : "text-xs text-foreground before:scale-85 before:bg-background/65")}>
+            {label}
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function LastCapture({ id, media, thumbnails, open }: {
+  id: number;
+  media: CameraMedia;
+  thumbnails: CameraThumbnails;
+  open: () => void;
+}) {
+  const thumbnail = useSyncExternalStore(thumbnails.subscribe, () => thumbnails.snapshot(id));
+  const video = media.mime.startsWith("video/");
+  const preview = thumbnail || media.source;
+  return (
+    <button type="button" aria-label={video ? "Open last video" : "Open last photo"} onClick={open} className={cn("relative block size-13 shrink-0 overflow-hidden rounded-md ring-[1.5px] ring-foreground/70", focusRing)}>
+      {!preview || (video && !thumbnail) ? <Video aria-hidden className="m-auto size-5" /> : <img src={preview} alt="" className="size-full object-cover" />}
+    </button>
+  );
+}
+
+/** Camera’s live viewfinder, framing controls, shutter, last capture and capture approval. @model spec/app/camera/index.md */
+export function Camera({ runtime, heir }: Shown<Runtime>) {
+  const { state, can: permits, send } = useTimed(runtime, useMachine);
+  const shell = useShell(heir.runtime, cameraShell, shallow).state;
+  const launcher = useCanvas(heir.runtime, launcherOf).state;
+  const standalone = useStandaloneAppSurface();
+  const bind = useCallback((video: HTMLVideoElement | null) => {
+    if (!video) return;
+    void runtime.runPromiseExit(Effect.flatMap(CameraAssets, (assets) => assets.bind(video)));
+    return () => { void runtime.runPromiseExit(Effect.flatMap(CameraAssets, (assets) => assets.bind(null))); };
+  }, [runtime]);
+  if (!state) return (
+    <section
+      aria-label="Camera"
+      data-heir-camera-root=""
+      // eslint-disable-next-line better-tailwindcss/no-unknown-classes -- design.md, "Dark": Camera keeps a dark viewfinder and controls in both themes, as in develop
+      className="dark relative isolate min-h-0 flex-1 overflow-hidden bg-background text-foreground"
+    />
+  );
+
+  const port = runtime.runSync(CameraPort);
+  const assets = runtime.runSync(CameraAssets);
+  const lens = runtime.runSync(assets.lens(state.preview));
+  const last = state.last === 0 ? undefined : runtime.runSync(assets.read(state.last));
+  const can: Can = (event) => permits(event, "Owner");
+  const fire: Fire = (event) => { if (can(event)) void send(event, From.owner); };
+  const video = state.mode === "Video";
+  const inProgress = recording(state);
+  const active = ready(state);
+  const native = port.nativePreview && state.phase === "Ready";
+  const sheet = shell?.sheet === true;
+  const band = bands(sheet);
+  const clampZoom = (level: number) => Math.min(Math.min(maxZoom, lens?.maximum ?? oneTime), Math.max(Math.max(minZoom, lens?.minimum ?? oneTime), level));
+  const currentZoom = (level: number) => {
+    const event = { type: "zoomTo", level: clampZoom(level) } satisfies Event;
+    if (event.level === state.zoom || !can(event)) return state.zoom;
+    void send(event, From.owner);
+    return event.level;
+  };
+  const click = () => void runtime.runPromiseExit(shutter());
+  const photoShutter = can({ type: "shutter" });
+  const writingLight = !port.nativePreview && state.torch.write !== 0;
+  const lightSetting = port.nativePreview ? flashOf(state) : state.torch.lit ? "FlashOn" : "FlashOff";
+  const lights = (port.nativePreview && !video ? ["FlashOff", "FlashAuto", "FlashOn"] as const : ["FlashOff", "FlashOn"] as const).map((setting): LightChoice => {
+    const event: Event = port.nativePreview ? { type: "chooseFlash", flash: setting } : { type: "toggleTorch" };
+    return { setting, chosen: setting === lightSetting, choose: setting !== lightSetting && can(event) ? () => fire(event) : undefined };
+  });
+  const videoShutter = (state.film.stage === "Running" && can({ type: "stopRecording", now: untimed })) || can({ type: "startRecording", sound: true });
+  const overlayShown = (state.showing && (!allows(state.permission) || state.phase === "Failed" || !port.present || (video && !allows(state.mic) && !inProgress))) || (active && state.agent.stage === "Asked");
+  const thinViewfinder = active && !overlayShown && !inProgress;
+  const thinModes = thinViewfinder && allows(state.mic);
+  const thinLight = thinViewfinder && native && lens?.flash === true;
+  const flip = { type: "flip" } satisfies Event;
+  const nextLens = state.lens === "Back" ? "Front" : "Back";
+  const canFlip = can(flip);
+  const thinLens = thinViewfinder && native && canFlip;
+  const thinZoom = thinViewfinder && native && free(state) && state.lens === "Back" && (lens?.maximum ?? oneTime) > (lens?.minimum ?? oneTime);
+  const bindSetting = (setting: Mode | FlashSetting | Lens | ZoomSetting, source?: number | FlashSetting): RefCallback<HTMLButtonElement> => (element) => {
+    if (element === null) return;
+    const witness = source === undefined ? `${state.visit}:${state.preview}:${setting}` : `${state.visit}:${state.preview}:${state.mode}:${source}:${setting}`;
+    return thinScreenConfirmation(element, witness, (press, current) => {
+      const currentPreview = Effect.flatMap(CameraMachine, (machine) => Effect.map(machine.get(), (live) => {
+        const sameSetting = source === undefined || live.mode === state.mode &&
+          (typeof source === "number" ? live.zoom === source : free(live) && flashOf(live) === source);
+        return live.visit === state.visit && live.preview === state.preview && sameSetting && current();
+      }));
+      return runtime.runPromise(cameraScreenPress(setting, press, currentPreview));
+    });
+  };
+  const bindLight = thinLight ? (setting: FlashSetting) => bindSetting(setting, video ? lightSetting : undefined) : undefined;
+
+  return (
+    <section
+      aria-label="Camera"
+      data-heir-camera-root=""
+      data-heir-camera-native={native ? "" : undefined}
+      data-heir-thin-layer={thinModes || thinLight || thinLens || thinZoom ? "camera-mode" : undefined}
+      data-heir-thin-ready={thinLight && video ? lightSetting : undefined}
+      ref={native ? pageMark("heir-camera-native") : undefined}
+      // eslint-disable-next-line better-tailwindcss/no-unknown-classes -- design.md, "Dark": Camera keeps a dark viewfinder and controls in both themes, as in develop
+      className={cn("dark relative isolate min-h-0 flex-1 overflow-hidden text-foreground", !native && "bg-background")}
+    >
+      {native && (
+        <>
+          <span aria-hidden className={cn("absolute inset-x-0 top-0 h-24 bg-background landscape:hidden", sheet && "hidden")} />
+          <span aria-hidden className={cn("absolute inset-x-0 bottom-0 bg-background landscape:top-auto landscape:h-(--heir-dock-clearance,0px)", band.below)} />
+          <span aria-hidden className="absolute inset-y-0 right-0 hidden w-33 bg-background landscape:block" />
+        </>
+      )}
+      <Viewfinder
+        state={state}
+        native={native}
+        nativePreview={port.nativePreview}
+        sheet={sheet}
+        bind={bind}
+        zoom={currentZoom}
+        clamp={clampZoom}
+        focusAt={(point) => void runtime.runPromiseExit(focus(point))}
+      />
+      {sheet && <span aria-hidden className="pointer-events-none absolute inset-x-0 bottom-(--heir-dock-clearance,0px) h-40 bg-linear-to-b from-transparent to-background/55" />}
+
+      <header data-heir-app-header="main" className="absolute inset-x-0 top-0 z-10 flex h-13 items-center px-2.5 portrait:top-[max(--spacing(11),var(--heir-native-inset-top,0px),env(safe-area-inset-top))]">
+        {!standalone && shell && (launcher ? shell.backOnLauncher : shell.back) && <button type="button" className={cn(headerButton, "rounded-lg")} aria-label="Back to apps" onClick={() => void heir.back()}><ChevronLeft className="size-5.5" aria-hidden /></button>}
+        <span className="flex-1" />
+        {inProgress && (
+          <span role="timer" aria-label="Recording" className="flex h-7.5 items-center gap-2 rounded-segment bg-background/75 px-3 text-sm font-semibold text-foreground tabular-nums">
+            <span aria-hidden className="size-1.75 rounded-full bg-record motion-safe:animate-blink" />{timed(state.film)}
+          </span>
+        )}
+        {!inProgress && (
+          <button
+            type="button" className={headerButton} aria-label={flipLabels[state.lens]}
+            data-heir-camera-setting={nextLens} data-heir-thin-control={thinLens ? "" : undefined}
+            ref={thinLens ? bindSetting(nextLens) : undefined} disabled={!canFlip} onClick={() => fire(flip)}
+          >
+            <SwitchCamera className="size-5.5" aria-hidden />
+          </button>
+        )}
+        {lens?.flash && (writingLight || lights.some(({ choose }) => choose !== undefined)) &&
+          <Lights video={video} choices={lights} busy={writingLight} bind={bindLight} />}
+        {lens !== undefined && !lens.flash && !inProgress && (
+          <span data-heir-camera="no-flash" className="flex h-13 shrink-0 items-center gap-1.5 px-2.5 text-sm font-semibold text-foreground/70">
+            <ZapOff className="size-4.5" aria-hidden />{state.lens === "Front" ? "Front" : "Back"} camera has no flash
+          </span>
+        )}
+      </header>
+
+      {state.said !== "Quiet" && (
+        <button type="button" data-heir-camera="said" aria-label="Dismiss camera message" className={cn("absolute inset-x-4 top-27 z-20 flex items-center rounded-tile bg-background/62 px-4 py-3 text-left text-foreground motion-safe:animate-drop landscape:right-37", focusRing)} onClick={() => fire({ type: "dismiss" })}>
+          <span className="text-subject leading-normal">{notices[state.said]}</span>
+        </button>
+      )}
+      <ZoomStops state={state} lens={lens} top={band.zoom} zoom={currentZoom} can={can} hidden={overlayShown} bind={thinZoom ? bindSetting : undefined} />
+      <Access state={state} present={port.present} native={port.nativePreview} can={can} fire={fire} takeSilent={() => fire({ type: "startRecording", sound: false })} />
+      {active && state.agent.stage === "Asked" && (
+        <section aria-label="Camera request" data-screen-withheld="" className={cn("absolute inset-x-4 z-20 mx-auto flex max-w-md -translate-y-full flex-col gap-3 rounded-tile bg-secondary p-4 text-secondary-foreground landscape:top-auto landscape:right-37 landscape:bottom-[calc(var(--heir-dock-clearance,0px)+--spacing(28))] landscape:translate-y-0", band.zoom)}>
+          <strong>Take a photo for Heir?</strong>
+          {state.requestedLens !== "AsShown" && <span className="text-sm text-muted-foreground">{chosenLens(state) === "Front" ? "Front camera" : "Back camera"}</span>}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button variant="ghost" size="sm" disabled={!can({ type: "agentDecline" })} onClick={() => fire({ type: "agentDecline" })}>Decline</Button>
+            <Button size="sm" disabled={!can({ type: "agentApprove" })} onClick={() => void runtime.runPromiseExit(approveCapture())}>Take photo</Button>
+          </div>
+        </section>
+      )}
+
+      {!inProgress && (
+        <div role="radiogroup" aria-label="Camera mode" data-heir-camera="modes" className={cn("absolute inset-x-0 z-10 flex h-11 items-center justify-center gap-2 landscape:top-auto landscape:bottom-[calc(var(--heir-dock-clearance,0px)+--spacing(2))]", band.modes, railed)}>
+          {(["Video", "Photo"] satisfies Mode[]).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-label={`${mode} mode`}
+              aria-checked={state.mode === mode}
+              data-heir-camera-setting={mode}
+              data-heir-thin-control={thinModes ? "" : undefined}
+              ref={thinModes ? bindSetting(mode) : undefined}
+              disabled={!can({ type: "setMode", mode })}
+              className={cn("flex min-h-11 shrink-0 flex-col items-center justify-center gap-1.25 px-3.5 text-subject font-semibold transition-colors duration-base disabled:opacity-60 landscape:rounded-tile landscape:bg-background/62", state.mode === mode ? "text-foreground" : "text-foreground/55", focusRing)}
+              onClick={() => fire({ type: "setMode", mode })}
+            >
+              {mode}<span aria-hidden className={cn("size-1 rounded-full bg-foreground", state.mode !== mode && "invisible")} />
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div data-heir-camera="capture" className={cn("absolute inset-x-0 z-10 flex h-22.5 items-center justify-between px-11 landscape:top-13 landscape:bottom-(--heir-dock-clearance,0px) landscape:left-auto landscape:h-auto landscape:w-33 landscape:flex-col-reverse landscape:px-0 landscape:py-2", band.capture)}>
+        {last && can({ type: "openLast" }) ? (
+          <LastCapture id={state.last} media={last} thumbnails={assets.thumbnails} open={() => fire({ type: "openLast" })} />
+        ) : <span aria-hidden className="size-13" />}
+        <button
+          type="button"
+          aria-label={!video ? "Take photo" : state.film.stage === "Running" ? "Stop recording" : "Start recording"}
+          aria-busy={state.shot !== 0 || inProgress && state.film.stage !== "Running"}
+          disabled={!active || (video ? !videoShutter : !photoShutter)}
+          data-consequence={video && state.film.stage === "Running" ? undefined : "outward"}
+          onClick={click}
+          className={cn("flex size-20 shrink-0 items-center justify-center rounded-full ring-4 ring-foreground ring-inset", focusRing)}
+        >
+          <span aria-hidden className={cn("size-15.5 transition-[clip-path,background-color] duration-base ease-standard motion-reduce:transition-none", inProgress ? "bg-record-shutter [clip-path:inset(--spacing(4)_round_var(--radius-frame))]" : cn("[clip-path:inset(0_round_50%)]", video ? "bg-record-shutter" : "bg-foreground"))} />
+        </button>
+        <span aria-hidden className="size-13" />
+      </div>
+    </section>
+  );
+}

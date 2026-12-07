@@ -1,0 +1,45 @@
+// spec/cloud/index.md, "Story: Reach my account's services from the app"; spec/cloud/index.md, "Each route of Heir's cloud table is one of eliza's device routes by method and path, buffered, outside sign-in, and needs no fresh or stepped-up session"; spec/cloud/index.md, "The table lists every route Heir's screens and eliza's managed mail client send, each with the query keys they send"
+import { deviceRoutes, type DeviceRoute } from "@elizaos/cloud"
+import { cloudTable, pageRoute, signInPrefixes, type Auth, type TableRoute } from "../gen/cloud.effect.vibe"
+
+const wireVerb = { Get: "GET", Post: "POST", Patch: "PATCH", Delete: "DELETE" } as const
+
+/** One route of the table as eliza's route gate reads it (`spec/agent/access/routes.md`): any value for each query key it lists. */
+function wireRoute(route: TableRoute) {
+  const query = route.query.map((key) => ({ key, accepts: { kind: "any" as const } }))
+  return { method: wireVerb[route.verb], path: route.path, ...(query.length === 0 ? {} : { query }) }
+}
+
+/** The table the app hands eliza's `ElizaCloud` plugin: one group of Heir's routes under `/api`, each request id as eliza's own routes take it. */
+export const elizaCloudRoutes = [{ prefixes: ["/api"], id: "[A-Za-z0-9][A-Za-z0-9._:@+-]{0,511}", routes: cloudTable.map(wireRoute) }]
+
+function samePath(route: TableRoute, device: DeviceRoute): boolean {
+  const segments = route.path.slice(1).split("/")
+  return segments.length === device.path.length && segments.every((segment, at) => {
+    const piece = device.path[at]
+    return /^\{\w+\}$/.test(segment) ? piece?.tag === "Param" : piece?.tag === "Literal" && piece.text === segment
+  })
+}
+
+/** Each of eliza's auth classes as Heir's table reads it: what the phone attaches for it, or a session Heir never asks for. */
+const authOfClass = {
+  Public: "Public", KeyOrSession: "KeyOrSession", Mail: "Mail", Session: "Session",
+  SessionFamily: "FreshOnly", FreshSession: "FreshOnly", StepUp: "FreshOnly",
+} as const satisfies Record<DeviceRoute["auth"], Auth>
+
+function authOf(device: DeviceRoute | undefined): Auth {
+  return device === undefined ? "Public" : authOfClass[device.auth]
+}
+
+const streamingPaths = new Set(["/api/v1/chat/completions", "/api/v1/voice/tts", "/api/v1/voice/stt", "/api/v1/voice/speech/ws"])
+
+/** Why eliza would refuse the table, one line per route it would refuse: empty when every route is one it loads. */
+export function tableProblems(table: ReadonlyArray<TableRoute> = cloudTable): ReadonlyArray<string> {
+  return table.flatMap((route) => {
+    const found = deviceRoutes.filter((device) => device.method === route.verb && samePath(route, device))
+    const underSignIn = signInPrefixes.some((prefix) => route.path.startsWith(prefix))
+    const buffered = !streamingPaths.has(route.path)
+    const listing = { matches: found.length, buffered, auth: authOf(found[0]) }
+    return pageRoute(listing, underSignIn) ? [] : [`${wireVerb[route.verb]} ${route.path}: ${found.length === 1 ? (underSignIn ? "belongs to sign-in" : !buffered ? "is a streaming route" : "needs a fresh or stepped-up session") : `matches ${found.length} of eliza's device routes`}`]
+  })
+}

@@ -1,0 +1,834 @@
+// spec/app/voice/dictation.md, "Story: Dictate instead of typing"; spec/app/voice/dictation.md, "Stopping keeps the clip and transcribes it"; spec/app/voice/dictation.md, "Closing the recorder abandons what it was doing, and a late answer to it is refused"; spec/app/voice/route.md, "Story: Choose where speech is processed"
+package es.heir.phone.overlay;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import es.heir.phone.HeirCloudSpeechPlugin;
+import es.heir.phone.HeirLocalSpeechPlugin;
+import es.heir.phone.BuildConfig;
+import es.heir.phone.ipc.HeirPreferencesProvider;
+import es.heir.phone.ipc.HeirIpcContract;
+import ai.eliza.os.agent.AgentChannel;
+import ai.eliza.os.agent.AgentSocketClient;
+import ai.eliza.os.agent.ChannelPolicy;
+import android.app.Application;
+import android.app.KeyguardManager;
+import android.graphics.Rect;
+import android.view.WindowManager;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.SequenceInputStream;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import org.json.JSONException;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Assume;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.Shadows;
+import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowChoreographer;
+import org.robolectric.shadows.ShadowKeyguardManager;
+import org.robolectric.shadows.ShadowLooper;
+import org.robolectric.shadows.ShadowSettings;
+import org.robolectric.shadows.ShadowSystemClock;
+
+/**
+ * Verifies native floating overlay voice capture, collapse cancellation, recordingId resolution,
+ * and local TTS length capping in {@link HeirOverlayChatClient}.
+ */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35)
+public final class HeirOverlayChatClientVoiceTest {
+    private Application app;
+
+    private static final class RecordingListener implements HeirOverlayChatClient.Listener {
+        final List<Boolean> listeningStates = new ArrayList<>();
+        final List<String> statusTexts = new ArrayList<>();
+        final List<String> transcripts = new ArrayList<>();
+
+        final List<String> assistantUpdates = new ArrayList<>();
+        final List<String> assistantReplies = new ArrayList<>();
+        final List<String> assistantErrors = new ArrayList<>();
+        @Override public void onAssistantDelta(String accumulatedText) { assistantUpdates.add(accumulatedText); }
+        @Override public void onAssistantDone(String finalText, boolean spoken) { assistantReplies.add(finalText); }
+        @Override public void onAssistantError(String message) { assistantErrors.add(message); }
+        @Override public void onVoiceState(boolean listening, String statusText) {
+            listeningStates.add(listening);
+            statusTexts.add(statusText);
+        }
+        @Override public void onVoiceTranscript(String transcript) {
+            transcripts.add(transcript);
+        }
+        @Override public void onLeaseRequested(String packageName, String appLabel) {}
+        @Override public void onControlState(boolean active, String packageName, String label, int usedOps, int maxOps) {}
+    }
+
+    @Before
+    public void setUp() {
+        app = RuntimeEnvironment.getApplication();
+        HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_VOICE_MODE, "cloud");
+        HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_AI_MODE, "cloud");
+    }
+
+    @After
+    public void tearDown() {
+        HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_VOICE_MODE, "cloud");
+        HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_AI_MODE, "cloud");
+    }
+
+    @Test
+    public void displaysProgressWithoutAddingItToTheStreamedReply() throws Exception {
+        RecordingListener listener = new RecordingListener();
+        try (HeirOverlayChatClient client = new HeirOverlayChatClient(app, listener)) {
+            HeirOverlayChatClient.StreamedReply reply = new HeirOverlayChatClient.StreamedReply("Open Maps");
+            JSONObject cue = new JSONObject().put("type", "acknowledgment").put("text", "Sure.");
+            client.consumeEventObject(cue, reply, null, false);
+            client.consumeEventObject(cue, reply, null, false);
+            JSONObject parallel = steps("running", "running");
+            client.consumeEventObject(parallel, reply, null, false);
+            client.consumeEventObject(steps("done", "running"), reply, null, false);
+            JSONObject failed = steps("done", "not_done", "running");
+            client.consumeEventObject(failed, reply, null, false);
+            client.consumeEventObject(failed, reply, null, false);
+            client.consumeEventObject(steps("done", "not_done", "proposed", "running"), reply, null, false);
+            client.consumeEventObject(steps("done", "not_done", "proposed", "proposed", "running"), reply, null, false);
+            client.consumeEventObject(steps("done", "not_done", "proposed", "proposed", "done", "running"), reply, null, false);
+            client.consumeEventObject(new JSONObject().put("type", "token").put("text", "draft").put("provisional", true), reply, null, false);
+            assertEquals("", reply.words.toString());
+            client.consumeEventObject(new JSONObject().put("type", "token").put("text", "Ready."), reply, null, false);
+            assertEquals("Ready.", reply.words.toString());
+            client.consumeEventObject(new JSONObject().put("type", "done").put("fullText", ""), reply, null, false);
+            client.consumeEventObject(steps("done", "done", "done", "done", "done", "done", "running"), reply, null, false);
+            HeirOverlayChatClient.StreamedReply quiet = new HeirOverlayChatClient.StreamedReply("Check Maps without commentary");
+            client.consumeEventObject(cue, quiet, null, false);
+            client.consumeEventObject(failed, quiet, null, false);
+            assertEquals(List.of("Sure.", "That step didn’t finish. Next I’ll open Maps.",
+                "The view is ready to open. Next I’ll work in Notes.", "I’ve prepared that action. Next I’ll work in Notes.",
+                "I’ve finished that step. Next I’ll work in Notes.", "Ready.", ""), listener.assistantUpdates);
+            assertEquals("", reply.words.toString());
+        }
+    }
+
+    // spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+    @Test
+    public void aCoreScreenTurnDoesNotReopenItsDeadlineWhilePreparingAnAction() throws JSONException {
+        var visible = new AtomicBoolean(true);
+        var shown = new AtomicBoolean(false);
+        var turn = new HeirCoreScreenTurn("conversation", "room", "Fill Album name with a synthetic title", visible::get,
+            ignored -> {}, (title, detail, callback) -> shown.set(true), () -> () -> {});
+        ShadowSystemClock.advanceBy(Duration.ofMillis(127_600));
+        assertTrue(turn.current());
+        visible.set(false);
+        assertFalse(turn.current());
+        visible.set(true);
+        ShadowSystemClock.advanceBy(Duration.ofMillis(52_399));
+        assertTrue(turn.current());
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1));
+        assertFalse(turn.current());
+        assertNull(turn.yieldFocus());
+        var approval = new ArrayList<Boolean>();
+        turn.review("Fill Album name", "A synthetic title", null, approval::add);
+        assertFalse(shown.get());
+        assertEquals(List.of(false), approval);
+    }
+
+    // spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+    @Test
+    public void aNoteDraftReviewIsOnlyForTheExactOfferedEditAndCanRunOnce() throws JSONException {
+        var choose = new AtomicReference<Consumer<Boolean>>();
+        var results = new ArrayList<Boolean>();
+        var turn = new HeirCoreScreenTurn("conversation", "room", "Fill the title", () -> true,
+            ignored -> {}, (title, detail, callback) -> choose.set(callback), () -> () -> {});
+        var request = new JSONObject().put("lease", UUID.randomUUID().toString()).put("role", "field")
+            .put("label", "Title").put("value", "First draft");
+        var previous = HeirNativeScreen.Operation.parse(request);
+        turn.review(previous.draftReviewTitle(), previous.draftReviewDetail("notes", "notes-editor"), previous, results::add);
+        Consumer<Boolean> oldApproval = choose.get();
+        var exact = HeirNativeScreen.Operation.parse(request.put("value", "Current draft"));
+        turn.review(exact.draftReviewTitle(), exact.draftReviewDetail("notes", "notes-editor"), exact, results::add);
+        oldApproval.accept(true);
+        assertFalse(turn.consumeActionReview(previous));
+        assertFalse(turn.consumeActionReview(exact));
+        choose.get().accept(true);
+        assertFalse(turn.consumeActionReview(previous));
+        var anotherLease = HeirNativeScreen.Operation.parse(request.put("lease", UUID.randomUUID().toString()));
+        assertFalse(turn.consumeActionReview(anotherLease));
+        assertTrue(turn.consumeActionReview(exact));
+        assertFalse(turn.consumeActionReview(exact));
+        var done = HeirNativeScreen.Operation.parse(new JSONObject().put("lease", UUID.randomUUID().toString())
+            .put("role", "button").put("label", "Done"));
+        var back = HeirNativeScreen.Operation.parse(new JSONObject().put("lease", done.lease())
+            .put("role", "button").put("label", "Back to notes"));
+        assertEquals("Press “Done”", done.draftReviewTitle());
+        assertEquals("Notes\n\nDone closes the editor and can save the current changes.", done.draftReviewDetail("notes", "notes-checklist-draft"));
+        turn.review(done.draftReviewTitle(), done.draftReviewDetail("notes", "notes-checklist-draft"), done, results::add);
+        assertFalse(turn.consumeActionReview(done));
+        choose.get().accept(true);
+        assertFalse(turn.consumeActionReview(back));
+        assertTrue(turn.consumeActionReview(done));
+        assertFalse(turn.consumeActionReview(done));
+        var add = HeirNativeScreen.Operation.parse(new JSONObject().put("lease", done.lease())
+            .put("role", "button").put("label", "Add item"));
+        var addPreview = new HeirNativeScreen.ReviewPreview(UUID.randomUUID().toString(), "Add checklist item", "Checklist “Groceries”. Item “Local peaches”.");
+        turn.prepared(addPreview);
+        turn.review(addPreview.title(), addPreview.detail(), null, results::add);
+        assertFalse(turn.consumeReview(addPreview.nonce()));
+        choose.get().accept(true);
+        assertFalse(turn.consumeActionReview(add));
+        assertFalse(turn.consumeReview(UUID.randomUUID().toString()));
+        assertTrue(turn.consumeReview(addPreview.nonce()));
+        assertFalse(turn.consumeReview(addPreview.nonce()));
+        var format = HeirNativeScreen.Operation.parse(new JSONObject().put("lease", done.lease())
+            .put("role", "button").put("label", "Turn into text"));
+        String formatDetail = format.draftReviewDetail("notes", "notes-checklist-draft");
+        assertEquals("Notes\n\nThis turns the checklist and pending item into text and can save the note automatically.", formatDetail);
+        turn.review(format.draftReviewTitle(), formatDetail, format, results::add);
+        assertFalse(turn.consumeActionReview(format));
+        choose.get().accept(true);
+        assertFalse(turn.consumeActionReview(add));
+        assertTrue(turn.consumeActionReview(format));
+        assertFalse(turn.consumeActionReview(format));
+        var tick = HeirNativeScreen.Operation.parse(new JSONObject().put("lease", done.lease())
+            .put("role", "button").put("label", "Check item 2"));
+        var untick = HeirNativeScreen.Operation.parse(new JSONObject().put("lease", done.lease())
+            .put("role", "button").put("label", "Uncheck item 2"));
+        String tickDetail = tick.draftReviewDetail("notes", "notes-checklist-draft");
+        assertEquals("Notes\n\nThis changes the item’s checkmark and can save the checklist automatically.", tickDetail);
+        turn.review(tick.draftReviewTitle(), tickDetail, tick, results::add);
+        assertFalse(turn.consumeActionReview(tick));
+        choose.get().accept(true);
+        assertFalse(turn.consumeActionReview(untick));
+        assertTrue(turn.consumeActionReview(tick));
+        assertFalse(turn.consumeActionReview(tick));
+        assertEquals(List.of(false, true, true, true, true, true), results);
+    }
+
+    // spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+    @Test
+    public void unavailableOwnedScreenAnswersTheCommandAndLeavesOtherTurnsToChat() {
+        String fill = "Fill Title with After allowing access";
+        assertNull(HeirOverlayChatClient.missingOwnedScreenReply(fill, false, true));
+
+        for (String prompt : List.of(fill, "Press Save", "tap back", "Click New note", "Press *", "Press #", "Press 10 min",
+            "fill title with lowercase labels")) {
+            assertEquals("I couldn’t see the active app screen. Reopen Ask Arthur and try again.",
+                HeirOverlayChatClient.missingOwnedScreenReply(prompt, true, true));
+        }
+        assertEquals("Turn on See screen to use the app’s controls.",
+            HeirOverlayChatClient.missingOwnedScreenReply(fill, true, false));
+        for (String prompt : List.of("Fill me in with today’s news", "Press release ideas", "Tap into these ideas",
+            "Explain how to fill Title with this text", "Fill Title with", "Fill Title with first\nsecond")) {
+            assertNull(HeirOverlayChatClient.missingOwnedScreenReply(prompt, true, true));
+        }
+        assertNull(HeirOverlayChatClient.missingOwnedScreenReply("Tap Back", false, true));
+    }
+
+    // spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+    @Test
+    public void aStalledConversationStreamAbortsAndReportsOneFailure() throws Exception {
+        stalledConversationStream("");
+        stalledConversationStream("Part of the reply.");
+    }
+
+    private void stalledConversationStream(String partial) throws Exception {
+        ChannelPolicy policy = new ChannelPolicy();
+        assertTrue(policy.loadRouteTable(ChannelPolicy.CallerKind.RENDERER,
+            "[{\"method\":\"POST\",\"path\":\"/api/conversations/fixture/messages/stream\",\"stream\":true}]"));
+        CountDownLatch peerReading = new CountDownLatch(1);
+        CountDownLatch peerClosed = new CountDownLatch(1);
+        AgentSocketClient socket = new AgentSocketClient(path -> new AgentSocketClient.Link() {
+            private final ByteArrayOutputStream request = new ByteArrayOutputStream();
+            @Override public OutputStream output() { return request; }
+            @Override public InputStream input() throws IOException {
+                peerReading.countDown();
+                InputStream held = new InputStream() {
+                    @Override public int read() throws IOException {
+                        try {
+                            if (!peerClosed.await(5, TimeUnit.SECONDS)) throw new IOException("Stream was left open");
+                            return -1;
+                        } catch (InterruptedException stopped) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(stopped);
+                        }
+                    }
+                };
+                try {
+                    String id = new JSONObject(request.toString(StandardCharsets.UTF_8)).getString("id");
+                    String first = new JSONObject().put("id", id).put("stream", "response").put("status", 200) + "\n";
+                    if (!partial.isEmpty()) {
+                        String data = "data: " + new JSONObject().put("type", "delta").put("text", partial) + "\n\n";
+                        first += new JSONObject().put("id", id).put("stream", "chunk")
+                            .put("dataBase64", Base64.getEncoder().encodeToString(data.getBytes(StandardCharsets.UTF_8))) + "\n";
+                    }
+                    return new SequenceInputStream(new ByteArrayInputStream(first.getBytes(StandardCharsets.UTF_8)), held);
+                } catch (JSONException invalid) {
+                    throw new IOException(invalid);
+                }
+            }
+            @Override public void close() { peerClosed.countDown(); }
+        }, System::nanoTime);
+        AgentChannel channel = new AgentChannel(policy, socket);
+        assertTrue(channel.open(1, "fixture-token", Path.of("/tmp/fixture.sock")));
+        RecordingListener listener = new RecordingListener();
+        try (HeirOverlayChatClient client = new HeirOverlayChatClient(app, listener)) {
+            byte[] request = "{\"text\":\"Hello\"}".getBytes(StandardCharsets.UTF_8);
+            client.streamTurn(channel, "fixture", request, null, false, new HeirOverlayChatClient.StreamedReply("Hello"), 1_000);
+
+            assertEquals(0, peerReading.getCount());
+            assertEquals(0, peerClosed.getCount());
+            assertTrue(policy.pending().isEmpty());
+            assertTrue(policy.recent().stream().anyMatch(out -> out instanceof ChannelPolicy.Settled settled
+                && settled.outcome().kind() == ChannelPolicy.OutcomeKind.ABORTED));
+            assertEquals(partial.isEmpty() ? List.of() : List.of(partial), listener.assistantUpdates);
+            String failure = "Heir could not complete that turn.";
+            assertEquals(List.of(partial.isEmpty() ? failure : partial + "\n\n" + failure), listener.assistantErrors);
+            assertTrue(listener.assistantReplies.isEmpty());
+        }
+    }
+
+    private static JSONObject steps(String... statuses) throws Exception {
+        JSONArray steps = new JSONArray();
+        for (String status : statuses) {
+            boolean view = steps.length() == 2;
+            steps.put(new JSONObject().put("name", view ? "VIEWS" : "NOTES_CREATE")
+                .put("label", view ? "Using Maps" : "Using Notes").put("status", status));
+        }
+        return new JSONObject().put("type", "steps").put("steps", steps);
+    }
+
+    @Test
+    public void voiceCaptureTargetsSupportedHeirVoiceCloudPluginMethods() {
+        Set<String> localMethods = pluginMethodNames(HeirLocalSpeechPlugin.class);
+        assertTrue(localMethods.contains("startRecording"));
+        assertTrue(localMethods.contains("stopRecording"));
+        assertTrue(localMethods.contains("cancelRecording"));
+        assertTrue(localMethods.contains("transcribeLocalRecording"));
+        assertTrue(localMethods.contains("synthesizeLocal"));
+        assertTrue(localMethods.contains("play"));
+
+        Set<String> cloudMethods = pluginMethodNames(HeirCloudSpeechPlugin.class);
+        assertFalse(cloudMethods.contains("startRecording"));
+        assertFalse(cloudMethods.contains("stopRecording"));
+        assertFalse(cloudMethods.contains("transcribeRecording"));
+    }
+
+    @Test
+    public void cloudVoiceModeUsesHeirVoiceCloudAndStopResultRecordingId() throws Exception {
+        assertTrue(HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_VOICE_MODE, "cloud"));
+        List<String> calls = new ArrayList<>();
+        AtomicReference<Consumer<JSONObject>> deferredStartResolve = new AtomicReference<>();
+        AtomicReference<String> transcribedRecordingId = new AtomicReference<>("");
+        RecordingListener listener = new RecordingListener();
+
+        HeirOverlayChatClient client = new HeirOverlayChatClient(app, listener, (plugin, method, callId, options, resolve, reject) -> {
+            calls.add(plugin + "." + method);
+            if ("startRecording".equals(method)) {
+                deferredStartResolve.set(resolve);
+                return true;
+            }
+            if ("stopRecording".equals(method)) {
+                try {
+                    resolve.accept(new JSONObject().put("recordingId", "rec-from-stop"));
+                } catch (JSONException impossible) {
+                    throw new AssertionError(impossible);
+                }
+                return true;
+            }
+            if ("transcribeLocalRecording".equals(method)) {
+                transcribedRecordingId.set(options.optString("recordingId", ""));
+                try {
+                    resolve.accept(new JSONObject().put("text", "Hello from Heir"));
+                } catch (JSONException impossible) {
+                    throw new AssertionError(impossible);
+                }
+                return true;
+            }
+            return true;
+        });
+
+        try {
+            client.toggleVoiceInput();
+            client.toggleVoiceInput();
+
+            assertEquals(
+                List.of(
+                    "HeirVoiceCloud.startRecording",
+                    "HeirVoiceCloud.stopRecording",
+                    "HeirVoiceCloud.transcribeLocalRecording"
+                ),
+                calls
+            );
+            assertEquals("rec-from-stop", transcribedRecordingId.get());
+            assertEquals(List.of("Hello from Heir"), listener.transcripts);
+            assertFalse(listener.listeningStates.get(listener.listeningStates.size() - 1));
+
+            int statesBeforeStaleStart = listener.listeningStates.size();
+            deferredStartResolve.get().accept(new JSONObject().put("recordingId", "stale-start-id"));
+            assertEquals(
+                "Late startRecording resolve after stop must not flip UI back to listening",
+                statesBeforeStaleStart,
+                listener.listeningStates.size()
+            );
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void overlayVoiceNormalizesSplitSpokenDomainsAndPreservesProse() {
+        assertTrue(HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_VOICE_MODE, "cloud"));
+        RecordingListener listener = new RecordingListener();
+        AtomicReference<String> nextTranscript = new AtomicReference<>("Can you open heir. AI in the browser, please?");
+
+        HeirOverlayChatClient client = new HeirOverlayChatClient(app, listener, (plugin, method, callId, options, resolve, reject) -> {
+            if ("startRecording".equals(method)) {
+                try {
+                    resolve.accept(new JSONObject().put("recordingId", "rec-1"));
+                } catch (JSONException impossible) {
+                    throw new AssertionError(impossible);
+                }
+                return true;
+            }
+            if ("stopRecording".equals(method)) {
+                try {
+                    resolve.accept(new JSONObject().put("recordingId", "rec-1"));
+                } catch (JSONException impossible) {
+                    throw new AssertionError(impossible);
+                }
+                return true;
+            }
+            if ("transcribeLocalRecording".equals(method)) {
+                try {
+                    resolve.accept(new JSONObject().put("text", nextTranscript.get()));
+                } catch (JSONException impossible) {
+                    throw new AssertionError(impossible);
+                }
+                return true;
+            }
+            return true;
+        });
+
+        try {
+            client.toggleVoiceInput();
+            client.toggleVoiceInput();
+            nextTranscript.set("Good morning. AI is changing everything.");
+            client.toggleVoiceInput();
+            client.toggleVoiceInput();
+
+            assertEquals(
+                List.of(
+                    "Can you open placeholder.heir.es in the browser, please?",
+                    "Good morning. AI is changing everything."
+                ),
+                listener.transcripts
+            );
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void sheetCollapseCancelsActiveRecordingWithoutTranscribing() {
+        List<String> calls = new ArrayList<>();
+        RecordingListener listener = new RecordingListener();
+        HeirOverlayChatClient client = new HeirOverlayChatClient(app, listener, (plugin, method, callId, options, resolve, reject) -> {
+            calls.add(plugin + "." + method);
+            if ("startRecording".equals(method)) {
+                try {
+                    resolve.accept(new JSONObject().put("recordingId", "rec-1"));
+                } catch (JSONException impossible) {
+                    throw new AssertionError(impossible);
+                }
+            }
+            return true;
+        });
+
+        try {
+            client.toggleVoiceInput();
+            client.onSheetCollapsed();
+
+            assertEquals(
+                List.of("HeirVoiceCloud.startRecording", "HeirVoiceCloud.cancelRecording"),
+                calls
+            );
+            assertTrue(listener.transcripts.isEmpty());
+            assertFalse(listener.listeningStates.get(listener.listeningStates.size() - 1));
+            assertEquals("", listener.statusTexts.get(listener.statusTexts.size() - 1));
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void supersededNarrationCannotPlayAfterTheFinalReply() throws Exception {
+        assertTrue(HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_VOICE_MODE, "local"));
+        List<java.util.function.Consumer<JSONObject>> synthesis = new ArrayList<>();
+        List<String> played = new ArrayList<>();
+        List<String> cancelled = new ArrayList<>();
+        try (HeirOverlayChatClient client = new HeirOverlayChatClient(app, new RecordingListener(), (plugin, method, callId, options, resolve, reject) -> {
+            if ("synthesizeLocal".equals(method)) synthesis.add(resolve);
+            if ("play".equals(method)) played.add(options.optString("playbackId"));
+            if ("cancel".equals(method)) cancelled.add(options.optString("requestId"));
+            return true;
+        })) {
+            client.speakText("Sure.");
+            client.speakText("Opened Maps.");
+            synthesis.get(1).accept(new JSONObject().put("playbackId", "final"));
+            synthesis.get(0).accept(new JSONObject().put("playbackId", "late-cue"));
+            assertEquals(List.of("final"), played);
+            assertEquals(1, cancelled.size());
+        }
+    }
+
+    @Test
+    public void speakTextTruncatesWithinLocalBridgeMaxLength() {
+        assertTrue(HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_VOICE_MODE, "local"));
+        AtomicReference<String> spokenText = new AtomicReference<>("");
+        RecordingListener listener = new RecordingListener();
+        HeirOverlayChatClient client = new HeirOverlayChatClient(app, listener, (plugin, method, callId, options, resolve, reject) -> {
+            if ("synthesizeLocal".equals(method)) {
+                spokenText.set(options.optString("text", ""));
+                resolve.accept(new JSONObject());
+            }
+            return true;
+        });
+
+        try {
+            client.speakText("x".repeat(750));
+            assertEquals(500, spokenText.get().length());
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void resolveRecordingIdPrefersStopResultAndFallsBack() throws Exception {
+        assertEquals(
+            "from-stop",
+            HeirOverlayChatClient.resolveRecordingId(new JSONObject().put("recordingId", "from-stop"), "from-start")
+        );
+        assertEquals(
+            "from-start",
+            HeirOverlayChatClient.resolveRecordingId(new JSONObject().put("recordingId", " "), "from-start")
+        );
+        assertEquals(
+            "from-start",
+            HeirOverlayChatClient.resolveRecordingId(null, "from-start")
+        );
+        assertEquals("", HeirOverlayChatClient.resolveRecordingId(null, null));
+    }
+
+    @Test
+    public void resolveAppLabelMapsStandardHomeLaunchersAndCapitalizesHiddenFallbacks() {
+        try (HeirOverlayChatClient client = new HeirOverlayChatClient(app, new RecordingListener())) {
+            assertEquals("Home", client.resolveAppLabel("com.google.android.apps.nexuslauncher"));
+            assertEquals("Home", client.resolveAppLabel("com.android.launcher3"));
+            assertEquals("Home", client.resolveAppLabel("com.android.launcher"));
+            assertEquals("Home", client.resolveAppLabel("  com.sec.android.app.launcher  "));
+            assertEquals("Hiddenapp", client.resolveAppLabel("com.example.hiddenapp"));
+            assertEquals("", client.resolveAppLabel(""));
+            assertEquals("", client.resolveAppLabel(null));
+        }
+    }
+
+    @Test
+    public void headlessOverlayQueuesPendingAssistExpandUntilAttachOrExpiry() {
+        Assume.assumeTrue(BuildConfig.HEIR_CORE_HEADLESS);
+        ShadowSettings.setCanDrawOverlays(true);
+        HeirFloatingOverlayController controller = HeirFloatingOverlayController.shared(app);
+        try {
+            controller.expandFromAssist("widget", "Check weather", false);
+            ShadowLooper.shadowMainLooper().idle();
+            assertTrue(controller.hasPendingExpand());
+            ShadowLooper.shadowMainLooper().idleFor(Duration.ofMillis(HeirFloatingOverlayController.PENDING_EXPAND_TTL_MS));
+            assertFalse("A queued assist expand must expire when the overlay never attaches", controller.hasPendingExpand());
+
+            controller.expandFromAssist("widget", "Check weather", false);
+            ShadowLooper.shadowMainLooper().idle();
+            assertTrue("Assist expand before window attach should queue pending expand", controller.hasPendingExpand());
+            assertFalse(controller.isSheetExpanded());
+
+            controller.attachFallbackService(app);
+            ShadowLooper.shadowMainLooper().idle();
+            assertFalse("Queued assist expand should flush immediately on overlay attach", controller.hasPendingExpand());
+            assertTrue("Overlay sheet should expand after flushing queued assist request", controller.isSheetExpanded());
+        } finally {
+            controller.detachFallbackService(app);
+            ShadowLooper.shadowMainLooper().idle();
+            ShadowSettings.setCanDrawOverlays(false);
+        }
+    }
+
+    @Test
+    public void floatingOverlayHidesOverNativeAssistantAndPhoneUseHud() {
+        HeirFloatingOverlayController controller = HeirFloatingOverlayController.shared(app);
+        try {
+            controller.onForegroundWindowChanged("com.google.android.deskclock", "DeskClock", false, false);
+            ShadowLooper.shadowMainLooper().idle();
+            assertFalse(controller.isSensitiveHidden());
+
+            for (String nativePackage : List.of(
+                "es.heir.phone.os.overlay",
+                "es.heir.phone.os.settings",
+                "es.heir.phone.native.assistant",
+                "es.heir.phone.native.phone",
+                "es.heir.phone.native.messages",
+                "es.heir.phone.native.notes"
+            )) {
+                controller.onForegroundWindowChanged(nativePackage, "MainActivity", false, false);
+                ShadowLooper.shadowMainLooper().idle();
+                assertTrue("Expected overlay hidden over " + nativePackage, controller.isSensitiveHidden());
+            }
+
+            controller.onForegroundWindowChanged("com.google.android.deskclock", "DeskClock", false, false);
+            ShadowLooper.shadowMainLooper().idle();
+            assertFalse(controller.isSensitiveHidden());
+        } finally {
+            controller.onForegroundWindowChanged("com.google.android.deskclock", "DeskClock", false, false);
+            ShadowLooper.shadowMainLooper().idle();
+        }
+    }
+
+    @Test
+    public void floatingOverlaySuppressesRestingPillWhenNativeOverlayInstalledOrAccessibilityDisconnected() {
+        assertTrue(HeirFloatingOverlayController.shouldHideAmbientPill(
+            true, true, true, false, false, HeirFloatingOverlayController.Mode.PILL
+        ));
+        assertTrue(HeirFloatingOverlayController.shouldHideAmbientPill(
+            false, false, true, false, false, HeirFloatingOverlayController.Mode.PILL
+        ));
+        assertTrue(HeirFloatingOverlayController.shouldHideAmbientPill(
+            false, true, false, false, false, HeirFloatingOverlayController.Mode.PILL
+        ));
+        assertFalse(HeirFloatingOverlayController.shouldHideAmbientPill(
+            false, true, true, false, false, HeirFloatingOverlayController.Mode.PILL
+        ));
+        assertTrue(HeirFloatingOverlayController.shouldHideAmbientPill(
+            false, true, true, true, false, HeirFloatingOverlayController.Mode.PILL
+        ));
+        assertFalse(HeirFloatingOverlayController.shouldHideAmbientPill(
+            true, false, false, false, false, HeirFloatingOverlayController.Mode.SHEET
+        ));
+        assertFalse(HeirFloatingOverlayController.shouldHideAmbientPill(
+            true, false, false, false, true, HeirFloatingOverlayController.Mode.CONTROL_ACTIVE
+        ));
+        assertTrue(HeirFloatingOverlayController.shouldHideAmbientPill(
+            false, true, true, false, false, HeirFloatingOverlayController.Mode.HIDDEN
+        ));
+
+        Assume.assumeTrue(BuildConfig.HEIR_CORE_HEADLESS);
+        ShadowSettings.setCanDrawOverlays(true);
+        HeirFloatingOverlayController controller = HeirFloatingOverlayController.shared(app);
+        try {
+            controller.attachFallbackService(app);
+            ShadowLooper.shadowMainLooper().idle();
+            assertFalse(controller.isSheetExpanded());
+            assertFalse(controller.isRootVisible());
+
+            controller.expandFromAssist("widget", "Check status", false);
+            ShadowLooper.shadowMainLooper().idle();
+            assertTrue(controller.isSheetExpanded());
+            assertTrue(controller.isRootVisible());
+
+            controller.collapseToPill();
+            ShadowLooper.shadowMainLooper().idle();
+            assertFalse(controller.isSheetExpanded());
+            assertFalse(controller.isRootVisible());
+        } finally {
+            controller.detachFallbackService(app);
+            ShadowLooper.shadowMainLooper().idle();
+            ShadowSettings.setCanDrawOverlays(false);
+        }
+    }
+
+    @Test
+    public void floatingOverlayResolvePaletteRespectsHeirThemeAndSystemDarkMode() {
+        HeirFloatingOverlayController.OverlayPalette tokyoNight =
+            HeirFloatingOverlayController.resolvePalette("tokyo-night", false);
+        assertTrue(tokyoNight.isDark());
+        assertEquals(0xFF1C2131, tokyoNight.surface());
+
+        for (String darkTheme : List.of("ink-dark", "gruvbox", "catppuccin", "everforest")) {
+            HeirFloatingOverlayController.OverlayPalette palette =
+                HeirFloatingOverlayController.resolvePalette(darkTheme, false);
+            assertTrue("Expected dark palette for " + darkTheme, palette.isDark());
+        }
+
+        HeirFloatingOverlayController.OverlayPalette crispLight =
+            HeirFloatingOverlayController.resolvePalette("crisp-light", true);
+        assertFalse(crispLight.isDark());
+        assertEquals(0xFFFFFFFF, crispLight.surface());
+
+        assertTrue(HeirFloatingOverlayController.resolvePalette("material-you", true).isDark());
+        assertFalse(HeirFloatingOverlayController.resolvePalette("material-you", false).isDark());
+        assertTrue(HeirFloatingOverlayController.resolvePalette(null, true).isDark());
+        assertFalse(HeirFloatingOverlayController.resolvePalette(null, false).isDark());
+    }
+
+    @Test
+    public void floatingOverlayCollapsesSheetOnSensitiveOrKeyguardAndMarksInvisibleWindowNotTouchable() {
+        Assume.assumeTrue(BuildConfig.HEIR_CORE_HEADLESS);
+        ShadowChoreographer.setPaused(true);
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16));
+        ShadowSettings.setCanDrawOverlays(true);
+        KeyguardManager keyguard = app.getSystemService(KeyguardManager.class);
+        ShadowKeyguardManager shadowKeyguard = Shadows.shadowOf(keyguard);
+        HeirFloatingOverlayController controller = HeirFloatingOverlayController.shared(app);
+        try {
+            controller.attachFallbackService(app);
+            drainOverlayFrame();
+
+            controller.expandFromAssist("widget", "Check status", false);
+            drainOverlayFrame();
+            assertTrue(controller.isSheetExpanded());
+            assertTrue(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags() & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+
+            controller.onForegroundWindowChanged("com.x8bit.bitwarden", "VaultActivity", false, false);
+            drainOverlayFrame();
+            assertFalse(controller.isSheetExpanded());
+            assertFalse(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags());
+
+            controller.onForegroundWindowChanged("com.google.android.deskclock", "DeskClock", false, false);
+            drainOverlayFrame();
+            controller.expandFromAssist("widget", "Check status", false);
+            drainOverlayFrame();
+            assertTrue(controller.isSheetExpanded());
+            assertTrue(controller.isRootVisible());
+
+            shadowKeyguard.setKeyguardLocked(true);
+            controller.onForegroundWindowChanged("com.google.android.deskclock", "DeskClock", false, false);
+            drainOverlayFrame();
+            assertFalse(controller.isSheetExpanded());
+            assertFalse(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags());
+            shadowKeyguard.setKeyguardLocked(false);
+
+            controller.onControlStep("com.google.android.deskclock", "tap", true);
+            drainOverlayFrame();
+            assertTrue(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags() & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+
+            Rect pillBounds = controller.rootScreenBounds();
+            controller.onDodgeCoordinates(pillBounds.centerX(), pillBounds.centerY(), 200L);
+            drainOverlayFrame();
+            assertFalse(controller.isRootVisible());
+            assertTrue((controller.currentWindowFlags() & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0);
+            assertTrue((controller.currentWindowFlags() & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0);
+
+            ShadowLooper.shadowMainLooper().idleFor(Duration.ofMillis(250));
+            drainOverlayFrame();
+            assertTrue(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags() & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+
+            shadowKeyguard.setKeyguardLocked(true);
+            controller.onForegroundWindowChanged("com.google.android.deskclock", "DeskClock", false, false);
+            drainOverlayFrame();
+            assertFalse(controller.isRootVisible());
+            assertTrue((controller.currentWindowFlags() & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0);
+            assertTrue((controller.currentWindowFlags() & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0);
+
+            shadowKeyguard.setKeyguardLocked(false);
+            ShadowLooper.shadowMainLooper().idleFor(Duration.ofMillis(1100));
+            drainOverlayFrame();
+            assertTrue(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags() & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+
+            controller.onControlState(false, "", "", 0, 0);
+            drainOverlayFrame();
+            assertFalse(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags());
+        } finally {
+            shadowKeyguard.setKeyguardLocked(false);
+            controller.onControlState(false, "", "", 0, 0);
+            controller.detachFallbackService(app);
+            drainOverlayFrame();
+            ShadowSettings.setCanDrawOverlays(false);
+            ShadowChoreographer.reset();
+        }
+    }
+
+    private static void drainOverlayFrame() {
+        ShadowLooper.shadowMainLooper().idleFor(Duration.ofMillis(16));
+        ShadowLooper.shadowMainLooper().idleFor(Duration.ofMillis(16));
+    }
+
+    @Test
+    public void floatingOverlayPendingExpandSurvivesMidAttachVisibilityRefreshWhenAmbientPillSuppressed() {
+        Assume.assumeTrue(BuildConfig.HEIR_CORE_HEADLESS);
+        ShadowSettings.setCanDrawOverlays(true);
+        HeirFloatingOverlayController controller = HeirFloatingOverlayController.shared(app);
+        try {
+            controller.expandFromAssist("widget", "Check weather", false);
+            ShadowLooper.shadowMainLooper().idle();
+            assertTrue(controller.hasPendingExpand());
+
+            controller.attachFallbackService(app);
+            ShadowLooper.shadowMainLooper().idle();
+            assertFalse(controller.hasPendingExpand());
+            assertTrue(controller.isSheetExpanded());
+            assertTrue(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags() & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+
+            controller.collapseToPill();
+            ShadowLooper.shadowMainLooper().idle();
+            assertFalse(controller.isSheetExpanded());
+            assertFalse(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags());
+
+            controller.ensureWindowAttached(true);
+            controller.applyVisibilityState();
+            assertTrue(controller.currentWindowFlags() != 0);
+            controller.collapseToPill();
+            controller.flushPendingExpandIfAttached();
+            assertFalse(controller.isRootVisible());
+            assertEquals(0, controller.currentWindowFlags());
+        } finally {
+            controller.detachFallbackService(app);
+            ShadowLooper.shadowMainLooper().idle();
+            ShadowSettings.setCanDrawOverlays(false);
+        }
+    }
+
+    private static Set<String> pluginMethodNames(Class<?> pluginClass) {
+        Set<String> names = new HashSet<>();
+        for (Class<?> cursor = pluginClass; cursor != null && cursor != Object.class; cursor = cursor.getSuperclass()) {
+            for (Method method : cursor.getDeclaredMethods()) {
+                if (!method.isAnnotationPresent(PluginMethod.class)) continue;
+                Class<?>[] params = method.getParameterTypes();
+                if (params.length == 1 && params[0] == PluginCall.class) {
+                    names.add(method.getName());
+                }
+            }
+        }
+        return names;
+    }
+}

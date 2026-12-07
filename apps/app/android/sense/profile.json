@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "target": "pixel10a",
+  "releaseQualified": false,
+  "launcher": {
+    "moduleName": "HeirOS",
+    "packageName": "es.heir.phone"
+  },
+  "sense": {
+    "moduleName": "HeirSense",
+    "appName": "HEIR",
+    "wakeNames": [
+      "arthur"
+    ],
+    "componentPackage": "es.heir.phone.sense",
+    "assistActivity": "es.heir.phone.HeirAssistActivity",
+    "storageName": "listener-settings"
+  }
+}

@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="es.heir.phone.os.settings" />
+        <provider android:authorities="es.heir.phone.os.settings.theme" />
+    </queries>
+</manifest>

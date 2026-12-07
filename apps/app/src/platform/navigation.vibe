@@ -1,0 +1,114 @@
+// spec/app/maps/index.md, "Story: Keep guiding away from Maps"; spec/app/maps/navigation.md, "Story: Keep guiding with the screen off"
+import { registered } from "./device.vibe"
+
+module held {
+  import type { PluginListenerHandle } from "@capacitor/core"
+  import { plugin as capacitorPlugin } from "./capacitor.ts"
+
+  /** Why Android ended a journey's service: Stop on its notification, the service lost, or arrival shown. */
+  export interface Stopped { sessionId: string; reason: string }
+  /** `HeirMapsTransport`: Heir's own plugin for the foreground service that guides with the screen off. */
+  export interface Transport {
+    navigationAvailability(): Promise<{ background: boolean }>
+    startNavigation(input: { sessionId: string; title: string; text: string }): Promise<void>
+    updateNavigation(input: { sessionId: string; title: string; text: string }): Promise<{ active: boolean }>
+    navigationArrived(input: { title: string; text: string }): Promise<{ shown: boolean }>
+    stopNavigation(input: { sessionId: string }): Promise<{ stopped: boolean }>
+    consumeNavigationOpen(): Promise<{ open: boolean }>
+    addListener(event: "navigationStopped", listener: (stopped: Stopped) => void): Promise<PluginListenerHandle>
+  }
+
+  /** The plugin, registered once for the life of the page. @throws {never} */
+  export function plugin(): Transport {
+    return capacitorPlugin<Transport>("HeirMapsTransport")
+  }
+}
+import { type Stopped, plugin } from held
+
+module voice {
+  /** Speak `text` through the web speech synthesiser when the host has one, dropping anything still speaking. @throws {never} */
+  export function said(text: string): void {
+    const speech = globalThis.speechSynthesis
+    if (speech === undefined || typeof SpeechSynthesisUtterance !== "function") return
+    try {
+      speech.cancel()
+      speech.speak(new SpeechSynthesisUtterance(text))
+    } catch { return }
+  }
+
+  /** Stop anything the web speech synthesiser is saying. @throws {never} */
+  export function hushed(): void {
+    try { globalThis.speechSynthesis?.cancel() } catch { return }
+  }
+}
+import { hushed, said } from voice
+
+/** How the notification of a journey ended it: Stop pressed on it, or Android lost the service. */
+export type Ended = { readonly journey: number; readonly by: "notification" | "lost" }
+
+/** The phone's service that keeps guiding with the screen off, with its ongoing notification. */
+export service Navigation {
+  /** Start the service for `journey`, with its notification's words: whether Android runs it. */
+  start(journey: number, title: string, text: string): boolean!!
+  /** The notification's words for `journey`: whether its service still runs. */
+  update(journey: number, title: string, text: string): boolean!!
+  /** One "Arrived at" notice while Maps is off screen. */
+  arrived(title: string, text: string): void!!
+  stop(journey: number): void!!
+  /** Speak one turn instruction aloud, replacing anything still being spoken. */
+  say(text: string): void!!
+  /** Stop any spoken turn instruction. */
+  hush(): void!!
+  /** Whether the owner opened Heir from the notification since it was last asked. */
+  opened(): boolean!!
+  /** Each journey whose service Android ended. */
+  readonly ended: Stream.Stream<Ended>
+}
+
+const sessionOf = (journey: number) => `heir-maps-${journey}`
+const journeyOf = (session: string): number | undefined => {
+  const found = /^heir-maps-(\d+)$/.exec(session)
+  return found === null ? undefined : Number(found[1])
+}
+
+const transportName = "HeirMapsTransport"
+
+const unavailableNavigation = {
+  start: () => succeed(false),
+  update: () => succeed(false),
+  arrived: () => Effect.void,
+  stop: () => Effect.void,
+  say: (text: string) => sync(() => said(text)),
+  hush: () => sync(hushed),
+  opened: () => succeed(false),
+  ended: Stream.empty,
+}
+
+/** On the phone: Heir's `HeirMapsTransport` plugin. */
+export const phoneNavigation = Layer.sync(Navigation, () => {
+  if (!registered(transportName)) return unavailableNavigation
+  const native = plugin()
+  return {
+    start: (journey: number, title: string, text: string) =>
+      tryPromise(() => native.startNavigation({ sessionId: sessionOf(journey), title, text })) |> Effect.as(%, true) |> Effect.orElseSucceed(%, () => false),
+    update: (journey: number, title: string, text: string) =>
+      tryPromise(() => native.updateNavigation({ sessionId: sessionOf(journey), title, text })) |> Effect.map(%, (r) => r.active === true) |> Effect.orElseSucceed(%, () => false),
+    arrived: (title: string, text: string) => tryPromise(() => native.navigationArrived({ title, text })) |> Effect.ignore(%),
+    stop: (journey: number) => tryPromise(() => native.stopNavigation({ sessionId: sessionOf(journey) })) |> Effect.ignore(%),
+    say: (text: string) => sync(() => said(text)),
+    hush: () => sync(hushed),
+    opened: () => tryPromise(() => native.consumeNavigationOpen()) |> Effect.map(%, (r) => r.open === true) |> Effect.orElseSucceed(%, () => false),
+    ended: Stream.callback<Ended>((queue) => Effect.asVoid(acquireRelease(
+      Effect.orElseSucceed(tryPromise(() => native.addListener("navigationStopped", (stopped: Stopped) => {
+        const journey = journeyOf(stopped.sessionId)
+        if (journey !== undefined && !["app", "renderer-closed", "replaced"].includes(stopped.reason)) {
+          Queue.offerUnsafe(queue, { journey, by: stopped.reason === "notification" ? "notification" : "lost" })
+        }
+      })), () => undefined),
+      (handle) => handle === undefined ? Effect.void : ignore(tryPromise(() => handle.remove())),
+    ))),
+  }
+})
+
+/** A browser has no service to guide with the screen off. */
+export const browserNavigation = Layer.succeed(Navigation, unavailableNavigation)

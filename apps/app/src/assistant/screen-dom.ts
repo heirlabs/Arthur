@@ -1,0 +1,682 @@
+// spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant's own chat or a review card"; spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner's own tap and typing reach, and a consequential one only after its review"
+import type { ScreenControl, ScreenDescription } from "@elizaos/agent";
+
+/** A control the view in front draws, with the element a press or fill reaches and whether it lies in the visible part of the screen. */
+export interface SeenControl {
+  readonly control: ScreenControl;
+  readonly element: HTMLElement;
+  readonly near: boolean;
+}
+
+/** What the view in front draws: the chosen tab, the layer in front of the view, its first heading, its labeled controls in screen order and its visible text, and whether reading stopped before the end of a very large page. */
+export interface SeenScreen {
+  readonly root?: Element;
+  readonly tab?: string;
+  readonly layer?: string;
+  readonly heading?: string;
+  readonly controls: readonly SeenControl[];
+  readonly text: string;
+  readonly partial?: true;
+}
+
+export const walletSectionsLayer = "wallet-sections";
+export const walletPassDraftLayer = "wallet-add-pass";
+export const walletPassDraftFields = ["Pass title", "Issuer", "Subtitle"] as const;
+export const mapsCreditsLayer = "maps-credits";
+const contactsCardLayer = "contacts-detail";
+const walletTabLabels = ["Crypto", "Passes & Cards"] as const;
+const withheldViews: ReadonlySet<string> = new Set(["passwords", "wallet", "approvals"]);
+const withheldView = "[data-screen-withheld-view],[data-heir-sensitive='true']";
+const withheld = `[data-screen-withheld],${withheldView},[data-heir-review],[data-heir-review-send]`;
+const beside = "[data-heir-assistant-host],[data-heir-top-alerts]";
+const outside = `${beside},${withheld}`;
+const away = "[inert]:not([data-screen-shown]),[aria-hidden='true'],[hidden]";
+const coveredPage = "[data-heir-shell-page][data-screen-lowers]";
+const unseen = `${outside},${away},script,style,template,noscript,iframe,svg,canvas,video,audio,object,embed`;
+const layers = "[role='dialog'],[role='alertdialog'],[role='menu'],[role='listbox']";
+const blocks = new Set(["ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "BR", "DD", "DIV", "DL", "DT", "FIELDSET", "FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6", "HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "TABLE", "TD", "TH", "TR", "UL", "LABEL"]);
+const textInputs = new Set(["", "text", "search", "email", "url", "tel"]);
+const typed = new Set([...textInputs, "number", "date", "time", "datetime-local", "month", "week"]);
+const pressed = new Set(["button", "submit", "reset", "image"]);
+const secretFill = /(?:^|\s)(?:(?:current-|new-)?password|one-time-code|cc-[^\s]+)(?:\s|$)/i;
+const outwardWords = /^(?:send|resend|call|video call|dial|answer|accept|join|pay|buy|purchase|order|post|publish|share|forward|transfer|approve|allow|grant|authorize|submit|place call|reply all|invite|subscribe|upgrade|check ?out|open in (?:browser|another browser|external)|choose browser|leave private|unlock|reveal|copy password|export|redeem|add funds|finish payment|continue to stripe|verify code|confirm (?:send|call|pay|purchase|order|transfer|submit|sign in|second factor))\b|\b(?:send|call|pay|purchase|transfer)\b/i;
+const destructiveWords = /^(?:delete|remove|erase|wipe|clear|empty|trash|move to trash|discard|uninstall|sign out|log out|disconnect|revoke|reset|factory reset|block|unsend|unsubscribe|deny|decline|end call|hang up|cancel (?:subscription|plan)|forget|permanently delete|(?:confirm|yes,?) (?:delete|remove|sign out|clear|reset|erase|revoke|disconnect))\b|\b(?:delete|erase|wipe|factory reset|sign out|log out)\b/i;
+const headings = "h1,h2,h3,[role='heading']";
+const groups = "form,fieldset,[role='group'],[role='row'],[role='listitem'],li,article,section,[role='dialog'],[role='alertdialog']";
+const rows = "li,[role='row'],[role='listitem']";
+const leaves = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+const labelUnits = 120;
+const valueUnits = 200;
+const textUnits = 2000;
+const controlsMost = 80;
+const screenBytes = 8192;
+const elementsMost = 6000;
+const besideMost = 6;
+const layerVisits = new WeakMap<Element, () => number>();
+
+/** The lifetime of a portal layer, including close and reopen that reuse its node. @throws {never} */
+export function layerVisit(root: Element): number | undefined {
+  if (root.getAttribute("data-state") === "closed" || root.hasAttribute("hidden")) return undefined;
+  const earlier = layerVisits.get(root);
+  if (earlier !== undefined) return earlier();
+  const Observer = root.ownerDocument.defaultView?.MutationObserver;
+  if (Observer === undefined) return undefined;
+  let visit = 0;
+  const observer = new Observer((changes) => { visit += changes.length; });
+  observer.observe(root, { attributes: true, attributeFilter: ["data-state", "hidden", "data-heir-thin-layer"] });
+  const current = () => { visit += observer.takeRecords().length; return visit; };
+  layerVisits.set(root, current);
+  return current();
+}
+
+/** The document Heir draws in, or nothing where there is none. @throws {never} */
+export function frontDocument(): Document | undefined {
+  return typeof document === "undefined" ? undefined : document;
+}
+
+/** A viewfinder setting the Camera itself assigned to its visible control. @throws {never} */
+export function cameraSettingOf(element: HTMLElement): string | null {
+  return element.closest("[data-heir-camera-root]") === null ? null : element.getAttribute("data-heir-camera-setting");
+}
+function frontShellPage(doc: Document): Element | undefined {
+  return doc.querySelector("[data-heir-shell-page]") ?? undefined;
+}
+
+/** Whether `view` is one Heir never describes or acts on for the agent. @throws {never} */
+export function screenWithheld(view: string): boolean {
+  return withheldViews.has(view.toLowerCase());
+}
+
+function plain(text: string): string {
+  return text.toWellFormed().replace(/[\p{Cc}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim();
+}
+
+function cut(text: string, units: number): string {
+  return text.length <= units ? text : `${text.slice(0, units - 1).toWellFormed().trimEnd()}…`;
+}
+
+function contents(element: Element): boolean {
+  return element.ownerDocument.defaultView?.getComputedStyle(element).display === "contents";
+}
+
+function rendered(element: Element): boolean {
+  if (typeof element.checkVisibility === "function") {
+    if (element.checkVisibility({ checkVisibilityCSS: true })) return true;
+    if (!contents(element)) return false;
+  }
+  const view = element.ownerDocument.defaultView;
+  for (let at: Element | null = element; at !== null; at = at.parentElement) {
+    const style = view?.getComputedStyle(at);
+    if (style?.display === "none" || (style?.display !== "contents" && style?.contentVisibility === "hidden")) return false;
+    if (at === element && (style?.visibility === "hidden" || style?.visibility === "collapse")) return false;
+  }
+  return true;
+}
+
+function boxed(element: Element): boolean {
+  if (typeof element.checkVisibility === "function") return element.checkVisibility() || contents(element);
+  return element.ownerDocument.defaultView?.getComputedStyle(element).display !== "none";
+}
+
+function inViewport(element: Element): boolean {
+  const view = element.ownerDocument.defaultView;
+  const box = element.getBoundingClientRect();
+  if (view === null || (box.width === 0 && box.height === 0)) return true;
+  const scroll = element.closest("[data-screen-scrollport]")?.getBoundingClientRect();
+  if (scroll !== undefined && (box.bottom <= scroll.top || box.top >= scroll.bottom || box.right <= scroll.left || box.left >= scroll.right)) return false;
+  return box.bottom > 0 && box.right > 0 && box.top < view.innerHeight && box.left < view.innerWidth;
+}
+
+function visibleSurface(root: Element) {
+  const withheldLabels = new Set<Element>();
+  const privateField = (element: Element) => secret(element) || element.closest(outside) !== null;
+  for (const label of root.querySelectorAll("label")) {
+    if (label.control && privateField(label.control)) withheldLabels.add(label);
+  }
+  for (const field of root.querySelectorAll("[aria-labelledby]:not([role='tabpanel'])")) {
+    if (privateField(field)) {
+      for (const id of field.getAttribute("aria-labelledby")?.split(/\s+/) ?? []) {
+        const label = root.ownerDocument.getElementById(id);
+        if (label && root.contains(label)) withheldLabels.add(label);
+      }
+    }
+  }
+
+  function omitted(element: Element): boolean {
+    return withheldLabels.has(element) || secret(element) || element.matches(unseen);
+  }
+
+  function collect(node: Node, selected?: Element): string {
+    if (node.nodeType === 3) return node.nodeValue ?? "";
+    if (node.nodeType !== 1) return "";
+    const element = node as Element;
+    if (omitted(element) || leaves.has(element.tagName) || (element !== selected && !rendered(element))) return "";
+    if (element === selected) {
+      const style = selected.ownerDocument.defaultView?.getComputedStyle(selected);
+      if (style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse") return "";
+      if (selected.hasAttribute("label")) return selected.getAttribute("label") ?? "";
+    }
+    if (element.tagName === "IMG") return element.getAttribute("alt") ?? "";
+    const parts = Array.from(element.childNodes, (child) => ({ text: collect(child), joined: child.nodeType === 3 && child.previousSibling?.nodeType === 3 }));
+    return parts.map(({ text, joined }, at) => (at === 0 || joined ? text : ` ${text}`)).join("");
+  }
+
+  function words(element: Element | null | undefined, selectedOption = false): string {
+    if (!element || !root.contains(element)) return "";
+    for (let at = element; at !== root && at.parentElement; at = at.parentElement) {
+      if (omitted(at.parentElement)) return "";
+    }
+    return collect(element, selectedOption ? element : undefined);
+  }
+
+  function referenced(element: Element): string {
+    return plain((element.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean)
+      .map((id) => words(root.ownerDocument.getElementById(id))).join(" "));
+  }
+
+  return { root, omitted, words, referenced };
+}
+
+type VisibleSurface = ReturnType<typeof visibleSurface>;
+
+function secret(element: Element): boolean {
+  const inputType = element.tagName === "INPUT" ? (element.getAttribute("type") ?? "").toLowerCase() : "";
+  return (element instanceof HTMLInputElement && (element.type === "password" || element.type === "hidden" || element.type === "file"))
+    || inputType === "password" || inputType === "hidden" || inputType === "file"
+    || secretFill.test(element.getAttribute("autocomplete") ?? "")
+    || element.hasAttribute("data-secret")
+    || element.closest("[data-secret]") !== null;
+}
+
+/** Whether `element` is protected from screen automation (withheld, review surface, secret, or unrendered). @throws {never} */
+export function isScreenTargetProtected(element: HTMLElement): boolean {
+  const doc = element.ownerDocument;
+  const page = frontShellPage(doc);
+  if (page === undefined || page.querySelector(withheldView) !== null) return true;
+  if (element.closest(outside) !== null || secret(element) || !rendered(element)) return true;
+  for (let at: Element | null = element; at !== null && at !== page; at = at.parentElement) {
+    if (at.hasAttribute("inert") || at.hasAttribute("hidden") || at.getAttribute("aria-hidden") === "true") return true;
+  }
+  return false;
+}
+
+/** Whether an owner control can be described without accepting an Ask Arthur action. @throws {never} */
+export function screenObserveOnly(element: HTMLElement): boolean {
+  return element.closest("[data-screen-observe-only]") !== null;
+}
+
+type Role = ScreenControl["role"];
+
+function roleOf(element: Element): Role | undefined {
+  const role = element.getAttribute("role");
+  if (role === "switch" || role === "checkbox" || role === "menuitemcheckbox" || element.hasAttribute("aria-pressed")) return "toggle";
+  if (role === "tab") return "tab";
+  if (role === "option" || role === "radio" || role === "menuitemradio") return "option";
+  if (role === "textbox" || role === "searchbox" || role === "combobox" || role === "spinbutton" || role === "slider") return "field";
+  if (role === "button" || role === "menuitem") return "button";
+  if (role === "link") return "link";
+  if (element instanceof HTMLInputElement) {
+    if (element.type === "checkbox") return "toggle";
+    if (element.type === "radio") return "option";
+    if (pressed.has(element.type)) return "button";
+    return typed.has(element.type) || element.type === "range" ? "field" : undefined;
+  }
+  if (element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) return "field";
+  if (element instanceof HTMLButtonElement || element.tagName === "SUMMARY") return "button";
+  if (element instanceof HTMLAnchorElement && element.hasAttribute("href")) return "link";
+  if (element instanceof HTMLElement && element.isContentEditable && element.parentElement?.isContentEditable !== true) return "field";
+  return undefined;
+}
+
+function labelled(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement, surface: VisibleSurface): string {
+  return plain(Array.from(new Set(element.labels ?? []), (label) => surface.words(label)).join(" "));
+}
+
+function labelOf(element: Element, role: Role, surface: VisibleSurface): string {
+  const labelledPublicly = element instanceof HTMLButtonElement
+    || (element instanceof HTMLTextAreaElement && element.hasAttribute("data-screen-value-withheld"));
+  const publicLabel = labelledPublicly ? plain(element.dataset.screenLabel ?? "") : "";
+  const stated = publicLabel || surface.referenced(element) || plain(element.getAttribute("aria-label") ?? "");
+  if (stated !== "") return cut(stated, labelUnits);
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) {
+    const hint = "placeholder" in element ? plain(element.placeholder) : "";
+    const shown = role === "button" ? plain(element.value) : "";
+    return cut(labelled(element, surface) || shown || hint || plain(element.title) || plain(element.name), labelUnits);
+  }
+  if (element instanceof HTMLButtonElement && labelled(element, surface) !== "") return cut(labelled(element, surface), labelUnits);
+  const hinted = element.getAttribute("aria-placeholder") ?? element.getAttribute("data-placeholder") ?? element.getAttribute("placeholder") ?? "";
+  return cut(plain(role === "field" ? hinted : surface.words(element)) || plain(element.getAttribute("title") ?? ""), labelUnits);
+}
+
+function chosen(element: Element): boolean {
+  return element.getAttribute("aria-selected") === "true" || element.getAttribute("aria-checked") === "true"
+    || (element.getAttribute("aria-current") ?? "false") !== "false" || element.getAttribute("data-state") === "active"
+    || (element instanceof HTMLInputElement && element.checked);
+}
+
+function valueOf(element: Element, role: Role, surface: VisibleSurface): string | undefined {
+  if (role === "toggle") {
+    const stated = element.getAttribute("aria-checked") ?? element.getAttribute("aria-pressed");
+    if (stated === "mixed") return "mixed";
+    return stated === "true" || (stated === null && element instanceof HTMLInputElement && element.checked) ? "on" : "off";
+  }
+  if (role === "tab" || role === "option") return chosen(element) ? "selected" : undefined;
+  if (element.hasAttribute("data-screen-value-withheld")) return undefined;
+  if (element.tagName === "SUMMARY" && element.parentElement instanceof HTMLDetailsElement) {
+    return element.parentElement.open ? "expanded" : "collapsed";
+  }
+  if (role === "button" && element instanceof HTMLButtonElement && element.hasAttribute("data-screen-label")) {
+    const shown = plain(surface.words(element.querySelector("[data-screen-value]")));
+    if (shown !== "") return cut(shown, valueUnits);
+  }
+  if (role !== "field") return undefined;
+  if (element instanceof HTMLSelectElement) {
+    const selected = element.selectedOptions[0];
+    return cut(plain(surface.words(selected, true)), valueUnits);
+  }
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) return cut(plain(element.value), valueUnits);
+  return cut(plain(element.getAttribute("aria-valuetext") ?? element.getAttribute("aria-valuenow") ?? surface.words(element)), valueUnits);
+}
+
+/** Whether `element` takes no tap only because Ask Arthur stands at full height over the whole page it is on, which a press or fill lowers first; a page Talk covers beside Home stays out of reach. @throws {never} */
+export function screenCovered(element: Element): boolean {
+  return element.closest("[inert]")?.matches(coveredPage) === true;
+}
+
+function disabledOf(element: Element): boolean {
+  return element.matches(":disabled") || element.getAttribute("aria-disabled") === "true" || element.closest("[aria-disabled='true']") !== null
+    || (element.closest("[inert]") !== null && !screenCovered(element));
+}
+
+function consequenceOf(element: Element, role: Role, label: string): ScreenControl["consequence"] {
+  if (element.getAttribute("data-consequence") === "none") return undefined;
+  const marked = element.closest("[data-consequence]")?.getAttribute("data-consequence");
+  if (marked === "outward" || marked === "destructive") return marked;
+  if (role !== "button" && role !== "link" && role !== "toggle") return undefined;
+  if (destructiveWords.test(label)) return "destructive";
+  if (outwardWords.test(label)) return "outward";
+  const address = element instanceof HTMLAnchorElement ? URL.parse(element.href) : null;
+  return address !== null && !(/^https?:$/.test(address.protocol) && address.origin === element.ownerDocument.location?.origin) ? "outward" : undefined;
+}
+
+function controlOf(element: Element, surface: VisibleSurface, asks = false): SeenControl | undefined {
+  const role = roleOf(element);
+  if (role === undefined || !(element instanceof HTMLElement) || !rendered(element)) return undefined;
+  const label = labelOf(element, role, surface);
+  if (label === "") return undefined;
+  const value = valueOf(element, role, surface);
+  const consequence = consequenceOf(element, role, label);
+  const near = inViewport(element);
+  if (!near && element.hasAttribute("data-screen-viewport-only")) return undefined;
+  return {
+    element, near,
+    control: {
+      role, label,
+      ...(value === undefined ? {} : { value }),
+      ...(disabledOf(element) ? { disabled: true as const } : {}),
+      ...(consequence === undefined ? {} : { consequence }),
+      ...(asks && role === "button" && consequence !== undefined ? { answers: true as const } : {}),
+    },
+  };
+}
+
+interface Reading {
+  readonly controls?: SeenControl[];
+  readonly asks?: boolean;
+  readonly lines: string[];
+  line: string;
+  heading?: string;
+  left: number;
+}
+
+function breakLine(reading: Reading): void {
+  const line = plain(reading.line);
+  if (line !== "" && reading.lines.at(-1) !== line) reading.lines.push(line);
+  reading.line = "";
+}
+
+function readFrame(frame: HTMLIFrameElement, reading: Reading, quiet: boolean): void {
+  if (quiet || frame.matches(`${away},${withheld}`) || secret(frame) || !rendered(frame)) return;
+  let body: HTMLElement | null | undefined;
+  try {
+    body = frame.contentDocument?.body;
+  } catch {
+    return;
+  }
+  if (body === null || body === undefined) return;
+  breakLine(reading);
+  const inside: Reading = { lines: reading.lines, line: "", left: reading.left };
+  read(body, visibleSurface(body), inside, false);
+  breakLine(inside);
+  reading.left = inside.left;
+}
+
+function read(node: Node, surface: VisibleSurface, reading: Reading, quiet: boolean): void {
+  if (node.nodeType === 3) {
+    if (!quiet) reading.line += ` ${node.nodeValue ?? ""}`;
+    return;
+  }
+  if (node.nodeType !== 1 || reading.left <= 0) return;
+  reading.left -= 1;
+  const element = node as Element;
+  if (element.tagName === "IFRAME" && element !== surface.root) return readFrame(element as HTMLIFrameElement, reading, quiet);
+  if ((element !== surface.root && surface.omitted(element)) || secret(element) || !boxed(element)) return;
+  const block = blocks.has(element.tagName);
+  if (block && !quiet) breakLine(reading);
+  const control = reading.controls === undefined ? undefined : controlOf(element, surface, reading.asks === true);
+  if (control !== undefined) reading.controls?.push(control);
+  const silent = quiet || control !== undefined || !rendered(element);
+  if (!silent && reading.heading === undefined && element.matches(headings)) reading.heading = cut(plain(surface.words(element)), labelUnits);
+  if (element.tagName === "IMG" && !silent) reading.line += ` ${element.getAttribute("alt") ?? ""} `;
+  const leaf = leaves.has(element.tagName) || control?.control.role === "field";
+  if (!leaf) for (const child of element.childNodes) read(child, surface, reading, silent);
+  if (block && !quiet) breakLine(reading);
+}
+
+function menuTriggerLabel(layer: Element): string {
+  const id = layer.getAttribute("aria-labelledby")?.trim();
+  if (!id || layer.id === "") return "";
+  const trigger = layer.ownerDocument.getElementById(id);
+  if (!(trigger instanceof HTMLButtonElement) || !trigger.matches("[aria-haspopup='dialog'][aria-expanded='true']")
+    || trigger.getAttribute("aria-controls") !== layer.id || trigger.closest(`${outside},[data-secret],[hidden],[inert]`) !== null
+    || !rendered(trigger)) return "";
+  return plain(trigger.getAttribute("aria-label") ?? "");
+}
+
+function layerName(surface: VisibleSurface): string {
+  const layer = surface.root;
+  const stated = surface.referenced(layer) || plain(layer.getAttribute("aria-label") ?? "");
+  if (layer.hasAttribute("data-heir-menu-dialog")) return cut(stated || menuTriggerLabel(layer) || "Menu", labelUnits);
+  return cut(stated || Array.from(layer.querySelectorAll("h1,h2,h3,[role='heading']"), (heading) => plain(surface.words(heading))).find(Boolean) || (layer.getAttribute("role") === "menu" ? "Menu" : "Dialog"), labelUnits);
+}
+
+export function walletSections(page: ParentNode): Element | null {
+  return page.querySelector("[data-heir-wallet-root] [data-heir-wallet-sections]");
+}
+
+function walletScreen(page: Element, front: Element | undefined): SeenScreen {
+  const unavailable = { controls: [], text: "" };
+  if (front !== undefined) {
+    if (!front.matches(`[data-heir-thin-layer="${walletPassDraftLayer}"][data-state="open"]`) || front.closest(withheld) !== null) return unavailable;
+    const surface = visibleSurface(front);
+    const fields = [
+      ['button[aria-label="Close add pass"][data-screen-press-receipt]', "button", "Close add pass"],
+      ...walletPassDraftFields.map((label) =>
+        [`input[data-heir-wallet-pass-field="${label}"][data-heir-thin-control][data-screen-value-withheld]`, "field", label] as const),
+    ] as const;
+    const controls = fields.flatMap(([selector, role, label]) => {
+      const [element, duplicate] = front.querySelectorAll(selector);
+      const seen = element !== undefined && duplicate === undefined ? controlOf(element, surface) : undefined;
+      return seen?.near && seen.control.role === role && seen.control.label === label && seen.control.value === undefined
+        && seen.control.consequence === undefined && !isScreenTargetProtected(seen.element)
+        && (role !== "field" || ownedFills.has(seen.element)) ? [seen] : [];
+    });
+    return { root: front, layer: walletPassDraftLayer, controls, text: "Add to Passes" };
+  }
+  if (page.closest(away) !== null) return unavailable;
+  const scope = walletSections(page);
+  const list = scope?.querySelector('[role="tablist"]');
+  if (scope === null || scope.getAttribute("data-state") !== "open" || list == null || !rendered(list)) return unavailable;
+  const elements = [...list.querySelectorAll(":scope > button[role='tab']")];
+  if (elements.length !== walletTabLabels.length) return unavailable;
+  const surface = visibleSurface(list);
+  const controls = elements.flatMap((element, index) => {
+    const seen = controlOf(element, surface);
+    return seen?.near && seen.control.role === "tab" && seen.control.label === walletTabLabels[index]
+      && seen.control.consequence === undefined && !isScreenTargetProtected(seen.element) ? [seen] : [];
+  });
+  const [selected, second] = controls.filter(({ control }) => control.value === "selected");
+  if (controls.length !== walletTabLabels.length || selected === undefined || second !== undefined) return unavailable;
+  const [add, duplicate] = scope.querySelectorAll("button[data-heir-wallet-add-pass]");
+  if (selected.control.label === "Passes & Cards" && add !== undefined && duplicate === undefined) {
+    const seen = controlOf(add, visibleSurface(scope));
+    if (seen?.near && seen.control.role === "button" && seen.control.label === "Add pass"
+      && seen.control.consequence === undefined && !seen.control.disabled && !isScreenTargetProtected(seen.element)) controls.push(seen);
+  }
+  return { root: scope, tab: selected.control.label, layer: walletSectionsLayer, controls, text: "Wallet sections" };
+}
+
+function contactsCardScreen(card: Element): SeenScreen {
+  if (!card.matches('[data-state="open"]') || card.closest(`${away},${withheld}`) !== null) return { controls: [], text: "" };
+  const [button, second] = card.querySelectorAll('button[aria-label="Back to contacts"][data-screen-press-receipt]');
+  const back = button === undefined || second !== undefined ? undefined : controlOf(button, visibleSurface(card));
+  const controls = back?.near && back.control.role === "button" && back.control.label === "Back to contacts"
+    && back.control.value === undefined && back.control.consequence === undefined && !back.control.disabled && !isScreenTargetProtected(back.element) ? [back] : [];
+  return { root: card, layer: contactsCardLayer, controls, text: "Contact details" };
+}
+
+function mapsCreditsScreen(holder: Element): SeenScreen {
+  const [button, second] = holder.querySelectorAll('button[aria-label="Map credits"][aria-expanded="true"]');
+  const panel = holder.querySelector('[role="dialog"][aria-label="Map credits"]');
+  if (holder.closest(`${away},${withheld}`) !== null || !button || second || !panel || !rendered(panel)
+    || panel.id === "" || button.getAttribute("aria-controls") !== panel.id) return { controls: [], text: "" };
+  const back = controlOf(button, visibleSurface(holder));
+  const controls = back?.near && back.control.role === "button" && back.control.label === "Map credits"
+    && back.control.value === undefined && back.control.consequence === undefined && !back.control.disabled && !isScreenTargetProtected(back.element) ? [back] : [];
+  return { root: holder, layer: mapsCreditsLayer, controls, text: "Map credits" };
+}
+
+/** What the view in front of `doc` draws now, or nothing while no page is mounted or the view is withheld: no control and no text while a withheld layer, such as a review, stands in front or the page lies covered with no layer over it. @throws {never} */
+export function seeScreen(doc: Document): SeenScreen | undefined {
+  const page = frontShellPage(doc);
+  if (page === undefined || page.querySelector(withheldView) !== null) return undefined;
+  const front = Array.from(doc.querySelectorAll(layers))
+    .filter((layer) => !layer.matches("[data-heir-menu-actions],[data-heir-choice-list],:is([data-heir-menu-dialog],[data-heir-choice-dialog])[data-state='closed']")
+      && !page.contains(layer) && layer.closest(beside) === null && layer.closest(away) === null && rendered(layer)).at(-1);
+  if (page.querySelector("[data-heir-wallet-root]") !== null) return walletScreen(page, front);
+  if (front === undefined ? page.closest(away) !== null : front.closest(withheld) !== null) return { controls: [], text: "" };
+  const contact = front === undefined ? page.querySelector("[data-heir-contacts-card-screen]") : null;
+  if (contact !== null) return contactsCardScreen(contact);
+  const credits = front === undefined ? page.querySelector(`[data-heir-thin-layer="${mapsCreditsLayer}"]`) : null;
+  if (credits !== null) return mapsCreditsScreen(credits);
+  const root = front ?? page;
+  const asks = front !== undefined && front.hasAttribute("data-screen-asks");
+  const rawControls: SeenControl[] = [];
+  const reading: Reading = { controls: rawControls, asks, lines: [], line: "", left: elementsMost };
+  const surface = visibleSurface(root);
+  read(root, surface, reading, false);
+  breakLine(reading);
+  const controls = toldApart(rawControls);
+  const tab = controls.find(({ control }) => control.role === "tab" && control.value === "selected")?.control.label;
+  return {
+    root,
+    ...(tab === undefined ? {} : { tab }),
+    ...(front === undefined ? {} : { layer: layerName(surface) }),
+    ...(reading.heading === undefined || reading.heading === "" ? {} : { heading: reading.heading }),
+    controls,
+    text: reading.lines.join("\n"),
+    ...(reading.left <= 0 ? { partial: true as const } : {}),
+  };
+}
+
+/** Where `target` stands on `seen`, in the words its review card shows and its approval is bound to: the layer, tab and heading in front, the group it sits in (by its name or heading, or a row by its words), and the fields of that group with their values. @throws {never} */
+export function screenSpot(seen: SeenScreen, target: SeenControl): string {
+  const group = target.element.parentElement?.closest(groups) ?? undefined;
+  const page = frontShellPage(target.element.ownerDocument);
+  const layer = target.element.closest(layers);
+  const root = layer !== null && (page === undefined || !page.contains(layer)) ? layer : (page ?? group);
+  const surface = root === undefined ? undefined : visibleSurface(root);
+  const named = group === undefined || surface === undefined ? "" : surface.referenced(group) || plain(group.getAttribute("aria-label") ?? "")
+    || plain(surface.words(group.querySelector(`${headings},h4,h5,h6,legend`))) || (group.matches(rows) ? cut(plain(surface.words(group)), valueUnits) : "");
+  const fields = group === undefined ? [] : seen.controls
+    .filter((one) => one !== target && one.control.role === "field" && group.contains(one.element)).slice(0, besideMost)
+    .map(({ control }) => `${control.label}: ${control.value ?? ""}`);
+  return [[seen.layer, seen.tab, seen.heading].filter((part) => part !== undefined).join(" · "), named, ...fields].filter((line) => line !== "").join("\n");
+}
+
+function toldApart(controls: readonly SeenControl[]): SeenControl[] {
+  const key = (control: ScreenControl, label: string) => `${control.role === "field"} ${plain(label).toLowerCase()}`;
+  const reserved = new Set(controls.map(({ control }) => key(control, control.label)));
+  const next = new Map<string, number>();
+  return controls.map((one) => {
+    const { control } = one;
+    const name = key(control, control.label);
+    let number = next.get(name);
+    if (number === undefined) {
+      next.set(name, 2);
+      return one;
+    }
+    let label: string;
+    do {
+      const suffix = ` (${number++})`;
+      label = cut(control.label, labelUnits - suffix.length) + suffix;
+    } while (reserved.has(key(control, label)));
+    reserved.add(key(control, label));
+    next.set(name, number);
+    return { ...one, control: { ...control, label } };
+  });
+}
+
+function bytes(description: ScreenDescription): number {
+  return new TextEncoder().encode(JSON.stringify(description)).byteLength;
+}
+
+/** The bounded description of `seen` a turn carries for `view` at `revision`: controls on the visible part of the screen first when there are too many, then text, cut until it fits. @throws {never} */
+export function describeScreen(seen: SeenScreen, view: string, revision: number): ScreenDescription {
+  const kept = seen.controls.length <= controlsMost ? seen.controls
+    : [...seen.controls.filter(({ near }) => near), ...seen.controls.filter(({ near }) => !near)].slice(0, controlsMost);
+  const ordered = seen.controls.filter((control) => kept.includes(control)).map(({ control }) => control);
+  const fitted = (controls: readonly ScreenControl[], text: string, truncated: boolean): ScreenDescription => ({
+    view, revision,
+    ...(seen.tab === undefined ? {} : { tab: seen.tab }),
+    ...(seen.layer === undefined ? {} : { layer: seen.layer }),
+    controls, text, truncated,
+  });
+  const whole = seen.text.toWellFormed();
+  let controls = ordered;
+  let text = whole.length <= textUnits ? whole : `${whole.slice(0, textUnits - 6).trimEnd()} [...]`;
+  let description = fitted(controls, text, seen.partial === true || controls.length < seen.controls.length || text !== whole);
+  while (bytes(description) > screenBytes && (text.length > 200 || controls.length > 8)) {
+    if (text.length > 200) text = `${text.slice(0, Math.floor(text.length / 2)).trimEnd()} [...]`;
+    else controls = controls.slice(0, Math.floor(controls.length * 3 / 4));
+    description = fitted(controls, text, true);
+  }
+  return bytes(description) <= screenBytes ? description : fitted([], "", true);
+}
+
+function pointer(element: HTMLElement, type: string): void {
+  const view = element.ownerDocument.defaultView;
+  const box = element.getBoundingClientRect();
+  const init = { bubbles: true, cancelable: true, composed: true, button: 0, buttons: type.endsWith("down") ? 1 : 0, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2, view };
+  const Pointer = view?.PointerEvent;
+  element.dispatchEvent(type.startsWith("pointer") && Pointer !== undefined
+    ? new Pointer(type, { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true })
+    : new MouseEvent(type, init));
+}
+
+/** Presses `element` as a tap does: the pointer goes down and up on it, then it is clicked, so its own handlers decide what happens. @throws {never} */
+export function pressElement(element: HTMLElement): void {
+  pointer(element, "pointerdown");
+  pointer(element, "mousedown");
+  element.focus({ preventScroll: true });
+  pointer(element, "pointerup");
+  pointer(element, "mouseup");
+  element.click();
+}
+
+type ScreenPressReceipt = false | (() => boolean);
+type PressReceiptSlot = { result?: Promise<ScreenPressReceipt> };
+const pressReceipts = new WeakMap<HTMLElement, PressReceiptSlot>();
+const controlVisits = new WeakMap<HTMLElement, { readonly visit: object | false }>();
+
+/** Binds an owned control to its mounted visit, or keeps it owner-only while its view is settling. */
+export function bindScreenControlVisit(element: HTMLElement, visit: object | false): () => void {
+  const binding = { visit };
+  controlVisits.set(element, binding);
+  return () => { if (controlVisits.get(element) === binding) controlVisits.delete(element); };
+}
+
+/** The current app-owned visit of this control, when the app binds one. */
+export function screenControlVisit(element: HTMLElement): object | false | undefined {
+  return controlVisits.get(element)?.visit;
+}
+
+/** Supplies the exact result of the owner handler reached by the current synthetic press. @throws {never} */
+export function reportScreenPress(element: HTMLElement, result: Promise<ScreenPressReceipt>): void {
+  const slot = pressReceipts.get(element);
+  if (slot !== undefined && slot.result === undefined) slot.result = result;
+  else void result.catch(() => undefined);
+}
+
+/** Presses a control that requires its owner handler's receipt, when the control declares one. @throws {never} */
+export function pressWithScreenReceipt(element: HTMLElement): Promise<ScreenPressReceipt> | undefined {
+  if (!element.hasAttribute("data-screen-press-receipt")) return undefined;
+  const slot: PressReceiptSlot = {};
+  pressReceipts.set(element, slot);
+  try {
+    pressElement(element);
+  } finally {
+    pressReceipts.delete(element);
+  }
+  return slot.result ?? Promise.resolve(false);
+}
+
+function sameWords(one: string, other: string): boolean {
+  return plain(one).toLowerCase() === plain(other).toLowerCase();
+}
+
+interface OwnedScreenFill {
+  readonly apply: () => void;
+  readonly confirmed: () => boolean;
+  readonly retainedField?: true;
+  readonly acceptsTab?: true;
+}
+
+type PrepareScreenFill = (value: string) => OwnedScreenFill | undefined;
+const ownedFills = new WeakMap<HTMLElement, PrepareScreenFill>();
+
+/** Registers the mounted field's own input and readback. @throws {never} */
+export function bindScreenFill(element: HTMLElement, prepare: PrepareScreenFill): () => void {
+  ownedFills.set(element, prepare);
+  return () => { if (ownedFills.get(element) === prepare) ownedFills.delete(element); };
+}
+
+/** Prepares a fill. Undefined selects the HTML path, and null records the mounted field's refusal. @throws {never} */
+export function prepareOwnedScreenFill(element: HTMLElement, value: string): OwnedScreenFill | null | undefined {
+  const prepare = ownedFills.get(element);
+  return prepare === undefined ? undefined : prepare(value) ?? null;
+}
+
+function fieldValue(element: HTMLElement, value: string): string | undefined {
+  if (element.closest("[readonly],[aria-readonly='true']") !== null) return undefined;
+  if (element instanceof HTMLSelectElement) {
+    if (element.multiple) return undefined;
+    const options = Array.from(element.options);
+    const choices = options.filter((option) => !option.disabled && option.closest("optgroup[disabled]") === null);
+    const exact = choices.filter((option) => option.value === value);
+    const matching = exact.length > 0 ? exact : choices.filter((option) => sameWords(option.textContent ?? "", value));
+    const option = matching.length === 1 ? matching[0] : undefined;
+    return option !== undefined && options.find((entry) => entry.value === option.value) === option ? option.value : undefined;
+  }
+  if (element instanceof HTMLInputElement) {
+    if (secret(element) || (!typed.has(element.type) && element.type !== "range")) return undefined;
+    if (textInputs.has(element.type) && element.maxLength >= 0 && value.length > element.maxLength) return undefined;
+    const detached = element.cloneNode();
+    if (!(detached instanceof HTMLInputElement)) return undefined;
+    detached.value = value;
+    return detached.value === value ? value : undefined;
+  }
+  const text = value.replace(/\r\n?/g, "\n");
+  if (element instanceof HTMLTextAreaElement) return element.maxLength < 0 || text.length <= element.maxLength ? text : undefined;
+  return element.isContentEditable ? text : undefined;
+}
+
+/** Types `value` into `element` in place of what it held, as typing does, and tells whether the field took it: its own input handlers decide what is kept, and nothing is submitted. @throws {never} */
+export function fillElement(element: HTMLElement, value: string): boolean {
+  const view = element.ownerDocument.defaultView;
+  const next = fieldValue(element, value);
+  if (view === null || next === undefined) return false;
+  element.focus({ preventScroll: true });
+  if (element instanceof HTMLSelectElement || element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    const proto = element instanceof HTMLSelectElement ? view.HTMLSelectElement.prototype
+      : element instanceof HTMLInputElement ? view.HTMLInputElement.prototype : view.HTMLTextAreaElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(element, next);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+    return element.value === next;
+  }
+  if (!element.isContentEditable) return false;
+  element.textContent = next;
+  element.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: next }));
+  return element.textContent === next;
+}

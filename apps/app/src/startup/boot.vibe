@@ -1,0 +1,291 @@
+// spec/app/startup/index.md, "Story: Come up knowing where Heir runs"; spec/app/startup/index.md, "Story: Start in mock mode only in a test build"; spec/app/startup/index.md, "Story: Show the surface that fits"; spec/app/startup/index.md, "Story: Wait for the agent"; spec/app/startup/index.md, "Story: Be called up as the assistant"
+import * as Startup from "../../gen/app__startup.effect.vibe"
+import { type Accepted, fileReceipt } from "../../gen/_machine.ts"
+import * as Access from "../../gen/app__startup__access.effect.vibe"
+import type * as Recovery from "../../gen/app__startup__recovery.effect.vibe"
+import * as Shell from "../../gen/app__shell.effect.vibe"
+import { ClockRecords } from "../clock/shelf.vibe"
+import { detectHour24 } from "../clock/time.ts"
+import { Agent, Device, Launcher, native, testMocks, SystemSettings } from "../platform/index.vibe"
+import { type Job, type Shelf, answer, contained, due, reacting, receipted, run, started, together, untimed, Time } from "../runtime/index.vibe"
+import { startupJournal } from "./journal.vibe"
+import { closeAssistantSurface, startupRecovery } from "./recovery.vibe"
+import { beginWalkthrough } from "./settingsAccess.vibe"
+import { StartupSignIn, type FirstRun } from "./signIn.vibe"
+import { From } from "../runtime/index.vibe"
+
+/** Phone facts returned by a Startup read. */
+export interface StartupFacts {
+  readonly launcher: boolean
+  readonly assistant: boolean
+  readonly image: boolean
+  readonly contacts: boolean
+  readonly locale: string
+  readonly hours: Startup.TimeStyle
+}
+
+/** Snapshot of Startup's agent connection retry state. */
+export interface StartupHostSnapshot {
+  readonly retryCount: number
+  readonly retrying: boolean
+  readonly retryBackoffMs: number
+  readonly agentHealthy: boolean | undefined
+  readonly probingAfterSignIn: boolean
+}
+
+/** Startup's boot flags, its reads of the phone and the agent, and the agent connection retry state. */
+export interface StartupDeskService {
+  snapshot(): StartupHostSnapshot
+  subscribe(listener: () => void): () => void
+  bootArgs(): { readonly phone: boolean; readonly testBuild: boolean; readonly mockAsked: boolean; readonly fixturesAsked: boolean }
+  readFacts(): StartupFacts!!(Device | Launcher | SystemSettings)
+  checkAgent(): Startup.Outcome!!Agent
+  beginRetry(): number
+  finishRetry(outcome: Startup.Outcome): void
+  setProbingAfterSignIn(waiting: boolean): void
+}
+
+export service StartupDesk: StartupDeskService {}
+
+module env {
+  /** Browser locale when available; cautious fallback otherwise. @throws {never} */
+  export function currentLocale(): string {
+    return typeof navigator !== "undefined" && typeof navigator.language === "string" && navigator.language !== ""
+      ? navigator.language
+      : "en-US"
+  }
+  /** Query-string check for mock or fixture flags (only ever honored when testBuild is true). @throws {never} */
+  export function queryFlag(name: string): boolean {
+    if (typeof window === "undefined") return false
+    try {
+      const value = new URLSearchParams(window.location.search).get(name)
+      return value === "1" || value === "true"
+    } catch {
+      return false
+    }
+  }
+}
+import { currentLocale, queryFlag } from env
+
+const initialHost: StartupHostSnapshot = {
+  retryCount: 0,
+  retrying: false,
+  retryBackoffMs: 0,
+  agentHealthy: undefined,
+  probingAfterSignIn: false,
+}
+
+const startupDesk = Layer.sync(StartupDesk, () => {
+  let state: StartupHostSnapshot = initialHost
+  const listeners = new Set<() => void>()
+  const emit = (next: StartupHostSnapshot) => {
+    state = next
+    for (const listener of [...listeners]) listener()
+  }
+  return {
+    snapshot: () => state,
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    bootArgs() {
+      return { phone: native(), testBuild: testMocks(), mockAsked: queryFlag("mock"), fixturesAsked: queryFlag("fixtures") }
+    },
+    readFacts: () => effect {
+      const [caps, presented, clock] = try.all [(try Device).capabilities(), (try Launcher).presentation(), (try SystemSettings).localeInfo()]
+      return {
+        launcher: presented.launcher,
+        assistant: presented.assistant,
+        image: caps.image,
+        contacts: caps.contacts,
+        locale: Option.isSome(clock) ? clock.value.locale : currentLocale(),
+        hours: Option.isNone(clock) ? "ByLocale" as const : clock.value.hour24 ? "TwentyFourHour" as const : "TwelveHour" as const,
+      }
+    },
+    checkAgent: () => effect {
+      const agent = try Agent
+      const health = try Effect.option(tryPromise(() => agent.runtime.request("/api/health")))
+      return Option.isSome(health) ? "Connected" as const : "Unreachable" as const
+    },
+    beginRetry(): number {
+      const retryCount = state.retryCount + 1
+      const retryBackoffMs = Math.min(8000, 1000 * Math.pow(2, retryCount - 1))
+      emit({ ...state, retryCount, retrying: true, retryBackoffMs })
+      return retryBackoffMs
+    },
+    finishRetry(outcome: Startup.Outcome): void {
+      emit({ ...state, retrying: false, agentHealthy: outcome === "Connected", probingAfterSignIn: false })
+    },
+    setProbingAfterSignIn(waiting: boolean): void {
+      if (state.probingAfterSignIn !== waiting) emit({ ...state, probingAfterSignIn: waiting })
+    },
+  }
+})
+
+// spec/app/startup/index.md, "The first answer decides the surface, tells Home which it is, and begins the walkthrough off the assistant-only surface; every answer says what the phone admits and how it writes times"
+effect function readStartupFacts(ticket: number): Startup.Event!!(StartupDesk | Device | Launcher | SystemSettings) {
+  const facts = try (try StartupDesk).readFacts()
+  return { type: "learn", ticket, ...facts }
+}
+
+// spec/app/startup/index.md, "Every answer about the phone is passed on: what it admits to the shell, and how it writes times to the areas that show them"
+/** Write times in `hours` where the clock records are held: whether they were. */
+effect function format(hours: Startup.TimeStyle): boolean!! {
+  const clock = try Effect.serviceOption(ClockRecords)
+  if (Option.isNone(clock)) return false
+  clock.value.store.setHour24(hours === "ByLocale" ? detectHour24() : hours === "TwentyFourHour")
+  return true
+}
+
+function carry(fx: Startup.Effect, proof: Accepted<"app__startup", Startup.Event>): Job<Startup.Event, StartupDesk | Device | Launcher | SystemSettings | Shell.Machine | Access.Machine | Recovery.Machine, []> {
+  const filed = () => fileReceipt("app__startup", fx.tag, proof)
+  const filedIf = (happened: boolean) => happened ? filed() : undefined
+  return match (fx) {
+    when { tag: "ReadFacts", let ticket }: answer(`startup-facts-${ticket}`, receipted(readStartupFacts(ticket), (said) => said.type === "learn", filed), { type: "miss", ticket } as const);
+    when { tag: "Admit", let image, let contacts }: run("startup-admit", effect {
+      filedIf(Exit.isSuccess(try exit((try Shell.Machine).send({ type: "admit", image, contacts }))))
+    });
+    when { tag: "Format", let hours }: run("startup-format", map(format(hours), filedIf));
+    when { tag: "Present", let presentation }: run("startup-present", effect {
+      try (try Device).mark("presentation", presentation)
+      filed()
+    });
+    when { tag: "Walk", let phone, let pregrants }: run("startup-walk", map(beginWalkthrough(phone, pregrants), filedIf));
+    when { tag: "Raise" }: run("startup-raise", effect {
+      filedIf(Exit.isSuccess(try exit((try Shell.Machine).send({ type: "raise", detent: "Full" }))))
+    });
+    when { tag: "CloseSurface" }: run("startup-close-surface", map(closeAssistantSurface(), filedIf));
+  }
+}
+
+const bootMachine = reacting(Startup, {
+  open: effect {
+    const args = (try StartupDesk).bootArgs()
+    return [{ type: "start", phone: args.phone, testBuild: args.testBuild, mockAsked: args.mockAsked, fixturesAsked: args.fixturesAsked, at: untimed }] as const
+  },
+  carry,
+  timers: (state) => {
+    const list: Array<ReturnType<typeof due<Startup.Event, []>>> = []
+    const readDue = state.askedAt + 10000
+    if (Startup.canLate(state, state.facts.ticket, readDue)) {
+      list.push(due<Startup.Event, []>("startup-read-timeout", readDue, { type: "late", ticket: state.facts.ticket, now: readDue }))
+    }
+    const waitDue = state.startedAt + 30000
+    if (Startup.canTimedOut(state, waitDue)) {
+      list.push(due<Startup.Event, []>("startup-agent-timeout", waitDue, { type: "timedOut", now: waitDue }))
+    }
+    return list
+  },
+})
+
+// spec/app/startup/index.md, "Coming back to the front reads the facts again"
+const resuming = started(effect {
+  const device = try Device
+  const boot = try Startup.Machine
+  try Stream.runForEach(Stream.filter(device.visible, (shown) => shown), effect () => {
+    if (Startup.canResume(try boot.get())) {
+      try ignore(boot.send({ type: "resume", now: untimed }))
+    }
+  })
+}, "startup facts resume")
+
+// spec/app/startup/index.md, "Story: Wait for the agent"
+/** Retry connecting to the resident agent with bounded exponential backoff, updating StartupDesk and resolving Startup if still Pending. */
+export effect function retryAgentConnection(): Startup.Outcome!!(Startup.Machine | StartupDesk | Agent | Time) {
+  const desk = try StartupDesk
+  const backoff = desk.beginRetry()
+  const time = try Time
+  try time.until((try time.now()) + backoff)
+  const outcome = try desk.checkAgent()
+  desk.finishRetry(outcome)
+  const boot = try Startup.Machine
+  if (Startup.canResolve(try boot.get(), outcome)) {
+    try ignore(boot.send({ type: "resolve", how: outcome }))
+  }
+  return outcome
+}
+
+const signInActiveStage = (stage: FirstRun["stage"]): boolean => stage !== "Disabled" && stage !== "Admitted"
+
+/** Wait until first-run sign-in finishes when active, without failing if StartupSignIn is absent or still building. */
+effect function waitForSignInAdmission(desk: StartupDeskService): void!! {
+  const found = try Effect.serviceOption(StartupSignIn)
+  if (Option.isNone(found)) return
+  let shelf: Shelf<FirstRun> | undefined
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const read = try Effect.exit(found.value.shelf())
+    if (Exit.isSuccess(read)) {
+      shelf = read.value
+      break
+    }
+    try Effect.yieldNow
+  }
+  if (shelf === undefined || !signInActiveStage(shelf.snapshot().stage)) return
+  desk.setProbingAfterSignIn(true)
+  try Stream.runHead(Stream.filter(
+    Stream.concat(Stream.fromEffect(sync(() => shelf.snapshot())), found.value.changes),
+    (state) => !signInActiveStage(state.stage),
+  ))
+}
+
+// spec/app/startup/index.md, "The connection resolves once: connected, unreachable, offline or being recovered, each said on Home"
+const probing = started(effect {
+  const boot = try Startup.Machine
+  const desk = try StartupDesk
+  try Stream.runHead(Stream.filter(boot.changes, (state) => state.facts.status !== "Idle"))
+  try waitForSignInAdmission(desk)
+  const outcome = try desk.checkAgent()
+  if (outcome !== "Pending" && Startup.canResolve(try boot.get(), outcome)) {
+    try ignore(boot.send({ type: "resolve", how: outcome }))
+  }
+  if (outcome !== "Pending") desk.finishRetry(outcome)
+  else desk.setProbingAfterSignIn(false)
+}, "probing resident agent connection")
+
+const autoReconnect = started(effect {
+  const boot = try Startup.Machine
+  const desk = try StartupDesk
+  const device = try Device
+  const needPoll = Stream.changes(Stream.map(
+    Stream.zipLatest(
+      boot.changes,
+      Stream.concat(Stream.fromEffect(device.showing()), device.visible),
+    ),
+    ([state, shown]) => shown && (state.connection === "Unreachable" || state.connection === "Offline"),
+  ))
+  const ticks = Stream.switchMap(needPoll, (active) => active
+    ? Stream.merge(
+      Stream.as(Stream.filter(device.visible, (shown) => shown), undefined),
+      Stream.as(Stream.take(Stream.fromSchedule(Schedule.exponential("5 seconds")), 6), undefined),
+    )
+    : Stream.empty)
+  try Stream.runForEach(ticks, effect () => {
+    const snap = desk.snapshot()
+    if (snap.agentHealthy === true || snap.retrying || snap.probingAfterSignIn) return
+    const outcome = try desk.checkAgent()
+    if (outcome === "Connected") desk.finishRetry(outcome)
+  })
+}, "auto reconnecting resident agent")
+
+// spec/app/startup/access.md, "A connection error or a sign-in needing attention that arrives after a quiet finish, before the sign-in has settled, shows \"All set\" saying so"
+const troubling = started(effect {
+  const boot = try Startup.Machine
+  const access = try Access.Machine
+  const desk = try StartupDesk
+  try Stream.runForEach(Stream.zipLatest(boot.changes, access.changes), effect ([state, walk]) => {
+    const failed = (state.connection === "Unreachable" || state.connection === "Offline") && desk.snapshot().agentHealthy !== true
+    if (failed && Access.canTrouble(walk, "ConnectionFailed")) try ignore(contained(access.send({ type: "trouble", why: "ConnectionFailed" }, From.heir), "telling the walkthrough the connection failed"))
+  })
+}, "telling a quiet finish the connection failed")
+
+/** Startup core machines without Access.Machine (safe alongside existing `startupReview` in resident.vibe). */
+export const startupCore = together(
+  startupDesk,
+  bootMachine,
+  resuming,
+  probing,
+  autoReconnect,
+  troubling,
+  startupJournal,
+  startupRecovery,
+)

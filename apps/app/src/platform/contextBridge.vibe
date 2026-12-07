@@ -1,0 +1,749 @@
+// spec/app/platform/index.md, "Story: Reach the phone's native capabilities"
+import { ScreenDescription } from "@elizaos/agent"
+import type { View } from "../../gen/app__shell.ts"
+import { Schemas as ShellSchemas } from "../../gen/app__shell.effect.vibe"
+import { parseView } from "../surface.ts"
+import { registered } from "./device.vibe"
+
+/** Bounded foreground context snapshot published by a standalone Heir app to `HeirCore`. */
+export interface ForegroundContextSnapshot {
+  readonly view: View
+  readonly route: string
+  readonly snapshotJson: string
+  readonly sensitive: boolean
+  readonly leaseMs: number
+}
+
+/** Default lease duration for a foreground app context snapshot in milliseconds. */
+export const DEFAULT_CONTEXT_LEASE_MS = 120_000
+
+module bridge {
+  import { plugin as capacitorPlugin } from "./capacitor.ts"
+
+  /** Maximum byte budget enforced before publishing foreground context across Binder. */
+  export const MAX_CONTEXT_SNAPSHOT_BYTES = 32_768
+
+  /** Bounding rectangle reported to `HeirOverlayHost` for `TOUCHABLE_INSETS_REGION` passthrough. */
+  export interface TouchableRect {
+    readonly left: number
+    readonly top: number
+    readonly right: number
+    readonly bottom: number
+  }
+
+  /** Validated payload delivered by a signed `es.heir.phone.action.AGENT_OPEN` deep link. */
+  export interface HeirIntentDetail {
+    readonly uri: string
+    readonly claimId: string
+    readonly ticket: number
+    readonly nonce: string
+    readonly payloadJson: string
+  }
+
+  /** Result returned by a view intent handler before acknowledging `IHeirActionCallback`. */
+  export interface HeirIntentResult {
+    readonly switched: boolean
+    readonly result?: unknown
+    readonly errorCode?: string
+  }
+
+  /** Event detail dispatched when `HeirVoiceInteractionSession.onShow` presents the overlay. */
+  export interface OverlayShowDetail {
+    readonly entrySource?: string
+    readonly initialQuery?: string
+    readonly startVoice: boolean
+    readonly activeContext?: unknown
+    readonly stagedAttachment?: unknown
+  }
+
+  /** Event detail dispatched when a target thin app replies on `IHeirActionCallback`. */
+  export interface ActionResultEvent {
+    readonly claimId: string
+    readonly switched: boolean
+    readonly resultJson?: string
+    readonly errorCode?: string
+  }
+
+  /** Assist metadata captured by `HeirVoiceInteractionSession.onHandleAssist`. */
+  export interface AssistContextEvent {
+    readonly packageName?: string
+    readonly activityName?: string
+    readonly webUri?: string
+    readonly title?: string
+    readonly text?: string
+    readonly activeContextJson?: string
+  }
+
+  /** Parsed active foreground context snapshot from either a thin Heir app or Android Assist. */
+  export interface ActiveForegroundContext {
+    readonly packageName?: string
+    readonly view?: string
+    readonly route?: string
+    readonly sensitive: boolean
+    readonly snapshot?: Record<string, unknown>
+    readonly webUri?: string
+    readonly title?: string
+    readonly text?: string
+  }
+
+  interface HeirContextPlugin {
+    publish(options: {
+      readonly view: string
+      readonly route: string
+      readonly snapshot: string
+      readonly sensitive: boolean
+      readonly leaseMs: number
+    }): Promise<{ readonly published?: boolean }>
+    clear(options: { readonly view: string }): Promise<{ readonly cleared?: boolean }>
+    getActive(): Promise<{ readonly active?: unknown }>
+    replyAction(options: {
+      readonly claimId: string
+      readonly switched: boolean
+      readonly result: string
+      readonly errorCode: string
+    }): Promise<{ readonly delivered?: boolean }>
+  }
+
+  export type NativeScreenAction =
+    | { readonly lease: string; readonly role: "button"; readonly label: string }
+    | { readonly lease: string; readonly role: "field"; readonly label: string; readonly value: string }
+
+  interface HeirOverlayHostPlugin {
+    getNativeScreen(options: Record<string, never>): Promise<unknown>
+    performNativeScreenAction(options: NativeScreenAction): Promise<unknown>
+    setTouchableRegions(options: {
+      readonly rects: ReadonlyArray<TouchableRect>
+      readonly density: number
+    }): Promise<void>
+    setFocusable(options: { readonly focusable: boolean }): Promise<void>
+    dismiss(): Promise<void>
+    openAppIntent(options: {
+      readonly uri: string
+      readonly claimId?: string
+      readonly payloadJson?: string
+    }): Promise<{ readonly opened: boolean }>
+    addListener(
+      eventName: "assistContext",
+      listener: (event: AssistContextEvent) => void,
+    ): Promise<{ remove(): Promise<void> }>
+  }
+
+  interface HeirDeviceBridgePlugin {
+    finishTask?(): Promise<void | { readonly finished: boolean }>
+    openHeirOverlay?(options: {
+      readonly entrySource: string
+      readonly initialQuery?: string
+      readonly startVoice: boolean
+    }): Promise<{ readonly opened?: boolean }>
+    launchSiblingApp?(options: {
+      readonly targetPackage: string
+      readonly uri?: string
+      readonly extrasJson?: string
+    }): Promise<{ readonly launched?: boolean }>
+    showFront?(options: { readonly view?: string }): Promise<void>
+    frontDrawn?(options: { readonly ticket: number }): Promise<void>
+    currentFront?(): Promise<unknown>
+    addListener?(event: "frontChanged", heard: (change: unknown) => void): Promise<{ remove(): Promise<void> }>
+  }
+
+  let contextCache: HeirContextPlugin | undefined
+  let overlayCache: HeirOverlayHostPlugin | undefined
+  let deviceCache: HeirDeviceBridgePlugin | undefined
+
+  /** Capacitor proxy for `HeirContext`. @throws {never} */
+  export function contextPlugin(): HeirContextPlugin {
+    return (contextCache ??= capacitorPlugin<HeirContextPlugin>("HeirContext"))
+  }
+
+  /** Capacitor proxy for `HeirOverlayHost`. @throws {never} */
+  export function overlayPlugin(): HeirOverlayHostPlugin {
+    return (overlayCache ??= capacitorPlugin<HeirOverlayHostPlugin>("HeirOverlayHost"))
+  }
+
+  /** Capacitor proxy for `HeirDevice` suite navigation and task controls. @throws {never} */
+  export function deviceBridgePlugin(): HeirDeviceBridgePlugin {
+    return (deviceCache ??= capacitorPlugin<HeirDeviceBridgePlugin>("HeirDevice"))
+  }
+
+  /** Current document title, falling back to `fallback` when blank. @throws {never} */
+  export function pageTitle(fallback: string): string {
+    return typeof document !== "undefined" && document.title.length > 0 ? document.title : fallback
+  }
+
+  /** Current location pathname, falling back to `"/"`. @throws {never} */
+  export function pagePath(): string {
+    return typeof location !== "undefined" && location.pathname.length > 0 ? location.pathname : "/"
+  }
+
+  /** Truncate a JSON snapshot string to fit within `MAX_CONTEXT_SNAPSHOT_BYTES`. @throws {never} */
+  export function boundSnapshotJson(raw: string): string {
+    const encoder = new TextEncoder()
+    if (encoder.encode(raw).length <= MAX_CONTEXT_SNAPSHOT_BYTES) return raw
+    return JSON.stringify({ truncated: true, preview: raw.slice(0, 4096) })
+  }
+
+  /** Validate an untrusted `heir-intent` CustomEvent detail payload. @throws {never} */
+  export function parseIntentDetail(raw: unknown): HeirIntentDetail | undefined {
+    if (typeof raw !== "object" || raw === null) return undefined
+    const record = raw as Record<string, unknown>
+    const uri = typeof record.uri === "string" ? record.uri : ""
+    if (uri.length === 0) return undefined
+    const claimId = typeof record.claimId === "string" ? record.claimId : ""
+    const ticket = typeof record.ticket === "number" && Number.isSafeInteger(record.ticket) ? record.ticket : 0
+    const nonce = typeof record.nonce === "string" ? record.nonce : ""
+    const payloadJson = typeof record.payloadJson === "string"
+      ? record.payloadJson
+      : (typeof record.payload === "string" ? record.payload : "{}")
+    return { uri, claimId, ticket, nonce, payloadJson }
+  }
+
+  /** Parse an untrusted `heir-overlay-show` event detail payload. @throws {never} */
+  export function parseOverlayShowDetail(raw: unknown): OverlayShowDetail {
+    if (typeof raw !== "object" || raw === null) return { startVoice: false }
+    const record = raw as Record<string, unknown>
+    const entrySource = typeof record.entrySource === "string" && record.entrySource.length > 0 ? record.entrySource : undefined
+    const initialQuery = typeof record.initialQuery === "string" && record.initialQuery.length > 0 ? record.initialQuery : undefined
+    const startVoice = record.startVoice === true
+    return {
+      ...(entrySource === undefined ? {} : { entrySource }),
+      ...(initialQuery === undefined ? {} : { initialQuery }),
+      startVoice,
+      ...(record.activeContext === undefined ? {} : { activeContext: record.activeContext }),
+      ...(record.stagedAttachment === undefined ? {} : { stagedAttachment: record.stagedAttachment }),
+    }
+  }
+
+  /** Parse an untrusted `heir-action-result` event detail payload. @throws {never} */
+  export function parseActionResultEvent(raw: unknown): ActionResultEvent | undefined {
+    if (typeof raw !== "object" || raw === null) return undefined
+    const record = raw as Record<string, unknown>
+    const claimId = typeof record.claimId === "string" ? record.claimId : ""
+    if (claimId.length === 0) return undefined
+    const resultJson = typeof record.resultJson === "string" ? record.resultJson : undefined
+    const errorCode = typeof record.errorCode === "string" && record.errorCode.length > 0 ? record.errorCode : undefined
+    return {
+      claimId,
+      switched: record.switched === true,
+      ...(resultJson === undefined ? {} : { resultJson }),
+      ...(errorCode === undefined ? {} : { errorCode }),
+    }
+  }
+
+  /** Parse an untrusted active foreground context object or JSON string from `HeirContext` or Android Assist. @throws {never} */
+  export function parseActiveForegroundContext(raw: unknown): ActiveForegroundContext | undefined {
+    let parsed: unknown = raw
+    if (typeof parsed === "string") {
+      if (parsed.trim().length === 0) return undefined
+      try {
+        parsed = JSON.parse(parsed) as unknown
+      } catch {
+        return undefined
+      }
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined
+    const record = parsed as Record<string, unknown>
+    const nested = typeof record.activeContextJson === "string" ? parseActiveForegroundContext(record.activeContextJson) : undefined
+    const packageName = typeof record.packageName === "string" && record.packageName.length > 0 ? record.packageName : nested?.packageName
+    const view = typeof record.view === "string" && record.view.length > 0 ? record.view : nested?.view
+    const route = typeof record.route === "string" && record.route.length > 0 ? record.route : nested?.route
+    const webUri = typeof record.webUri === "string" && record.webUri.length > 0 ? record.webUri : nested?.webUri
+    const title = typeof record.title === "string" && record.title.length > 0 ? record.title : nested?.title
+    const text = typeof record.text === "string" && record.text.length > 0 ? record.text : nested?.text
+    const snapshot = typeof record.snapshot === "object" && record.snapshot !== null && !Array.isArray(record.snapshot)
+      ? (record.snapshot as Record<string, unknown>)
+      : nested?.snapshot
+    const sensitive = record.sensitive === true || nested?.sensitive === true
+    if (packageName === undefined && view === undefined && webUri === undefined && title === undefined && snapshot === undefined) {
+      return undefined
+    }
+    return {
+      ...(packageName === undefined ? {} : { packageName }),
+      ...(view === undefined ? {} : { view }),
+      ...(route === undefined ? {} : { route }),
+      sensitive,
+      ...(snapshot === undefined ? {} : { snapshot }),
+      ...(webUri === undefined ? {} : { webUri }),
+      ...(title === undefined ? {} : { title }),
+      ...(text === undefined ? {} : { text }),
+    }
+  }
+
+  /** Wait for one matching `heir-action-result` window event. @throws {never} */
+  export function listenActionResult(
+    claimId: string,
+    onResult: (event: ActionResultEvent) => void,
+  ): () => void {
+    if (typeof window === "undefined") return () => {}
+    const listener = (event: Event) => {
+      const parsed = parseActionResultEvent((event as CustomEvent<unknown>).detail)
+      if (parsed !== undefined && parsed.claimId === claimId) onResult(parsed)
+    }
+    window.addEventListener("heir-action-result", listener)
+    return () => { window.removeEventListener("heir-action-result", listener) }
+  }
+
+  /** Subscribe to overlay show, hide, and assist-context window events. @throws {never} */
+  export function attachOverlayEvents(handlers: {
+    readonly onShow?: (detail: OverlayShowDetail) => void
+    readonly onHide?: () => void
+    readonly onAssistContext?: (detail: AssistContextEvent) => void
+  }): () => void {
+    if (typeof window === "undefined") return () => {}
+    const onShow = (event: Event) => {
+      handlers.onShow?.(parseOverlayShowDetail((event as CustomEvent<unknown>).detail))
+    }
+    const onHide = () => {
+      handlers.onHide?.()
+    }
+    const onAssist = (event: Event) => {
+      const raw = (event as CustomEvent<unknown>).detail
+      if (typeof raw === "object" && raw !== null) handlers.onAssistContext?.(raw as AssistContextEvent)
+    }
+    window.addEventListener("heir-overlay-show", onShow)
+    window.addEventListener("heir-overlay-hide", onHide)
+    window.addEventListener("heir-assist-context", onAssist)
+    return () => {
+      window.removeEventListener("heir-overlay-show", onShow)
+      window.removeEventListener("heir-overlay-hide", onHide)
+      window.removeEventListener("heir-assist-context", onAssist)
+    }
+  }
+
+  const INTERACTIVE_SELECTOR = [
+    "[data-heir-detent]",
+    "[data-heir-top-alerts] > *",
+    "[data-heir-toast]",
+    "[role='dialog']",
+    "[role='alertdialog']",
+  ].join(", ")
+
+  /** Measure interactive regions and focusability for the system-wide overlay surface. @throws {never} */
+  export function attachOverlayObservers(
+    root: HTMLElement,
+    onRegions: (rects: ReadonlyArray<TouchableRect>, density: number) => void,
+    onFocusable: (focusable: boolean) => void,
+  ): () => void {
+    const win = root.ownerDocument.defaultView
+    let lastRegionsKey = ""
+    let lastFocusable: boolean | undefined
+    const measure = () => {
+      const nodes = root.querySelectorAll<HTMLElement>(INTERACTIVE_SELECTOR)
+      const rects: TouchableRect[] = []
+      for (const node of nodes) {
+        if (node.hidden) continue
+        const style = win?.getComputedStyle(node)
+        if (style?.display === "none" || style?.visibility === "hidden") continue
+        const box = node.getBoundingClientRect()
+        if (box.width <= 0 || box.height <= 0) continue
+        rects.push({
+          left: Math.max(0, Math.floor(box.left)),
+          top: Math.max(0, Math.floor(box.top)),
+          right: Math.ceil(box.right),
+          bottom: Math.ceil(box.bottom),
+        })
+      }
+      const density = win?.devicePixelRatio && Number.isFinite(win.devicePixelRatio) ? win.devicePixelRatio : 1
+      const regionsKey = `${density}|${rects.map((r) => `${r.left},${r.top},${r.right},${r.bottom}`).join(";")}`
+      if (regionsKey !== lastRegionsKey) {
+        lastRegionsKey = regionsKey
+        onRegions(rects, density)
+      }
+      const detentNode = root.querySelector<HTMLElement>("[data-heir-detent]")
+      const detent = detentNode?.dataset.heirDetent
+      const hasTyping = detentNode?.hasAttribute("data-heir-typing") === true
+      const hasDialog = root.querySelector("[role='dialog'], [role='alertdialog']") !== null
+      const focusable = hasDialog || hasTyping || detent === "typing" || detent === "sheet" || detent === "full"
+      if (focusable !== lastFocusable) {
+        lastFocusable = focusable
+        onFocusable(focusable)
+      }
+    }
+    const sizes = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure)
+    const mutations = typeof MutationObserver === "undefined" ? undefined : new MutationObserver(measure)
+    sizes?.observe(root)
+    mutations?.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "data-heir-detent", "data-heir-typing", "style", "class"] })
+    win?.addEventListener("resize", measure)
+    measure()
+    return () => {
+      sizes?.disconnect()
+      mutations?.disconnect()
+      win?.removeEventListener("resize", measure)
+    }
+  }
+
+  /** Consume a handoff held during startup, then listen for `heir-intent` and visibility changes. @throws {never} */
+  export function attachAppListeners(
+    onVisibility: (visible: boolean) => void,
+    onIntent: (detail: HeirIntentDetail) => void,
+  ): () => void {
+    const host = window as Window & { __heirPendingAppIntent?: unknown }
+    const handleVisibility = () => {
+      onVisibility(document.visibilityState === "visible")
+    }
+    const takeIntent = (raw: unknown) => {
+      if (host.__heirPendingAppIntent === raw) delete host.__heirPendingAppIntent
+      const detail = parseIntentDetail(raw)
+      if (detail !== undefined) onIntent(detail)
+    }
+    const handleIntent = (event: Event) => takeIntent((event as CustomEvent<unknown>).detail)
+    document.addEventListener("visibilitychange", handleVisibility)
+    window.addEventListener("heir-intent", handleIntent)
+    if (host.__heirPendingAppIntent !== undefined) takeIntent(host.__heirPendingAppIntent)
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility)
+      window.removeEventListener("heir-intent", handleIntent)
+    }
+  }
+
+  interface HeirOverlayNativeBridge {
+    setTouchableRegions(rectsJson: string, density: number): void
+    setFocusable(focusable: boolean): void
+    dismiss(): void
+    openAppIntent(uri: string, claimId: string, payloadJson: string): boolean
+  }
+
+  /** Native JS interface injected inside `HeirVoiceInteractionSession`'s warm WebView, if present. @throws {never} */
+  export function nativeOverlayBridge(): HeirOverlayNativeBridge | undefined {
+    const candidate = (globalThis as { readonly HeirOverlayNative?: HeirOverlayNativeBridge }).HeirOverlayNative
+    return candidate !== undefined && typeof candidate.setTouchableRegions === "function" ? candidate : undefined
+  }
+
+  /** Dispatch native assist context captured by `HeirVoiceInteractionSession` onto `window`. @throws {never} */
+  export function emitAssistContext(detail: AssistContextEvent): void {
+    window.dispatchEvent(new CustomEvent("heir-assist-context", { detail }))
+  }
+}
+import {
+  MAX_CONTEXT_SNAPSHOT_BYTES,
+  type ActionResultEvent,
+  type ActiveForegroundContext,
+  type HeirIntentDetail,
+  type HeirIntentResult,
+  type AssistContextEvent,
+  type NativeScreenAction,
+  type OverlayShowDetail,
+  type TouchableRect,
+  attachAppListeners,
+  attachOverlayEvents,
+  attachOverlayObservers,
+  boundSnapshotJson,
+  contextPlugin,
+  deviceBridgePlugin,
+  emitAssistContext,
+  listenActionResult,
+  nativeOverlayBridge,
+  overlayPlugin,
+  pagePath,
+  pageTitle,
+  parseActiveForegroundContext,
+  parseOverlayShowDetail,
+} from bridge
+export { MAX_CONTEXT_SNAPSHOT_BYTES, attachOverlayEvents, parseActiveForegroundContext, parseOverlayShowDetail }
+export type { ActionResultEvent, ActiveForegroundContext, HeirIntentDetail, HeirIntentResult, AssistContextEvent, NativeScreenAction, OverlayShowDetail, TouchableRect }
+
+const contextName = "HeirContext"
+const overlayName = "HeirOverlayHost"
+
+// spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+const NativeScreen = Schema.Struct({
+  view: Schema.String,
+  layer: Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,79}$/u)),
+  revision: Schema.Int,
+  lease: Schema.String.check(Schema.isPattern(/^[a-f0-9-]{36}$/u)),
+  controls: ScreenDescription.fields.controls,
+  text: Schema.optionalKey(ScreenDescription.fields.text),
+  actionable: Schema.optionalKey(Schema.Array(Schema.Int)),
+  reviewable: Schema.optionalKey(Schema.Array(Schema.Int)),
+  requiresOwnerReview: Schema.optionalKey(Schema.Array(Schema.Int)),
+})
+const NativeScreenReply = Schema.decodeUnknownOption(Schema.Struct({ screen: NativeScreen }))
+const NativeScreenActionReply = Schema.decodeUnknownOption(Schema.Struct({ applied: Schema.Boolean }))
+
+export type NativeScreenOffer = typeof NativeScreen.Type
+
+/** Reads the active Android Assistant's app-owned control offer, keeping the lease on this phone. */
+export effect function getNativeScreen(): (NativeScreenOffer | undefined)!! {
+  if (!registered(overlayName)) return undefined
+  const response = tryPromise(() => overlayPlugin().getNativeScreen({})) catch () => undefined
+  const offered = NativeScreenReply(response)
+  if (Option.isNone(offered)) return undefined
+  const screen = offered.value.screen
+  return screen.revision > 0 && parseView(screen.view)?.toLowerCase() === screen.view
+    && screen.layer.startsWith(`${screen.view}-`) && screen.controls.length > 0
+    && [...screen.actionable ?? [], ...screen.reviewable ?? [], ...screen.requiresOwnerReview ?? []]
+      .every((index) => index >= 0 && index < screen.controls.length)
+    ? screen : undefined
+}
+
+/** Asks the Android Assistant to run one control, leaving an unconfirmed result unknown. */
+export effect function performNativeScreenAction(action: NativeScreenAction): (boolean | undefined)!! {
+  if (!registered(overlayName)) return false
+  const response = tryPromise(() => overlayPlugin().performNativeScreenAction(action)) catch () => undefined
+  const receipt = NativeScreenActionReply(response)
+  return Option.isSome(receipt) ? receipt.value.applied : undefined
+}
+const deviceName = "HeirDevice"
+
+/** Publish a bounded foreground context snapshot to `HeirCore` when `HeirContext` is registered. */
+export effect function publishForegroundContext(snapshot: ForegroundContextSnapshot): boolean!! {
+  if (!registered(contextName)) return false
+  return effect {
+    const reply = try tryPromise(() => contextPlugin().publish({
+      view: snapshot.view,
+      route: snapshot.route,
+      snapshot: boundSnapshotJson(snapshot.snapshotJson),
+      sensitive: snapshot.sensitive,
+      leaseMs: Math.max(1000, snapshot.leaseMs),
+    }))
+    return reply.published !== false
+  } catch () => false
+}
+
+/** Clear the active foreground context snapshot for `view` when `HeirContext` is registered. */
+export effect function clearForegroundContext(view: View): void!! {
+  if (!registered(contextName)) return
+  try ignore(tryPromise(() => contextPlugin().clear({ view })))
+}
+
+/** Read the currently active foreground context JSON from `HeirCore` for the Ask Arthur overlay. */
+export effect function getActiveForegroundContext(): Option.Option<string>!! {
+  if (!registered(contextName)) return Option.none()
+  const reply = tryPromise(() => contextPlugin().getActive()) catch () => undefined
+  const active = reply?.active
+  if (active === null || active === undefined) return Option.none()
+  if (typeof active === "string") return active.length > 0 ? Option.some(active) : Option.none()
+  return Option.some(JSON.stringify(active))
+}
+
+/** Reply to a signed `AGENT_OPEN` action callback via `HeirContext`. */
+export effect function replyHeirAction(
+  claimId: string,
+  switched: boolean,
+  resultJson: string,
+  errorCode = "",
+): boolean!! {
+  if (!registered(contextName) || claimId.length === 0) return false
+  return effect {
+    const reply = try tryPromise(() => contextPlugin().replyAction({ claimId, switched, result: resultJson, errorCode }))
+    return reply.delivered !== false
+  } catch () => false
+}
+
+/** Dismiss the system-wide Ask Arthur overlay window when `HeirOverlayHost` or the native overlay bridge is active. */
+export effect function dismissOverlayHost(): void!! {
+  if (registered(overlayName)) {
+    try ignore(tryPromise(() => overlayPlugin().dismiss()))
+    return
+  }
+  const nativeBridge = nativeOverlayBridge()
+  if (nativeBridge !== undefined) try sync(() => { nativeBridge.dismiss() })
+}
+
+/** Open a target Heir app via a signed `AGENT_OPEN` intent from the Ask Arthur overlay. */
+export effect function openAppViaOverlay(uri: string, claimId?: string, payloadJson?: string): boolean!! {
+  if (registered(overlayName)) {
+    const reply = tryPromise(() => overlayPlugin().openAppIntent({ uri, claimId, payloadJson })) catch () => undefined
+    return reply?.opened === true
+  }
+  const nativeBridge = nativeOverlayBridge()
+  if (nativeBridge === undefined) return false
+  return try sync(() => nativeBridge.openAppIntent(uri, claimId ?? "", payloadJson ?? ""))
+}
+
+/** Open a target Heir app via `AGENT_OPEN` and await its `IHeirActionCallback` receipt when `claimId` is given. */
+export effect function openAppViaOverlayAndWait(
+  uri: string,
+  claimId: string,
+  payloadJson?: string,
+  timeoutMs = 4000,
+): { readonly opened: boolean; readonly switched: boolean; readonly resultJson?: string; readonly errorCode?: string }!! {
+  if (claimId.length === 0) {
+    const opened = try openAppViaOverlay(uri, undefined, payloadJson)
+    return { opened, switched: opened }
+  }
+  const settled = try Deferred.make<ActionResultEvent>()
+  const stop = listenActionResult(claimId, (event) => {
+    Deferred.doneUnsafe(settled, Exit.succeed(event))
+  })
+  return try ensuring(effect {
+    const opened = try openAppViaOverlay(uri, claimId, payloadJson)
+    if (!opened) return { opened: false, switched: false }
+    const receipt = try Effect.timeoutOption(Deferred.await(settled), timeoutMs)
+    if (Option.isNone(receipt)) return { opened: true, switched: true }
+    return {
+      opened: true,
+      switched: receipt.value.switched,
+      ...(receipt.value.resultJson === undefined ? {} : { resultJson: receipt.value.resultJson }),
+      ...(receipt.value.errorCode === undefined ? {} : { errorCode: receipt.value.errorCode }),
+    }
+  }, sync(stop))
+}
+
+/** Open the system-wide Ask Arthur overlay from any standalone Heir app surface. */
+export effect function openHeirOverlay(entrySource: string, initialQuery?: string, startVoice = false): boolean!! {
+  if (!registered(deviceName)) return false
+  const open = deviceBridgePlugin().openHeirOverlay
+  if (typeof open !== "function") return false
+  const reply = tryPromise(() => open({
+    entrySource,
+    ...(initialQuery === undefined || initialQuery.length === 0 ? {} : { initialQuery }),
+    startVoice,
+  })) catch () => undefined
+  return reply?.opened === true
+}
+
+/** Launch an allowlisted sibling thin Heir app by view name or package name. */
+export effect function launchSiblingApp(target: string, uri?: string, extrasJson?: string): boolean!! {
+  if (!registered(deviceName) || target.length === 0) return false
+  const launch = deviceBridgePlugin().launchSiblingApp
+  if (typeof launch !== "function") return false
+  const reply = tryPromise(() => launch({
+    targetPackage: target,
+    ...(uri === undefined || uri.length === 0 ? {} : { uri }),
+    ...(extrasJson === undefined || extrasJson.length === 0 ? {} : { extrasJson }),
+  })) catch () => undefined
+  return reply?.launched === true
+}
+
+/** What the window in front holds, an app or Home, under the ticket that the page's drawing of it answers. */
+export interface Front {
+  readonly view: View | undefined
+  readonly ticket: number
+}
+
+const FrontChange = Schema.Struct({ ticket: Schema.Number, view: Schema.optional(ShellSchemas.View) })
+
+function frontOf(raw: unknown): Front | undefined {
+  const change = Option.getOrUndefined(Schema.decodeUnknownOption(FrontChange)(raw))
+  return change === undefined ? undefined : { view: change.view, ticket: change.ticket }
+}
+
+/** Ask for the window of `view`, or Home's for none: the page is told to draw it, then that window takes the page. */
+export effect function showFront(view: View | undefined): void!! {
+  if (!registered(deviceName)) return
+  const show = deviceBridgePlugin().showFront
+  if (typeof show === "function") try ignore(tryPromise(() => show(view === undefined ? {} : { view })))
+}
+
+/** The page has drawn the front its ticket named. */
+export effect function frontDrawn(ticket: number): void!! {
+  if (!registered(deviceName)) return
+  const drawn = deviceBridgePlugin().frontDrawn
+  if (typeof drawn === "function") try ignore(tryPromise(() => drawn({ ticket })))
+}
+
+/** The front the page is in now, for a page that starts after its window already took it. */
+export effect function currentFront(): (Front | undefined)!! {
+  if (!registered(deviceName)) return undefined
+  const current = deviceBridgePlugin().currentFront
+  if (typeof current !== "function") return undefined
+  return frontOf(tryPromise(() => current()) catch () => undefined)
+}
+
+/** Each front a window takes the page for, whoever brought that window forward. */
+export function fronts(): Stream.Stream<Front> {
+  if (!registered(deviceName)) return Stream.empty
+  return Stream.callback<Front>((queue) => Effect.asVoid(acquireRelease(
+    Effect.option(tryPromise(() => deviceBridgePlugin().addListener?.("frontChanged", (raw) => {
+      const told = frontOf(raw)
+      if (told !== undefined) Queue.offerUnsafe(queue, told)
+    }) ?? Promise.reject(new Error("no front changes")))),
+    (handle) => Option.isSome(handle) ? ignore(tryPromise(() => handle.value.remove())) : Effect.void,
+  )))
+}
+
+/** Wire overlay touchable regions, IME focusability, and assist-context forwarding for an overlay root element. */
+export function watchOverlaySurface(root: HTMLElement): () => void {
+  const hostPresent = registered(overlayName)
+  const nativeBridge = nativeOverlayBridge()
+  const stopObservers = attachOverlayObservers(
+    root,
+    (rects, density) => {
+      if (hostPresent) void overlayPlugin().setTouchableRegions({ rects, density }).catch(() => undefined)
+      else if (nativeBridge !== undefined) nativeBridge.setTouchableRegions(JSON.stringify(rects), density)
+    },
+    (focusable) => {
+      if (hostPresent) void overlayPlugin().setFocusable({ focusable }).catch(() => undefined)
+      else if (nativeBridge !== undefined) nativeBridge.setFocusable(focusable)
+    },
+  )
+  let active = true
+  let assistHandle: { remove(): Promise<void> } | undefined
+  if (hostPresent) {
+    void overlayPlugin().addListener("assistContext", (detail) => {
+      if (active) emitAssistContext(detail)
+    }).then((attached) => {
+      if (!active) void attached.remove()
+      else assistHandle = attached
+    }, () => undefined)
+  }
+  return () => {
+    active = false
+    stopObservers()
+    if (assistHandle !== undefined) void assistHandle.remove()
+  }
+}
+
+/** Wire foreground context publishing and signed `heir-intent` reception for a standalone app view. */
+export function watchAppSurface(
+  view: View,
+  onIntent: (detail: HeirIntentDetail) => Promise<HeirIntentResult | void> | HeirIntentResult | void,
+): () => void {
+  const present = registered(contextName)
+  const publish = () => {
+    if (!present) return
+    const snapshotJson = JSON.stringify({ view, title: pageTitle(view) })
+    void contextPlugin().publish({
+      view,
+      route: pagePath(),
+      snapshot: boundSnapshotJson(snapshotJson),
+      sensitive: false,
+      leaseMs: DEFAULT_CONTEXT_LEASE_MS,
+    }).catch(() => undefined)
+  }
+  const clear = () => {
+    if (!present) return
+    void contextPlugin().clear({ view }).catch(() => undefined)
+  }
+  publish()
+  const stopListeners = attachAppListeners((visible) => {
+    if (visible) publish()
+    else clear()
+  }, (detail) => {
+    void Promise.resolve()
+      .then(() => onIntent(detail))
+      .then((outcome) => {
+        if (!present || detail.claimId.length === 0) return
+        const switched = outcome !== undefined ? outcome.switched : true
+        const resultPayload = outcome?.result ?? { view, uri: detail.uri }
+        const errorCode = outcome?.errorCode ?? ""
+        return contextPlugin().replyAction({
+          claimId: detail.claimId,
+          switched,
+          result: JSON.stringify(resultPayload),
+          errorCode,
+        })
+      }, () => {
+        if (!present || detail.claimId.length === 0) return
+        return contextPlugin().replyAction({
+          claimId: detail.claimId,
+          switched: false,
+          result: JSON.stringify({ view, uri: detail.uri }),
+          errorCode: "IntentFailed",
+        })
+      })
+      .catch(() => undefined)
+  })
+  return () => {
+    stopListeners()
+    clear()
+  }
+}
+
+/** Ask Android to close the standalone task while its root view is still current. */
+export async function finishAppTask(): Promise<boolean> {
+  if (!registered(deviceName)) return false
+  const task = deviceBridgePlugin().finishTask
+  if (typeof task !== "function") return false
+  return task().then((result) => result?.finished !== false, () => false)
+}

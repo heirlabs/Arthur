@@ -1,0 +1,31 @@
+diff --git a/core/board_config.mk b/core/board_config.mk
+--- a/core/board_config.mk
++++ b/core/board_config.mk
+@@ -276,6 +276,27 @@
+ endif
+ $(call dump-phase-end, build/make/core/board_config.mk)
+
++# Heir's admitted listener is a system_ext app on this product only.
++ifeq ($(TARGET_PRODUCT):$(TARGET_DEVICE),heir_stallion_phone:stallion)
++  heir_sense_policy_dir := vendor/heiros/listener/sepolicy
++  heir_sense_apk := $(wildcard vendor/heiros/listener/HeirSense.apk)
++  ifneq ($(strip $(heir_sense_apk) $(wildcard $(heir_sense_policy_dir))),)
++    heir_sense_policy_files := $(sort $(filter-out $(heir_sense_policy_dir)/. $(heir_sense_policy_dir)/..,$(wildcard $(heir_sense_policy_dir)/* $(heir_sense_policy_dir)/.*)))
++    heir_sense_policy_expected := $(addprefix $(heir_sense_policy_dir)/,heir_sense_app.te mac_permissions.xml seapp_contexts)
++    ifeq ($(heir_sense_apk),)
++      $(error Heir Sense SELinux policy requires the admitted HeirSense APK)
++    endif
++    ifneq ($(heir_sense_policy_files),$(heir_sense_policy_expected))
++      $(error Heir Sense requires the complete staged SELinux policy)
++    endif
++    SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += $(heir_sense_policy_dir)
++  endif
++  heir_sense_policy_dir :=
++  heir_sense_apk :=
++  heir_sense_policy_files :=
++  heir_sense_policy_expected :=
++endif
++
+ ifneq (,$(and $(TARGET_ARCH),$(TARGET_ARCH_SUITE)))
+   $(error $(board_config_mk) erroneously sets both TARGET_ARCH and TARGET_ARCH_SUITE)
+ endif

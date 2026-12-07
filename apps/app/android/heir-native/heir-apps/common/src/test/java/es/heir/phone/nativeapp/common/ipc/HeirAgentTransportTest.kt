@@ -1,0 +1,332 @@
+package es.heir.phone.nativeapp.common.ipc
+
+import es.heir.phone.nativeapp.common.ui.computeMonogramInitials
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HeirAgentTransportTest {
+
+    private class FakeBinderProbe(
+        private val bindSucceeds: Boolean,
+        private val statusJson: String? = null,
+        private val handler: ((BrokerRequestFrame) -> BrokerResponseFrame?)? = null,
+    ) : BinderBrokerProbe {
+        var unbindCalls = 0
+        val capturedRequests = mutableListOf<BrokerRequestFrame>()
+        private var disconnectCallback: (() -> Unit)? = null
+
+        override val isConnected: Boolean
+            get() = bindSucceeds
+
+        override fun tryBind(onConnected: (statusJson: String?) -> Unit, onDisconnected: () -> Unit): Boolean {
+            disconnectCallback = onDisconnected
+            if (bindSucceeds) {
+                onConnected(statusJson)
+            }
+            return bindSucceeds
+        }
+
+        override fun unbind() {
+            unbindCalls += 1
+        }
+
+        override suspend fun request(frame: BrokerRequestFrame, timeoutMs: Long): BrokerResponseFrame? {
+            capturedRequests += frame
+            return handler?.invoke(frame)
+        }
+
+        fun simulateDisconnect() {
+            disconnectCallback?.invoke()
+        }
+    }
+
+    @Test
+    fun fallsBackToLocalRuntimeWhenBinderServiceUnavailable() = runTest {
+        val probe = FakeBinderProbe(bindSucceeds = false)
+        val transport = ResilientHeirAgentTransport(probe)
+
+        transport.connect()
+        assertEquals(TransportMode.LOCAL_FALLBACK, transport.connectionState.value.mode)
+        assertEquals(HeirBinderContract.DEFAULT_LOCAL_MODEL, transport.connectionState.value.modelLabel)
+
+        val reply = transport.sendAssistantPrompt("Move my 3pm design sync with Maya to 4:30")
+        assertFalse(AntiSlopGuard.containsCannedAck(reply.text))
+        assertEquals(1, reply.receipts.size)
+        assertEquals(ToolReceiptCategory.CALENDAR, reply.receipts.first().category)
+        assertTrue(reply.receipts.first().verified)
+    }
+
+    @Test
+    fun binderLiveDispatchesRealChatControlNotificationsAndNotesRequests() = runTest {
+        val probe = FakeBinderProbe(
+            bindSucceeds = true,
+            statusJson = """{"ready":true,"localModel":"Gemma 4 E2B (Q4)"}""",
+            handler = { frame ->
+                when (frame.path) {
+                    HeirBinderContract.PATH_CHAT -> BrokerResponseFrame(
+                        callId = frame.callId,
+                        status = 200,
+                        bodyJson = """{"reply":"Moved sync to 4:30 PM on system calendar.","toolTitle":"Calendar · Event moved","toolSummary":"Design Sync -> 4:30 PM","executionTier":"AppFunctions"}""",
+                    )
+                    HeirBinderContract.PATH_CONTROL_STATE -> BrokerResponseFrame(
+                        callId = frame.callId,
+                        status = 200,
+                        bodyJson = """{"mode":"VirtualDisplay ready"}""",
+                    )
+                    HeirBinderContract.PATH_NOTIFICATIONS_STATUS -> BrokerResponseFrame(
+                        callId = frame.callId,
+                        status = 200,
+                        bodyJson = """{"status":"Zero-GMS local summarizer active"}""",
+                    )
+                    HeirBinderContract.PATH_NOTES_ASK -> BrokerResponseFrame(
+                        callId = frame.callId,
+                        status = 200,
+                        bodyJson = """{"summary":"2 packing items left before boarding.","actionItems":["Pack 65W charger","Charge earbuds"]}""",
+                    )
+                    else -> null
+                }
+            },
+        )
+        val transport = ResilientHeirAgentTransport(probe)
+        transport.connect()
+        assertEquals(TransportMode.BINDER_LIVE, transport.connectionState.value.mode)
+        assertEquals("Gemma 4 E2B (Q4)", transport.connectionState.value.modelLabel)
+
+        transport.refreshRuntimeStatus()
+        assertEquals("VirtualDisplay ready", transport.connectionState.value.controlBridgeStatus)
+        assertEquals("Zero-GMS local summarizer active", transport.connectionState.value.notificationsStatus)
+
+        val chatReply = transport.sendAssistantPrompt("Move design sync", threadId = "thread-today")
+        assertEquals("Moved sync to 4:30 PM on system calendar.", chatReply.text)
+        assertEquals(1, chatReply.receipts.size)
+        assertEquals(ToolReceiptCategory.CALENDAR, chatReply.receipts.first().category)
+        assertTrue(probe.capturedRequests.any { it.method == "POST" && it.path == HeirBinderContract.PATH_CHAT && it.bodyJson!!.contains("thread-today") })
+
+        val noteAnalysis = transport.analyzeNote("Packing", "", listOf("65W charger", "Earbuds"))
+        assertEquals("2 packing items left before boarding.", noteAnalysis.summary)
+        assertEquals(listOf("Pack 65W charger", "Charge earbuds"), noteAnalysis.actionItems)
+
+        probe.simulateDisconnect()
+        assertEquals(TransportMode.LOCAL_FALLBACK, transport.connectionState.value.mode)
+        transport.disconnect()
+        assertEquals(1, probe.unbindCalls)
+    }
+
+    @Test
+    fun binderRequestFallsBackGracefullyOnErrorOrCannedAck() = runTest {
+        val probe = FakeBinderProbe(
+            bindSucceeds = true,
+            statusJson = """{"model":"Gemma 4 E2B"}""",
+            handler = { frame ->
+                BrokerResponseFrame(
+                    callId = frame.callId,
+                    status = 200,
+                    bodyJson = """{"reply":"On it. Checking right now!"}""",
+                )
+            },
+        )
+        val transport = ResilientHeirAgentTransport(probe)
+        transport.connect()
+
+        val reply = transport.sendAssistantPrompt("Check my calendar")
+        assertFalse("Canned ack from remote must fall back to grounded reply", AntiSlopGuard.containsCannedAck(reply.text))
+        assertEquals(ToolReceiptCategory.CALENDAR, reply.receipts.first().category)
+    }
+
+    @Test
+    fun jsonCodecEscapesAndExtractsNestedStringsSafely() {
+        val body = BinderJsonCodec.buildChatRequestBody("Quote \"test\"\nLine 2", "t-1")
+        assertEquals("Quote \"test\"\nLine 2", BinderJsonCodec.extractStringField(body, "message"))
+        assertEquals("t-1", BinderJsonCodec.extractStringField(body, "threadId"))
+
+        val imageBody = BinderJsonCodec.buildChatRequestBody(
+            prompt = "What's in this screenshot?",
+            threadId = "t-2",
+            attachments = listOf("data:image/jpeg;base64,AQIDBA=="),
+            images = listOf(
+                ChatImageAttachment(
+                    dataUrl = "data:image/jpeg;base64,AQIDBA==",
+                    base64Data = "AQIDBA==",
+                    mimeType = "image/jpeg",
+                    name = "shot.jpg",
+                ),
+            ),
+        )
+        assertEquals(listOf("data:image/jpeg;base64,AQIDBA=="), BinderJsonCodec.extractStringArrayField(imageBody, "attachments"))
+        assertTrue(imageBody.contains("\"images\":[{\"data\":\"AQIDBA==\",\"mimeType\":\"image/jpeg\",\"name\":\"shot.jpg\"}]"))
+
+        val convBody = BinderJsonCodec.buildConversationMessageBody(
+            prompt = "Summarize this screen",
+            threadId = "t-2",
+            images = listOf(
+                ChatImageAttachment(
+                    dataUrl = "data:image/jpeg;base64,AQIDBA==",
+                    base64Data = "AQIDBA==",
+                    mimeType = "image/jpeg",
+                    name = "shot.jpg",
+                ),
+            ),
+        )
+        assertEquals("Summarize this screen", BinderJsonCodec.extractStringField(convBody, "text"))
+        assertTrue(convBody.contains("\"images\":[{\"data\":\"AQIDBA==\",\"mimeType\":\"image/jpeg\",\"name\":\"shot.jpg\"}]"))
+        assertEquals("conv-12", BinderJsonCodec.extractConversationId("""{"conversation":{"id":"conv-12"}}"""))
+
+        val largeBase64 = "B".repeat(80_000)
+        val largeDataUrl = "data:image/jpeg;base64,$largeBase64"
+        val largeConvBody = BinderJsonCodec.buildConversationMessageBody(
+            prompt = "Check large capture",
+            threadId = "t-large",
+            attachments = listOf(largeDataUrl),
+            images = listOf(
+                ChatImageAttachment(
+                    dataUrl = largeDataUrl,
+                    base64Data = largeBase64,
+                    mimeType = "image/jpeg",
+                    name = "large.jpg",
+                ),
+            ),
+        )
+        assertTrue(largeConvBody.contains("\"data\":\"$largeBase64\""))
+        val metadataSection = largeConvBody.substringAfter("\"metadata\":")
+        assertFalse(metadataSection.contains("data:"))
+        assertTrue(metadataSection.toByteArray(Charsets.UTF_8).size < HeirBinderContract.MAX_METADATA_BYTES)
+
+        val noteReq = BinderJsonCodec.buildNoteAskRequestBody("List", "Line1", listOf("Buy \"milk\"", "Eggs"))
+        assertEquals(listOf("Buy \"milk\"", "Eggs"), BinderJsonCodec.extractStringArrayField(noteReq, "uncheckedItems"))
+    }
+
+    @Test
+    fun localBackendNeverProducesCannedAcksAcrossCategories() = runTest {
+        val transport = ResilientHeirAgentTransport(FakeBinderProbe(bindSucceeds = false))
+        val prompts = listOf(
+            "Check my calendar for tomorrow",
+            "Text Maya I am five minutes away",
+            "Track my package from Keychron",
+            "Add oat milk to my grocery note",
+            "Summarize my voicemail from Dr. Priya Nair",
+            "What is the weather in San Francisco?",
+        )
+
+        for (prompt in prompts) {
+            val reply = transport.sendAssistantPrompt(prompt)
+            assertTrue("Reply should be non-blank for: $prompt", reply.text.isNotBlank())
+            assertFalse("Reply must not start with canned ack: ${reply.text}", AntiSlopGuard.containsCannedAck(reply.text))
+        }
+    }
+
+    @Test
+    fun callerLookupAndNoteAnalysisReturnGroundedResults() = runTest {
+        val transport = ResilientHeirAgentTransport(FakeBinderProbe(bindSucceeds = false))
+
+        val businessInsight = transport.lookupCallerOrVoicemail("(415) 890-2410", null)
+        assertNotNull(businessInsight)
+        assertEquals("Blue Bottle Roasters", businessInsight!!.label)
+        assertFalse(businessInsight.isVoicemailSummary)
+
+        val voicemailInsight = transport.lookupCallerOrVoicemail("(415) 555-0194", "Dr. Priya Nair")
+        assertNotNull(voicemailInsight)
+        assertTrue(voicemailInsight!!.isVoicemailSummary)
+
+        val noteAnalysis = transport.analyzeNote(
+            title = "Weekend Packing",
+            body = "",
+            uncheckedItems = listOf("USB-C PD charger", "Passport"),
+        )
+        assertTrue(noteAnalysis.summary.contains("2 open checklist item"))
+        assertEquals(2, noteAnalysis.actionItems.size)
+        assertFalse(AntiSlopGuard.containsCannedAck(noteAnalysis.summary))
+    }
+
+    @Test
+    fun computesCleanMonogramInitials() {
+        assertEquals("ML", computeMonogramInitials("Maya Lin"))
+        assertEquals("DN", computeMonogramInitials("Dr. Priya Nair"))
+        assertEquals("S", computeMonogramInitials("Sam"))
+        assertEquals("#", computeMonogramInitials("   "))
+    }
+
+    @Test
+    fun refreshRuntimeStatusRunsOnceAsyncBindTransitionsToBinderLive() = runTest {
+        var pendingOnConnected: ((String?) -> Unit)? = null
+        val capturedPaths = mutableListOf<String>()
+        val asyncProbe = object : BinderBrokerProbe {
+            override var isConnected: Boolean = false
+            override fun tryBind(onConnected: (statusJson: String?) -> Unit, onDisconnected: () -> Unit): Boolean {
+                pendingOnConnected = { statusJson ->
+                    isConnected = true
+                    onConnected(statusJson)
+                }
+                return true
+            }
+            override fun unbind() {
+                isConnected = false
+            }
+            override suspend fun request(frame: BrokerRequestFrame, timeoutMs: Long): BrokerResponseFrame? {
+                capturedPaths += frame.path
+                return when (frame.path) {
+                    HeirBinderContract.PATH_CONTROL_STATE -> BrokerResponseFrame(
+                        callId = frame.callId,
+                        status = 200,
+                        bodyJson = """{"mode":"TierAccessibility"}""",
+                    )
+                    HeirBinderContract.PATH_NOTIFICATIONS_STATUS -> BrokerResponseFrame(
+                        callId = frame.callId,
+                        status = 200,
+                        bodyJson = """{"status":"Local privacy filter active"}""",
+                    )
+                    else -> null
+                }
+            }
+        }
+        val transport = ResilientHeirAgentTransport(asyncProbe)
+        transport.connect()
+        assertEquals(TransportMode.LOCAL_FALLBACK, transport.connectionState.value.mode)
+
+        transport.refreshRuntimeStatus()
+        assertTrue(capturedPaths.isEmpty())
+
+        pendingOnConnected?.invoke("""{"ready":true,"model":"Gemma 4 E2B"}""")
+        assertEquals(TransportMode.BINDER_LIVE, transport.connectionState.value.mode)
+
+        transport.refreshRuntimeStatus()
+        assertEquals(
+            listOf(HeirBinderContract.PATH_CONTROL_STATE, HeirBinderContract.PATH_NOTIFICATIONS_STATUS),
+            capturedPaths,
+        )
+        assertEquals("TierAccessibility", transport.connectionState.value.controlBridgeStatus)
+        assertEquals("Local privacy filter active", transport.connectionState.value.notificationsStatus)
+    }
+
+    @Test
+    fun crossAppAskHeirLaunchSpecsPreferAlwaysEnabledOverlayActionAndVoiceRouting() {
+        val promptSpecs = HeirCrossAppIntents.buildAskHeirLaunchSpecs(
+            initialPrompt = "  Summarize inbox  ",
+            startVoice = true,
+        )
+        assertEquals(2, promptSpecs.size)
+        assertEquals(HeirBinderContract.ACTION_ASK_HEIR, promptSpecs[0].action)
+        assertEquals(HeirBinderContract.ACTION_TEXT_ASK, promptSpecs[1].action)
+        assertEquals("Summarize inbox", promptSpecs[0].initialPrompt)
+        assertEquals("Summarize inbox", promptSpecs[1].initialPrompt)
+        assertFalse(promptSpecs[0].startVoice)
+        assertFalse(promptSpecs[1].startVoice)
+
+        val voiceSpecs = HeirCrossAppIntents.buildAskHeirLaunchSpecs(
+            initialPrompt = "   ",
+            startVoice = true,
+        )
+        assertEquals(HeirBinderContract.ACTION_ASK_HEIR, voiceSpecs[0].action)
+        assertEquals(null, voiceSpecs[0].initialPrompt)
+        assertTrue(voiceSpecs[0].startVoice)
+        assertTrue(voiceSpecs[1].startVoice)
+
+        val plainSpecs = HeirCrossAppIntents.buildAskHeirLaunchSpecs()
+        assertEquals(HeirBinderContract.ACTION_ASK_HEIR, plainSpecs[0].action)
+        assertEquals(null, plainSpecs[0].initialPrompt)
+        assertFalse(plainSpecs[0].startVoice)
+    }
+}

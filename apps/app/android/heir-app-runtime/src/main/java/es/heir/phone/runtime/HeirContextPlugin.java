@@ -1,0 +1,190 @@
+package es.heir.phone.runtime;
+
+import es.heir.phone.ipc.HeirIpcContract;
+import es.heir.phone.ipc.IHeirContextRegistry;
+import es.heir.phone.ipc.PfdStreams;
+import android.os.Binder;
+import android.os.DeadObjectException;
+import android.os.IBinder;
+import android.os.RemoteException;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/** Capacitor bridge publishing bounded foreground UI context to {@link IHeirContextRegistry} and settling signed agent intents. */
+@CapacitorPlugin(name = "HeirContext")
+public final class HeirContextPlugin extends Plugin {
+    private final Binder clientToken = new Binder();
+    private final ExecutorService workers = PfdStreams.newBoundedDaemonPool(1, 64, "HeirContextClient");
+
+    private CoreServiceConnector<IHeirContextRegistry> connector;
+    private volatile IBinder registeredBinder;
+
+    @Override public void load() {
+        connector = new CoreServiceConnector<>(getContext(), HeirIpcContract.ACTION_CONTEXT_REGISTRY, IHeirContextRegistry.Stub::asInterface);
+        connector.warmUp();
+        executeSafely(() -> {
+            CoreServiceConnector<IHeirContextRegistry> current = connector;
+            IHeirContextRegistry registry = current == null ? null : current.connect();
+            if (registry != null) ensureClientRegistered(current, registry);
+        });
+    }
+
+    @Override protected void handleOnDestroy() {
+        registeredBinder = null;
+        if (connector != null) connector.close();
+        PfdStreams.shutdownAndClosePending(workers);
+        super.handleOnDestroy();
+    }
+
+    private void ensureClientRegistered(CoreServiceConnector<IHeirContextRegistry> current, IHeirContextRegistry registry) {
+        IBinder remote = registry.asBinder();
+        if (remote == null || remote == registeredBinder) return;
+        try {
+            registry.registerClient(clientToken);
+            registeredBinder = remote;
+        } catch (RemoteException | SecurityException ignored) {
+            if (ignored instanceof DeadObjectException && current != null) {
+                registeredBinder = null;
+                current.invalidate(registry);
+            }
+        }
+    }
+
+    /** Clears a foreground view context from native lifecycle callbacks such as {@code onPause}. */
+    void clearViewContext(String view) {
+        CoreServiceConnector<IHeirContextRegistry> current = connector;
+        if (view == null || view.isEmpty() || current == null) return;
+        executeSafely(() -> {
+            IHeirContextRegistry registry = current.peekConnected();
+            if (registry == null) return;
+            try {
+                registry.clearContext(view);
+            } catch (RemoteException | SecurityException ignored) {
+                if (ignored instanceof DeadObjectException) {
+                    registeredBinder = null;
+                    current.invalidate(registry);
+                }
+            }
+        });
+    }
+
+    @PluginMethod public void publish(PluginCall call) {
+        String view = call.getString("view", "");
+        String route = call.getString("route", "");
+        boolean sensitive = Boolean.TRUE.equals(call.getBoolean("sensitive", false));
+        long requestedLease = call.getInt("leaseMs", (int) HeirIpcContract.DEFAULT_CONTEXT_LEASE_MS);
+        long leaseMs = Math.max(1_000L, Math.min(HeirIpcContract.MAX_CONTEXT_LEASE_MS, requestedLease));
+        Object snapshotRaw = call.getData().opt("snapshot");
+        String snapshotJson = snapshotRaw == null || snapshotRaw == JSONObject.NULL ? "{}" : snapshotRaw.toString();
+        if (view.isEmpty()) {
+            call.reject("View is required", HeirIpcContract.FAIL_ROUTE_REFUSED);
+            return;
+        }
+        if (snapshotJson.getBytes(StandardCharsets.UTF_8).length > HeirIpcContract.MAX_CONTEXT_SNAPSHOT_BYTES) {
+            call.reject("Context snapshot exceeds 32 KiB limit", HeirIpcContract.FAIL_TOO_LARGE);
+            return;
+        }
+        if (!executeSafely(() -> {
+            CoreServiceConnector<IHeirContextRegistry> current = connector;
+            IHeirContextRegistry registry = current == null ? null : current.connect();
+            if (registry == null) {
+                call.resolve(new JSObject().put("published", false));
+                return;
+            }
+            try {
+                ensureClientRegistered(current, registry);
+                registry.publishContext(view, route, snapshotJson, sensitive, leaseMs);
+                call.resolve(new JSObject().put("published", true));
+            } catch (RemoteException | SecurityException failed) {
+                if (failed instanceof DeadObjectException) {
+                    registeredBinder = null;
+                    current.invalidate(registry);
+                }
+                call.resolve(new JSObject().put("published", false));
+            }
+        })) {
+            call.resolve(new JSObject().put("published", false));
+        }
+    }
+
+    @PluginMethod public void clear(PluginCall call) {
+        String view = call.getString("view", "");
+        if (!executeSafely(() -> {
+            CoreServiceConnector<IHeirContextRegistry> current = connector;
+            IHeirContextRegistry registry = current == null ? null : current.peekConnected();
+            boolean cleared = false;
+            if (registry != null && !view.isEmpty()) {
+                try {
+                    registry.clearContext(view);
+                    cleared = true;
+                } catch (RemoteException | SecurityException ignored) {
+                    if (ignored instanceof DeadObjectException) {
+                        registeredBinder = null;
+                        current.invalidate(registry);
+                    }
+                }
+            }
+            call.resolve(new JSObject().put("cleared", cleared));
+        })) {
+            call.resolve(new JSObject().put("cleared", false));
+        }
+    }
+
+    @PluginMethod public void getActive(PluginCall call) {
+        if (!executeSafely(() -> {
+            CoreServiceConnector<IHeirContextRegistry> current = connector;
+            IHeirContextRegistry registry = current == null ? null : current.connect();
+            if (registry == null) {
+                call.resolve(new JSObject().put("active", JSONObject.NULL));
+                return;
+            }
+            try {
+                String json = registry.getActiveContextJson();
+                if (json == null || json.isBlank()) {
+                    call.resolve(new JSObject().put("active", JSONObject.NULL));
+                    return;
+                }
+                call.resolve(new JSObject().put("active", new JSObject(json)));
+            } catch (JSONException | RemoteException | SecurityException refused) {
+                if (refused instanceof DeadObjectException) {
+                    registeredBinder = null;
+                    current.invalidate(registry);
+                }
+                call.resolve(new JSObject().put("active", JSONObject.NULL));
+            }
+        })) {
+            call.resolve(new JSObject().put("active", JSONObject.NULL));
+        }
+    }
+
+    private boolean executeSafely(Runnable task) {
+        try {
+            workers.execute(task);
+            return true;
+        } catch (RejectedExecutionException closed) {
+            return false;
+        }
+    }
+
+    @PluginMethod public void replyAction(PluginCall call) {
+        String claimId = call.getString("claimId", "");
+        boolean switched = Boolean.TRUE.equals(call.getBoolean("switched", false));
+        Object resultRaw = call.getData().opt("result");
+        String resultJson = resultRaw == null || resultRaw == JSONObject.NULL ? null : resultRaw.toString();
+        String errorCode = call.getString("errorCode");
+        if (!(getActivity() instanceof HeirBaseActivity activity)) {
+            call.resolve(new JSObject().put("delivered", false));
+            return;
+        }
+        boolean delivered = activity.replyAction(claimId, switched, resultJson, errorCode);
+        call.resolve(new JSObject().put("delivered", delivered));
+    }
+}

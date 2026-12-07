@@ -1,0 +1,315 @@
+import { type Adb, HEIR_PACKAGE, type ScreenPoint } from "./device-adb.ts";
+import { count, list, record, text, texts } from "./device-data.ts";
+
+/** A control of the page with where to touch it, in device pixels. */
+export interface PageControl {
+  readonly label: string;
+  readonly at: ScreenPoint;
+}
+
+/** A button of a card; `sends` marks one that approves what the card proposes, or picks what it then proposes. */
+export interface CardControl extends PageControl {
+  readonly sends: boolean;
+  /** One of the numbers a card offers to choose from before it shows what it proposes: a choice that leads to a review, and never sends or calls itself. */
+  readonly chooses: boolean;
+}
+
+/** A tab of the view in front. */
+export interface PageTab extends PageControl {
+  readonly selected: boolean;
+}
+
+/**
+ * A card that waits for the owner's decision, shown after the prompt: one marked as a review, or any card of the
+ * conversation or dialog with an Approve, Decline, Not now or Choose control. A sheet or alert without one is not a card.
+ */
+export interface PageCard {
+  readonly kind: "review" | "email-review";
+  readonly label: string;
+  readonly text: string;
+  readonly controls: readonly CardControl[];
+}
+
+/** What the page shows of the turn the prompt began. */
+export interface PageTurn {
+  readonly messageId: string;
+  readonly replies: readonly string[];
+}
+
+/** What Heir's page shows at one moment. */
+export interface PageState {
+  readonly view: string;
+  readonly shown: readonly string[];
+  readonly detent: string;
+  readonly field: (PageControl & { readonly value: string; readonly focused: boolean }) | undefined;
+  readonly submit: PageControl | undefined;
+  readonly opener: PageControl | undefined;
+  readonly minimize: PageControl | undefined;
+  readonly busy: boolean;
+  readonly messageIds: readonly string[];
+  readonly turn: PageTurn | undefined;
+  readonly cards: readonly PageCard[];
+  readonly tiles: readonly PageControl[];
+  /** Ask Arthur's Talk button, where it is shown. */
+  readonly talk: PageControl | undefined;
+  /** The control that stops a voice conversation, where Talk shows one. */
+  readonly endTalk: PageControl | undefined;
+  /** Talk's phase as its waveform shows it, empty while Talk is not shown. */
+  readonly voice: string;
+  /** The app the page draws by its own mark, or Home, whatever its heading says. */
+  readonly drawn: string;
+  readonly tabs: readonly PageTab[];
+  /** The chips each labelled field outside Ask Arthur shows, by the words of their Remove control: the To line of a mail being written holds its addresses. */
+  readonly chips: Readonly<Record<string, readonly string[]>>;
+}
+
+/** Heir's page on the phone, read and typed into over the WebView's debugging socket. */
+export interface Page {
+  /** The page as it is now; the turn is the one `prompt` began after the messages `known`. */
+  readonly look: (prompt: string, known: readonly string[]) => Promise<PageState>;
+  /** Selects everything in the focused Ask Arthur field, so that one Delete empties it. */
+  readonly selectField: () => Promise<void>;
+  /** Types `text` into the focused field as the keyboard would commit it. */
+  readonly insertText: (text: string) => Promise<void>;
+  /** The smallest control outside Ask Arthur whose text holds `words`, ignoring case. */
+  readonly locate: (words: string) => Promise<PageControl | undefined>;
+  /** The value of `expression` evaluated in the page, awaited when it is a promise. */
+  readonly evaluate: (expression: string) => Promise<unknown>;
+  /** Gives the page a function `name` whose every call hands its one text argument to `onCall`; the returned function takes it away. */
+  readonly bind: (name: string, onCall: (payload: string) => void) => Promise<() => Promise<void>>;
+  /** Whether the debugging socket is still open, so the page this lever reads is the one it opened. */
+  readonly open: () => boolean;
+  /** The shown, enabled control outside Ask Arthur whose accessible name is exactly `label`, and whether it is checked. */
+  readonly control: (label: string) => Promise<(PageControl & { readonly checked: boolean }) | undefined>;
+  readonly close: () => Promise<void>;
+}
+
+const LOOK = String.raw`(prompt, known) => {
+  const seen = (el) => {
+    if (!el || el.closest("[inert],[hidden]")) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+  };
+  const name = (el) => ((el.getAttribute("aria-label") || el.innerText || "").trim().split("\n")[0] || "").trim();
+  const control = (el) => { const r = el.getBoundingClientRect(); return { label: name(el), x: (r.x + r.width / 2 - visualViewport.offsetLeft) * visualViewport.scale * devicePixelRatio, y: (r.y + r.height / 2 - visualViewport.offsetTop) * visualViewport.scale * devicePixelRatio }; };
+  const first = (...selectors) => selectors.map((selector) => [...document.querySelectorAll(selector)].find(seen)).find(Boolean);
+  const sheet = document.querySelector('section[aria-label="Ask Arthur"]');
+  const field = [...document.querySelectorAll('section[aria-label="Ask Arthur"] textarea[data-heir-composer]')].find((el) => seen(el) && !el.disabled && !el.closest("[data-heir-messages-composer]"));
+  const submit = field && [...field.parentElement.querySelectorAll(':scope > button[aria-label="Send"]')].find((el) => seen(el) && !el.disabled
+    && !["data-heir-review-send", "data-heir-bar-send", "data-heir-draft-send"].some((attribute) => el.hasAttribute(attribute)));
+  const opener = first('button[aria-label="Open conversation"]', '[aria-label="Assistant controls"] button[aria-label="Type"]', 'button[aria-label="Open Heir"]');
+  const log = document.querySelector('[role="log"][aria-label="Conversation"]');
+  const rows = log ? [...log.querySelectorAll("[data-heir-message-id]")] : [];
+  const plain = (said) => said.trim().replace(/\s+/g, " ");
+  const mine = rows.findLast((row) => row.querySelector('[aria-label="You"]') && plain(row.innerText) === plain(prompt) && !known.includes(row.dataset.heirMessageId));
+  const after = (el) => !log || !log.contains(el) || (mine !== undefined && Boolean(mine.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+  const reviews = '[data-heir-review],[data-heir-email-review]';
+  const decides = /^(approve|decline|not now|choose)\b/i;
+  const declines = /^(decline|not now|cancel|dismiss|discard|close|no thanks)\b/i;
+  const buttons = (el) => [...el.querySelectorAll('button,[role="button"]')].filter((button) => seen(button) && !button.disabled);
+  const asks = (el) => el.matches(reviews) || buttons(el).some((button) => decides.test(name(button))) || [...el.querySelectorAll('[role="group"][aria-label]')].some((group) => seen(group) && decides.test(group.getAttribute("aria-label")));
+  const candidates = [...document.querySelectorAll(reviews + ',[role="dialog"],[role="alertdialog"]'), ...rows.filter((row) => !row.querySelector('[aria-label="You"]'))]
+    .filter((el) => seen(el) && !(field && el.contains(field)) && !(sheet && el.contains(sheet)) && after(el) && asks(el));
+  const cards = candidates.filter((el) => !candidates.some((other) => other !== el && el.contains(other))).map((el) => ({
+    kind: el.hasAttribute("data-heir-email-review") ? "email-review" : "review",
+    label: el.getAttribute("aria-label") || el.innerText.trim().split("\n")[0].trim(),
+    text: el.innerText.trim().slice(0, 800),
+    controls: buttons(el).map((button) => ({ ...control(button), sends: button.hasAttribute("data-heir-review-send") || !declines.test(name(button)),
+      chooses: !button.hasAttribute("data-heir-review-send") && Boolean(button.closest('[role="group"][aria-label^="Choose"]')) })),
+  })).filter((card) => card.controls.length > 0);
+  const outside = (el) => seen(el) && !(sheet && sheet.contains(el));
+  const all = (selector) => [...document.querySelectorAll(selector)].filter(outside);
+  const marks = { "data-heir-camera-root": "Camera", "data-heir-browser-page": "Browser", "data-heir-os-tab": "Phone", "data-heir-messages-composer": "Messages", "data-heir-telegram-list": "Telegram", "data-heir-telegram-conversation": "Telegram", "data-heir-telegram-auth": "Telegram", "data-heir-slack-list": "Slack", "data-heir-slack-conversation": "Slack" };
+  const marked = [...new Set(Object.entries(marks).filter(([attribute]) => all("[" + attribute + "]").length > 0).map(([, view]) => view))];
+  const chips = {};
+  for (const remove of all('[role="group"][aria-label] button[aria-label^="Remove "]')) {
+    const field = remove.closest('[role="group"][aria-label]').getAttribute("aria-label");
+    (chips[field] = chips[field] || []).push(remove.getAttribute("aria-label").replace(/^Remove (invalid address )?/, ""));
+  }
+  const home = document.querySelector("[data-heir-home-layer]");
+  const named = all("[data-heir-view]")[0];
+  const heading = all("h1")[0];
+  const view = named ? named.dataset.heirView || "" : home && !home.inert ? "Home" : marked[0] || (heading ? name(heading) : "");
+  const shown = [...new Set([
+    ...all("[data-heir-subview]").map((el) => el.dataset.heirSubview),
+    ...all('button[aria-label^="Back to "]').map((el) => el.getAttribute("aria-label").slice("Back to ".length)),
+    ...all('[role="tab"][aria-selected="true"],[aria-pressed="true"],[aria-current]:not([aria-current="false"]),h1,h2,section[aria-label]').map(name),
+    ...marked,
+  ])].filter((one) => one && one !== view).slice(0, 40);
+  return {
+    view, shown,
+    detent: sheet ? sheet.dataset.heirDetent || "" : "",
+    field: field ? { ...control(field), value: field.value, focused: document.activeElement === field } : null,
+    submit: submit ? control(submit) : null,
+    opener: opener ? control(opener) : null,
+    busy: Boolean(document.querySelector('button[aria-label="Stop reply"]')),
+    messageIds: rows.map((row) => row.dataset.heirMessageId),
+    turn: mine ? { messageId: mine.dataset.heirMessageId, replies: rows.slice(rows.indexOf(mine) + 1).filter((row) => !row.querySelector('[aria-label="You"]')).map((row) => row.innerText.trim()) } : null,
+    cards,
+    minimize: (() => { const button = first('button[aria-label="Minimize chat"]'); return button ? control(button) : null; })(),
+    tiles: view === "Home" ? all("button").map(control).filter((tile) => tile.label !== "").slice(0, 60) : [],
+    talk: (() => { const button = first('button[aria-label="Talk"]'); return button ? control(button) : null; })(),
+    endTalk: (() => { const button = first('button[aria-label="Stop voice conversation"]'); return button ? control(button) : null; })(),
+    voice: [...document.querySelectorAll("[data-heir-voice-animation]")].map((el) => el.dataset.phase || "").find(Boolean) || "",
+    drawn: [...document.querySelectorAll("[data-heir-view]")].filter((el) => !el.closest("[inert],[hidden]")).map((el) => el.dataset.heirView || "").findLast(Boolean) || (home && !home.inert ? "Home" : view),
+    tabs: all('[role="tab"]').map((tab) => ({ ...control(tab), selected: tab.getAttribute("aria-selected") === "true" })),
+    chips,
+  };
+}`;
+
+const LOCATE = String.raw`(words) => {
+  const sheet = document.querySelector('section[aria-label="Ask Arthur"]');
+  const wanted = words.toLowerCase();
+  const found = [...document.querySelectorAll('button,[role="button"],[role="link"],a,[role="row"],[role="listitem"],li')].filter((el) => {
+    if (el.closest("[inert],[hidden]") || (sheet && sheet.contains(el))) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && (el.innerText || "").toLowerCase().includes(wanted);
+  }).sort((a, b) => a.innerText.length - b.innerText.length)[0];
+  if (!found) return null;
+  const r = found.getBoundingClientRect();
+  return { label: found.innerText.trim().split("\n")[0], x: (r.x + r.width / 2 - visualViewport.offsetLeft) * visualViewport.scale * devicePixelRatio, y: (r.y + r.height / 2 - visualViewport.offsetTop) * visualViewport.scale * devicePixelRatio };
+}`;
+
+const CONTROL = String.raw`(label) => {
+  const sheet = document.querySelector('section[aria-label="Ask Arthur"]');
+  const found = [...document.querySelectorAll('button,[role="button"],[role="radio"],[role="switch"]')].find((el) => {
+    if (el.disabled || el.closest("[inert],[hidden]") || (sheet && sheet.contains(el)) || el.getAttribute("aria-label") !== label) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight;
+  });
+  if (!found) return null;
+  const r = found.getBoundingClientRect();
+  return { label, checked: found.getAttribute("aria-checked") === "true" || found.getAttribute("aria-pressed") === "true", x: (r.x + r.width / 2) * devicePixelRatio, y: (r.y + r.height / 2) * devicePixelRatio };
+}`;
+
+function controlOf(value: unknown): PageControl | undefined {
+  const { label, x, y } = record(value);
+  return typeof x === "number" && typeof y === "number" ? { label: text(label), at: { x, y } } : undefined;
+}
+
+function cardOf(value: unknown): PageCard {
+  const { kind, label, text: body, controls } = record(value);
+  return {
+    kind: kind === "email-review" ? kind : "review",
+    label: text(label),
+    text: text(body),
+    controls: list(controls).flatMap((one) => {
+      const control = controlOf(one);
+      return control ? [{ ...control, sends: record(one).sends === true, chooses: record(one).chooses === true }] : [];
+    }),
+  };
+}
+
+function stateOf(value: unknown): PageState {
+  const seen = record(value);
+  const field = controlOf(seen.field);
+  const turn = record(seen.turn);
+  return {
+    view: text(seen.view),
+    shown: texts(seen.shown),
+    detent: text(seen.detent),
+    field: field ? { ...field, value: text(record(seen.field).value), focused: record(seen.field).focused === true } : undefined,
+    submit: controlOf(seen.submit),
+    opener: controlOf(seen.opener),
+    minimize: controlOf(seen.minimize),
+    busy: seen.busy === true,
+    messageIds: texts(seen.messageIds),
+    turn: text(turn.messageId) === "" ? undefined : { messageId: text(turn.messageId), replies: texts(turn.replies) },
+    cards: list(seen.cards).map(cardOf),
+    tiles: list(seen.tiles).flatMap((one) => controlOf(one) ?? []),
+    talk: controlOf(seen.talk),
+    endTalk: controlOf(seen.endTalk),
+    voice: text(seen.voice),
+    drawn: text(seen.drawn),
+    tabs: list(seen.tabs).flatMap((one) => {
+      const tab = controlOf(one);
+      return tab ? [{ ...tab, selected: record(one).selected === true }] : [];
+    }),
+    chips: Object.fromEntries(Object.entries(record(seen.chips)).map(([field, held]) => [field, texts(held)])),
+  };
+}
+
+/** Whether a WebView page is Heir's own launcher page, served from the app's local origin, rather than a site the Browser has open. */
+function isHeirPage(url: string): boolean {
+  return /^https:\/\/localhost(\/|$)/.test(url);
+}
+
+/** Opens Heir's page on the phone through the debugging socket its WebView offers on a userdebug build. */
+export async function openPage(adb: Adb): Promise<Page> {
+  const pid = (await adb.shell(`pidof ${HEIR_PACKAGE}`)).trim().split(/\s+/)[0] ?? "";
+  if (!/^\d+$/.test(pid)) throw new Error(`${HEIR_PACKAGE} is not running on ${adb.serial}.`);
+  const port = count(Number((await adb.host(["forward", "tcp:0", `localabstract:webview_devtools_remote_${pid}`])).trim()));
+  if (port === 0) throw new Error("adb did not forward the WebView debugging socket; it needs a userdebug build or a debuggable app.");
+  const targets: unknown = await (await fetch(`http://127.0.0.1:${String(port)}/json`)).json();
+  const address = list(targets).map(record).filter((target) => target.type === "page" && isHeirPage(text(target.url))).map((target) => text(target.webSocketDebuggerUrl)).find((url) => url !== "");
+  if (address === undefined) throw new Error("Heir's WebView lists no page to inspect.");
+  const socket = new WebSocket(address);
+  await new Promise<void>((resolve, reject) => {
+    socket.addEventListener("open", () => resolve(), { once: true });
+    socket.addEventListener("error", () => reject(new Error("The WebView debugging socket refused the connection.")), { once: true });
+  });
+  const waiting = new Map<number, { readonly resolve: (result: Readonly<Record<string, unknown>>) => void; readonly reject: (error: Error) => void }>();
+  let sent = 0;
+  const bound = new Map<string, (payload: string) => void>();
+  socket.addEventListener("message", (event) => {
+    const answer = record(JSON.parse(text(event.data)) as unknown);
+    if (answer.method === "Runtime.bindingCalled") {
+      const { name, payload } = record(answer.params);
+      bound.get(text(name))?.(text(payload));
+      return;
+    }
+    const asked = waiting.get(count(answer.id));
+    if (asked === undefined) return;
+    waiting.delete(count(answer.id));
+    if (answer.error !== undefined) asked.reject(new Error(text(record(answer.error).message)));
+    else asked.resolve(record(answer.result));
+  });
+  socket.addEventListener("close", () => {
+    for (const asked of waiting.values()) asked.reject(new Error("The WebView debugging socket closed."));
+    waiting.clear();
+  });
+  const call = (method: string, params: Readonly<Record<string, unknown>>) => new Promise<Readonly<Record<string, unknown>>>((resolve, reject) => {
+    if (socket.readyState !== WebSocket.OPEN) {
+      reject(new Error("The WebView debugging socket closed."));
+      return;
+    }
+    sent += 1;
+    waiting.set(sent, { resolve, reject });
+    socket.send(JSON.stringify({ id: sent, method, params }));
+  });
+  const evaluate = async (expression: string): Promise<unknown> => {
+    const answer = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    if (answer.exceptionDetails !== undefined) throw new Error(`The page threw: ${JSON.stringify(answer.exceptionDetails).slice(0, 400)}`);
+    return record(answer.result).value;
+  };
+  return {
+    look: async (prompt, known) => stateOf(await evaluate(`(${LOOK})(${JSON.stringify(prompt)}, ${JSON.stringify(known)})`)),
+    selectField: async () => {
+      await evaluate(`document.querySelector('section[aria-label="Ask Arthur"] textarea[data-heir-composer]')?.select()`);
+    },
+    insertText: async (typed) => {
+      await call("Input.insertText", { text: typed });
+    },
+    locate: async (words) => controlOf(await evaluate(`(${LOCATE})(${JSON.stringify(words)})`)),
+    evaluate,
+    bind: async (name, onCall) => {
+      bound.set(name, onCall);
+      await call("Runtime.enable", {});
+      await call("Runtime.addBinding", { name });
+      return async () => {
+        bound.delete(name);
+        await call("Runtime.removeBinding", { name }).catch(() => undefined);
+      };
+    },
+    open: () => socket.readyState === WebSocket.OPEN,
+    control: async (label) => {
+      const found = await evaluate(`(${CONTROL})(${JSON.stringify(label)})`);
+      const control = controlOf(found);
+      return control === undefined ? undefined : { ...control, checked: record(found).checked === true };
+    },
+    close: async () => {
+      socket.close();
+      await adb.host(["forward", "--remove", `tcp:${String(port)}`]).catch(() => undefined);
+    },
+  };
+}

@@ -1,0 +1,431 @@
+// spec/app/contacts/agent.md, "Story: Let the agent ask for a call or a contact change"; spec/app/contacts/agent.md, "Story: Approve what the agent asked"; spec/app/contacts/agent.md, "Story: Learn how the request ended"
+import { NOT_DISPATCHED, readResult, type DeviceOperation } from "@elizaos/agent"
+import type { AddressBookContact, ContactDetail, DirectSmsReview, OperationId, PhoneNumber, SmsSendResult } from "@elizaos/os-bridges"
+import * as Agent from "../../gen/app__contacts__agent.effect.vibe"
+import { Machine as ContactsMachine, canBookChanged } from "../../gen/app__contacts.effect.vibe"
+import { Machine as PhoneMachine, clear } from "../../gen/app__phone.effect.vibe"
+import type { Ask, Effect as Out, Ending, Event, Request } from "../../gen/app__contacts__agent.effect.vibe"
+import { type Telephony, TelephonyRefused, namesOf, readAddressBook, telephony, textingDefault } from "../platform/index.vibe"
+import { Attempts } from "../runtime/index.vibe"
+import { type Job, type SentBy, answer, contained, reacting, run, started, together } from "../runtime/index.vibe"
+import { Time } from "../runtime/index.vibe"
+import { classifyDialNumber } from "../comms/index.vibe"
+import { draftFrom, removeContact } from "./contacts.vibe"
+import { From } from "../runtime/index.vibe"
+
+/** The agent's operations the phone answers as a request: a call, a text, or a contact changed or deleted. */
+export type Asking = Extract<DeviceOperation, { type: "phone_call" | "phone_dial" | "sms_send" | "mms_send" | "sms_compose" | "contact_update" | "contact_delete" }>
+
+/** A contact's lines as a change leaves them: its name, numbers and addresses. */
+export interface Lines {
+  readonly name: string
+  readonly phones: ReadonlyArray<string>
+  readonly emails: ReadonlyArray<string>
+}
+
+/** What the phone found and keeps for the request it shows: its ticket, the operation, the contacts the search found, and the SIM and review a text went out under. */
+export interface Asked {
+  readonly request: number
+  readonly operation: Asking | undefined
+  readonly currentApproval: (() => Promise<boolean>) | undefined
+  readonly matches: ReadonlyArray<AddressBookContact>
+  readonly reviewed: ReadonlyMap<string, ContactDetail>
+  readonly saved: ReadonlyMap<string, string>
+  readonly sent: DirectSmsReview | undefined
+  readonly ending: Ending | undefined
+}
+
+const quiet: Asked = { request: 0, operation: undefined, currentApproval: undefined, matches: [], reviewed: new Map(), saved: new Map(), sent: undefined, ending: undefined }
+
+/** What the phone found for the request the agent's machine holds; only this shell writes it. */
+export service Requested {
+  get(): Asked!!
+  set(change: Partial<Asked>): void!!
+}
+
+const requested = Layer.sync(Requested, () => {
+  let held = quiet
+  return { get: () => sync(() => held), set: (change: Partial<Asked>) => sync(() => { held = { ...held, ...change } }) }
+})
+
+/** What a request asks, the number it names where the owner wrote one, and the search it runs otherwise. */
+function askOf(operation: Asking): { readonly ask: Ask; readonly number: string; readonly search: string; readonly text: string; readonly pictures: boolean } {
+  switch (operation.type) {
+    case "phone_call":
+    case "phone_dial":
+      return { ask: "Dial", number: operation.target.kind === "number" ? operation.target.number : "", search: operation.target.kind === "contact" ? operation.target.query : "", text: "", pictures: false }
+    case "sms_send":
+      return { ask: "Text", number: operation.recipients[0], search: "", text: operation.body, pictures: false }
+    case "mms_send":
+      return { ask: "Text", number: operation.recipients[0], search: "", text: operation.body, pictures: true }
+    case "sms_compose": {
+      const target = "target" in operation ? operation.target : { kind: "contact" as const, query: operation.query }
+      return { ask: "Text", number: target.kind === "number" ? target.number : "", search: target.kind === "contact" ? target.query : "", text: operation.body ?? "", pictures: false }
+    }
+    case "contact_update":
+      return { ask: "ChangeContact", number: "", search: operation.query, text: "", pictures: false }
+    case "contact_delete":
+      return { ask: "DeleteContact", number: "", search: operation.query, text: "", pictures: false }
+  }
+}
+
+// spec/app/contacts/agent.md, "Only the agent asks, and only when no other request is open"; spec/app/contacts/agent.md, "A call or a text to a number reaches only a number the owner wrote"
+/** Hand the agent's operation to the phone as a request; `written` says the owner wrote the number it names. Answers whether the request was taken. */
+export effect function propose(operation: Asking, written: boolean, currentApproval?: () => Promise<boolean>): boolean!!(Requested | Agent.Machine | Telephony) {
+  const machine = try Agent.Machine
+  if (Agent.open(try machine.get())) return false
+  const store = try Requested
+  const before = try store.get()
+  const { ask, number, search, text, pictures } = askOf(operation)
+  const dial = ask === "Dial" && number !== ""
+  const kind = dial ? try classifyDialNumber(number) : "NumberUnknown"
+  const state = try machine.get()
+  if ((dial && kind === "NumberUnknown") || Agent.open(state) || (try store.get()) !== before) return false
+  try store.set({ ...quiet, request: state.request + 1, operation, currentApproval })
+  const event: Event = { type: "asked", ask, byName: number === "" && search !== "", emergency: kind === "EmergencyNumber", written, pictures, number, text }
+  const taken = try contained(machine.send(event, From.agent), "the agent's request")
+  if (!taken) try store.set(before)
+  return taken
+}
+
+function sameChoice(current: Request, before: Request): boolean {
+  return current.request === before.request && current.stage === "Choosing" && current.ask === before.ask &&
+    current.lookup.ticket === before.lookup.ticket && current.review.revision === before.review.revision
+}
+
+// spec/app/contacts/agent.md, "The owner picks the exact number or the one contact, and that one is shown"
+/** Choose the number from the still-current request, with Android classification for a call. */
+export effect function chooseNumber(state: Request, review: Asked, contact: string, number: string): boolean!!(Requested | Agent.Machine | Telephony) {
+  const machine = try Agent.Machine
+  const store = try Requested
+  if (state.stage !== "Choosing" || review.request !== state.request || !sameChoice(try machine.get(), state) || (try store.get()) !== review) return false
+  if (!review.matches.some((found) => found.id === contact && found.phones.includes(number))) return false
+  const kind = state.ask === "Dial" ? try classifyDialNumber(number) : "OrdinaryNumber"
+  if (kind === "NumberUnknown" || !sameChoice(try machine.get(), state) || (try store.get()) !== review) return false
+  return try contained(machine.send({ type: "choose", request: state.request, number, contact, emergency: kind === "EmergencyNumber", unchanged: false }, From.owner), "choosing the reviewed number")
+}
+
+// spec/app/contacts/agent.md, "The owner can decline, and a review Heir stops showing is withdrawn"
+/** Withdraw the open request when Heir stops showing it: the desk retired its proposal. Answers whether one was open. */
+export effect function withdrawn(expected?: number): boolean!!Agent.Machine {
+  const machine = try Agent.Machine
+  const request = expected ?? (try machine.get()).request
+  return try contained(machine.send({ type: "withdraw", request }, From.device), "withdrawing the agent's request")
+}
+
+/** A contact change or deletion the agent asked for. */
+export type ContactChange = Extract<Asking, { type: "contact_update" | "contact_delete" }>
+
+/** How long the phone keeps a contact change's review open for the owner before withdrawing it. */
+const reviewWindow = 120_000
+
+const notDispatched = { kind: "refused", code: NOT_DISPATCHED } as const
+
+type ContactWriteStatus = "saved" | "deleted" | "not-found" | "unchanged" | "cancelled" | "failed" | "unavailable"
+
+/** The status the agent is told for a contact change that ended as `ending`, or none while its outcome is unsure. */
+function contactStatus(operation: ContactChange, ending: Ending): ContactWriteStatus | undefined {
+  switch (ending) {
+    case "Done": return operation.type === "contact_delete" ? "deleted" : "saved"
+    case "NotFound": return "not-found"
+    case "Unchanged": return "unchanged"
+    case "Declined": case "Withdrawn": return "cancelled"
+    case "NotDone": return "failed"
+    case "Unsure": return undefined
+    case "Unavailable": case "EmergencyRefused": case "NotWritten": return "unavailable"
+  }
+}
+
+/** What the agent is told of a contact change that ended as `ending`: only a done change is applied, and an unsure one is left unsettled. */
+function contactOutcome(operation: ContactChange, ending: Ending): unknown {
+  const status = contactStatus(operation, ending)
+  if (status === undefined) return undefined
+  const result = readResult(operation, { kind: "contact-write", status })
+  if (result === undefined) return notDispatched
+  return ending === "Done" ? { kind: "applied", result } : { ...notDispatched, result }
+}
+
+// spec/app/contacts/agent.md, "Story: Let the agent ask for a call or a contact change"; spec/app/contacts/agent.md, "Only the owner approves, only what is shown as it is now, and only when the phone has ruled out an emergency call"; spec/app/contacts/agent.md, "The owner can decline, and a review Heir stops showing is withdrawn"
+/**
+ * The contact change the owner approved in chat, handed to the phone as its request: the phone finds the contact,
+ * shows the exact change line by line, and writes only what the owner approves there. Answers as the request ended.
+ */
+export effect function contactAction(operation: ContactChange, current: () => Promise<boolean>): unknown!!(Requested | Agent.Machine | Telephony | Time) {
+  const machine = try Agent.Machine
+  const time = try Time
+  let active = true
+  const currentApproval = async (): Promise<boolean> => active && (await current()) && active
+  return try ensuring(effect {
+    const stillCurrent = tryPromise(currentApproval) catch () => false
+    if (!stillCurrent || !(try propose(operation, true, currentApproval))) return notDispatched
+    const { request } = try machine.get()
+    const over = (state: Request) => state.request !== request || state.stage === "Ended"
+    const tapped = (state: Request) => over(state) || state.stage === "Acting"
+    try.race [Effect.asVoid(Stream.runHead(Stream.filter(machine.changes, tapped))), time.until((try time.now()) + reviewWindow)]
+    if (!tapped(try machine.get())) try withdrawn(request)
+    if (!over(try machine.get())) try Effect.asVoid(Stream.runHead(Stream.filter(machine.changes, over)))
+    const last = try machine.get()
+    if (last.request !== request || last.stage !== "Ended") return undefined
+    return contactOutcome(operation, last.ending)
+  }, sync(() => { active = false }))
+}
+
+effect function approvalCurrent(held: Asked): boolean!! {
+  const current = held.currentApproval
+  return current === undefined || (tryPromise(current) catch () => false)
+}
+
+function sameShown(captured: Request, now: Request): boolean {
+  return now.stage === "Shown" && now.request === captured.request && now.contact === captured.contact &&
+    now.review.revision === captured.review.revision && now.review.shown === captured.review.shown
+}
+
+const withDetails = (row: AddressBookContact, document: ContactDetail): AddressBookContact => ({
+  ...row, name: document.displayName, phones: document.phoneNumbers.map(({ number }) => number), emails: document.emailAddresses.map(({ address }) => address),
+})
+
+// spec/app/contacts/agent.md, "The contact can change on the phone while it is shown, and then the owner sees it again before approving"
+effect function recheckContactReview(state: Request, held: Asked): boolean!!(Requested | Agent.Machine | Telephony) {
+  const base = held.reviewed.get(state.contact)
+  if (base === undefined) return false
+  const latest = readAddressBook("recheck reviewed contact", (c) => c.get(base.id, "ExplicitRead")) catch () => undefined
+  const store = try Requested
+  const machine = try Agent.Machine
+  if ((try store.get()) !== held || !sameShown(state, try machine.get())) return false
+  if (latest !== undefined && latest.lookup === base.lookup && latest.version === base.version) return true
+  if (latest === undefined || latest.lookup !== base.lookup) {
+    try withdrawn(state.request)
+    return false
+  }
+  try store.set({ reviewed: new Map(held.reviewed).set(state.contact, latest),
+    matches: held.matches.map((one) => one.id === state.contact ? withDetails(one, latest) : one) })
+  try contained(machine.send({ type: "changed" }, From.device), "marking the shown contact changed")
+  return false
+}
+
+// spec/app/contacts/agent.md, "Only the owner approves, only what is shown as it is now, and only when the phone has ruled out an emergency call"
+/** An exact tap on the phone's contact review can advance only while its Ask Arthur approval still holds. */
+export effect function approveContact(state: Request, held: Asked): boolean!!(Requested | Agent.Machine | PhoneMachine | Telephony) {
+  const machine = try Agent.Machine
+  if (!sameShown(state, try machine.get()) || (try (try Requested).get()) !== held) return false
+  if (!(try approvalCurrent(held))) {
+    try withdrawn(state.request)
+    return false
+  }
+  if (!(try recheckContactReview(state, held))) return false
+  return try contained(machine.send({
+    type: "approve", request: state.request, shown: state.review.shown, clear: clear(try (try PhoneMachine).get()),
+  }, From.owner), "approving the exact contact change")
+}
+
+/** The contact as the request would leave it: `before` with the change applied. */
+export function afterOf(operation: Asking | undefined, before: Lines): Lines {
+  if (operation?.type !== "contact_update") return before
+  const change = (field: "phoneNumbers" | "emailAddresses", held: ReadonlyArray<string>) => {
+    const set = operation.set?.[field]
+    if (set !== undefined) return set
+    const removed = new Set(operation.remove?.[field] ?? [])
+    return [...held.filter((value) => !removed.has(value)), ...(operation.add?.[field] ?? []).filter((value) => !held.includes(value))]
+  }
+  return { name: operation.set?.displayName ?? before.name, phones: change("phoneNumbers", before.phones), emails: change("emailAddresses", before.emails) }
+}
+
+/** A found contact's lines. */
+export const linesOf = (contact: AddressBookContact): Lines => ({ name: contact.name, phones: contact.phones, emails: contact.emails })
+
+/** Whether the change would leave `contact` as it is. */
+export function unchangedBy(operation: Asking | undefined, contact: AddressBookContact): boolean {
+  const before = linesOf(contact)
+  const after = afterOf(operation, before)
+  const same = (a: ReadonlyArray<string>, b: ReadonlyArray<string>) => {
+    const left = [...a].sort()
+    const right = [...b].sort()
+    return left.length === right.length && left.every((value, at) => value === right[at])
+  }
+  return after.name === before.name && same(after.phones, before.phones) && same(after.emails, before.emails)
+}
+
+const gsmBasic = new Set("@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà")
+const gsmExtension = new Set("^{}\\[~]|€\f")
+
+// spec/app/contacts/agent.md, "A text's review says when it likely goes as several linked texts"
+/** How many linked texts Android likely divides `text` into: GSM septets where every character has one, else UTF-16 units. */
+export function likelyTexts(text: string): number {
+  let septets = 0
+  for (const char of text) {
+    if (gsmBasic.has(char)) septets += 1
+    else if (gsmExtension.has(char)) septets += 2
+    else return Agent.likelyParts(text.length, false)
+  }
+  return Agent.likelyParts(septets, true)
+}
+
+/** The numbers a call or a text to a contact may reach: each number of each contact found, one choice each. */
+export function choicesOf(matches: ReadonlyArray<AddressBookContact>): ReadonlyArray<{ readonly contact: AddressBookContact; readonly number: string }> {
+  return matches.flatMap((contact) => contact.phones.map((number) => ({ contact, number })))
+}
+
+const complete = (rows: ReadonlyArray<AddressBookContact | { readonly incomplete: true }>): AddressBookContact[] =>
+  rows.filter((row): row is AddressBookContact => !("incomplete" in row))
+
+// spec/app/contacts/agent.md, "Only the phone answers the newest search, and the request goes on by what it found"; spec/app/contacts/agent.md, "A change is shown line by line, and a removed value never reads as kept"
+effect function searched(ticket: number): Event!!(Telephony | Requested | Agent.Machine) {
+  const store = try Requested
+  const operation = (try store.get()).operation
+  const state = try (try Agent.Machine).get()
+  const failed: Event = { type: "found", ticket, ok: false, matches: 0, more: false, unchanged: false, emergency: false, contact: "", number: "" }
+  if (operation === undefined) return failed
+  const pages = effect {
+    try readAddressBook("open contacts", (c) => c.open())
+    return [try readAddressBook("search contacts", (c) => c.list({ query: askOf(operation).search, limit: Agent.maxMatches + 1 }))]
+  } catch () => undefined
+  if (pages === undefined) return failed
+  const all = Array.from(new Map(complete(pages.flatMap((page) => page.contacts)).map((one) => [one.id, one] as const)).values())
+  const candidates = all.slice(0, Agent.maxMatches)
+  const documents = state.ask === "ChangeContact" || state.ask === "DeleteContact"
+    ? try Effect.forEach(candidates, (one) => Effect.orElseSucceed(readAddressBook("read reviewed contact", (c) => c.get(one.id, "ExplicitRead")), () => undefined))
+    : []
+  const reviewed = new Map(documents.flatMap((document) => document === undefined ? [] : [[document.id, document] as const]))
+  if ((state.ask === "ChangeContact" || state.ask === "DeleteContact") && candidates.length > 0 && reviewed.size === 0) return failed
+  const found = (state.ask === "ChangeContact" || state.ask === "DeleteContact" ? candidates.filter((one) => reviewed.has(one.id)) : candidates).map((one) => {
+    const document = reviewed.get(one.id)
+    return document === undefined ? one : withDetails(one, document)
+  })
+  const more = all.length > Agent.maxMatches || pages.some((page) => page.next !== null && page.next !== undefined)
+  const added = operation.type === "contact_update" ? [...(operation.set?.phoneNumbers ?? []), ...(operation.add?.phoneNumbers ?? [])] : []
+  const saved = try namesOf("call", added)
+  const fresh = try (try Agent.Machine).get()
+  const numberChoices = Agent.reachesANumber(fresh.ask) ? choicesOf(found) : []
+  const matches = Agent.reachesANumber(fresh.ask) ? numberChoices.length : found.length
+  const soleChoice = matches === 1 && !more ? numberChoices[0] : undefined
+  const only = Agent.reachesANumber(fresh.ask) ? soleChoice?.contact : found.length === 1 && !more ? found[0] : undefined
+  const number = soleChoice?.number ?? ""
+  const dialKind = fresh.ask === "Dial" && number !== "" ? try classifyDialNumber(number) : "OrdinaryNumber"
+  if (dialKind === "NumberUnknown") return failed
+  const contact = only?.id ?? ""
+  if (!Agent.canFound(fresh, ticket, matches, more, contact, number, "Device")) return failed
+  try store.set({ matches: found, reviewed, saved })
+  return { type: "found", ticket, ok: true, matches, more, unchanged: only !== undefined && unchangedBy(operation, only), emergency: dialKind === "EmergencyNumber", contact, number }
+}
+
+/** Whether a failure means the phone may have acted: no answer came back. */
+const lost = (failure: unknown) => failure instanceof TelephonyRefused && failure.code === undefined && failure.tag === ""
+
+/** A text's send record as the request ends on it: sent, refused, or not yet known. */
+function settled(record: SmsSendResult): { readonly done: boolean; readonly known: boolean } {
+  switch (record.status) {
+    case "sent": case "delivered": return { done: true, known: true }
+    case "cancelled": case "denied": case "failed": return { done: false, known: true }
+    case "submitted": case "unknown": return { done: false, known: false }
+  }
+}
+
+/** The SIM a text goes out on: the one the agent named, the phone's default for texts, or its only SIM; with several and no default, none. */
+effect function simFor(operation: Asking | undefined): (number | undefined)!!Telephony {
+  if (operation?.type === "sms_send" && operation.subscriptionId !== undefined) return operation.subscriptionId
+  const status = telephony("status", (c) => c.messages.status()) catch () => undefined
+  return textingDefault(status?.subscriptions ?? [])
+}
+
+// spec/app/contacts/agent.md, "Only the phone answers the action, and the request ends as that answer says"
+/** A text Android only submitted, watched for its final record: up to six reads half a second apart, which never send again. */
+effect function watched(review: DirectSmsReview, operation: OperationId, first: SmsSendResult): SmsSendResult!!(Telephony | Time) {
+  const time = try Time
+  let record = first
+  for (let read = 0; record.status === "submitted" && read < 6; read++) {
+    try time.until((try time.now()) + 500)
+    const again = telephony("smsSendResult", (c) => c.messages.smsSendResult(review, operation)) catch () => undefined
+    if (again === undefined) return record
+    record = again
+  }
+  return record
+}
+
+// spec/app/contacts/agent.md, "Nothing is done but what the owner approved, as it was shown, once"
+effect function acted(id: number, ask: Ask, number: string, text: string, contact: string): Event!!(Telephony | Requested | Attempts | Time | Agent.Machine | PhoneMachine | ContactsMachine) {
+  const store = try Requested
+  const held = try store.get()
+  const refused: Event = { type: "acted", id, done: false, known: true }
+  if (!clear(try (try PhoneMachine).get())) return refused
+  return effect {
+    if (ask === "Dial") {
+      const approval = try Agent.Machine
+      const before = try approval.get()
+      if (!Agent.canActed(before, id, "Device") || before.number !== number || (try classifyDialNumber(number)) !== "OrdinaryNumber") return refused
+      const after = try approval.get()
+      if (!Agent.canActed(after, id, "Device") || after.number !== number || after.contact !== contact ||
+        (try store.get()) !== held || !clear(try (try PhoneMachine).get())) return refused
+      const report = try telephony("dial", (c) => c.phone.dial(number))
+      return { type: "acted", id, done: report.dialStatus === "DialHandedOff", known: true } satisfies Event
+    }
+    if (ask === "Text") {
+      const sim = try simFor(held.operation)
+      if (sim === undefined) return { type: "acted", id, done: false, known: true } satisfies Event
+      const operation = (try (try Attempts).key(id)) as OperationId
+      const review: DirectSmsReview = { recipients: [number as PhoneNumber], body: text, subscriptionId: sim }
+      try store.set({ sent: review })
+      const first = try telephony("sendSms", (c) => c.messages.sendSms(review, operation))
+      return { type: "acted", id, ...settled(try watched(review, operation, first)) } satisfies Event
+    }
+    const shown = held.matches.find((one) => one.id === contact)
+    const card = held.reviewed.get(contact)
+    if (shown === undefined || card === undefined || !(try approvalCurrent(held))) return refused
+    const current = try (try Agent.Machine).get()
+    if (current.request !== held.request || !Agent.canActed(current, id, "Device") || current.contact !== contact ||
+      (try store.get()) !== held || !clear(try (try PhoneMachine).get())) return refused
+    if (ask === "DeleteContact") {
+      const outcome = try removeContact(card)
+      if (outcome !== "refused") try contactsChanged()
+      return { type: "acted", id, done: outcome === "deleted", known: outcome !== "unknown" } satisfies Event
+    }
+    const done = try telephony("updateContact", (c) => c.contacts.updateContact({ id: card.id, version: card.version }, draftFrom(card, afterOf(held.operation, linesOf(shown)))))
+    if (done.status === "saved" || done.status === "stale" || done.status === "unknown") try contactsChanged()
+    return { type: "acted", id, done: done.status === "saved", known: done.status !== "unknown" } satisfies Event
+  } catch (failure) => ({ type: "acted", id, done: false, known: !lost(failure) } satisfies Event)
+}
+
+// spec/app/contacts/index.md, "When the phone reports a change to the address book, Contacts reads the visible list and any open contact again"
+effect function contactsChanged(): void!!ContactsMachine {
+  const contacts = try ContactsMachine
+  if (canBookChanged(try contacts.get())) try ignore(contacts.send({ type: "bookChanged" }))
+}
+
+// spec/app/contacts/agent.md, "A text whose outcome is unknown is read back, never sent again"
+effect function readBack(id: number): Event!!(Telephony | Requested | Attempts) {
+  const review = (try (try Requested).get()).sent
+  if (review === undefined) return { type: "readBack", id, wasSent: false, known: true }
+  const operation = (try (try Attempts).key(id)) as OperationId
+  const record = telephony("smsSendResult", (c) => c.messages.smsSendResult(review, operation)) catch (failure) => (lost(failure) ? undefined : null)
+  if (record === undefined) return { type: "readBack", id, wasSent: false, known: false }
+  if (record === null) return { type: "readBack", id, wasSent: false, known: true }
+  const { done, known } = settled(record)
+  return { type: "readBack", id, wasSent: done, known }
+}
+
+function carry(fx: Out): Job<Event, Telephony | Requested | Attempts | Time | Agent.Machine | PhoneMachine | ContactsMachine, SentBy<"Device">> {
+  return match (fx) {
+    when { tag: "Search", let ticket }: answer("search", searched(ticket), { type: "found", ticket, ok: false, matches: 0, more: false, unchanged: false, emergency: false, contact: "", number: "" }, From.device);
+    when { tag: "Act", let id, let ask, let number, let text, let contact }: answer(`act ${id}`, acted(id, ask, number, text, contact), { type: "answerLost" }, From.device);
+    when { tag: "ReadBack", let id }: answer(`read back ${id}`, readBack(id), { type: "readBackLost" }, From.device);
+    when { tag: "Answer", let ending }: run("answer", effect { try (try Requested).set({ ending }) }, From.device);
+  }
+}
+
+// spec/app/contacts/agent.md, "The contact can change on the phone while it is shown, and then the owner sees it again before approving"
+const watchedBook = started(effect {
+  const agent = try Agent.Machine
+  const contacts = try ContactsMachine
+  const store = try Requested
+  const signals = Stream.changesWith(
+    Stream.map(contacts.changes, (state) => `${state.write.id}:${state.write.outcome}:${state.card.ticket}:${state.list.ticket}`),
+    (a, b) => a === b,
+  )
+  try Stream.runForEach(signals, effect () => {
+    const current = try agent.get()
+    if (current.stage !== "Shown" || current.contact === "" || !Agent.canChanged(current, "Device")) return
+    try recheckContactReview(current, try store.get())
+  })
+}, "watching reviewed contacts for changes")
+
+/** What the agent asked of the phone, held until it ends: resident, since the approvals desk hands it requests whatever is showing. */
+export const requests = together(reacting(Agent, { carry }), requested, watchedBook)

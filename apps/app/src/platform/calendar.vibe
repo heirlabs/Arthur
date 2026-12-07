@@ -1,0 +1,405 @@
+// spec/app/calendar/index.md, "Story: Let Calendar read my phone's calendar"; spec/app/calendar/editor.md, "Story: Write an event"; spec/app/calendar/editor.md, "Story: Never create an event twice"; spec/kit/permission.md, "Story: Ask for access"
+import type { AndroidCalendarDeletionScope, AndroidCalendarEditorFields, AndroidCalendarHandoffEvent, AndroidCalendarList, AndroidCalendarSelection, CalendarClient, CalendarPick, CalendarRange } from "@elizaos/os-bridges"
+import type { AvailabilityReadRequest, ReadAnswer, SourcesAnswer } from "@elizaos/plugin-calendar-client"
+import type { WorkflowCalendarReadOperation } from "@elizaos/plugin-workflow-client"
+import { createShelf } from "../runtime/index.vibe"
+import { registered } from "./device.vibe"
+
+module held {
+  import { calendarClient } from "@elizaos/os-bridges"
+  import type { AndroidCalendarEditorFields, AndroidCalendarHandoffEvent, AndroidCalendarInspection, AndroidCalendarPlugin, AndroidCalendarSelection, CalendarClient } from "@elizaos/os-bridges"
+  import type { AvailabilityReadRequest, ReadAnswer, SourcesAnswer } from "@elizaos/plugin-calendar-client"
+  import type { WorkflowCalendarReadOperation } from "@elizaos/plugin-workflow-client"
+  import { rendererDeletionClock } from "@elizaos/os-bridges"
+  import { plugin as capacitorPlugin } from "./capacitor.ts"
+
+  /** How long, by the clock eliza's deletion window keeps, until `expiresElapsed`. @throws {never} */
+  export function untilElapsed(expiresElapsed: number): number {
+    return Math.max(0, expiresElapsed - rendererDeletionClock().elapsed)
+  }
+
+  /**
+   * The calls of eliza's `ElizaCalendar` plugin that its typed client does not name yet: a create under a creation
+   * identity, which the plugin journals so that a lost answer is reconciled and never replayed, the same for an event
+   * with an all-day span, a time zone or a repeat, its receipts, opening an event in Android Calendar, Android's own
+   * answer on access, the revisions of an event as the phone inspects it, reviewed agent actions, and Heir's own
+   * free or busy reads of the calendars the owner chose.
+   */
+  export interface Creations {
+    checkPermissions(): Promise<{ calendar: string }>
+    inspect(input: AndroidCalendarSelection): Promise<AndroidCalendarInspection>
+    prepareAgentSource(): Promise<{ status: string; sourceId?: string; sourceRevision?: string }>
+    requestWorkflowReadAccess(): Promise<{ status: string }>
+    workflowCalendars(): Promise<unknown>
+    readWorkflowRange(input: Omit<WorkflowCalendarReadOperation, "type">): Promise<{ status: string; events?: unknown }>
+    availabilitySources(input: { timeZone: string }): Promise<SourcesAnswer>
+    readAvailability(input: AvailabilityReadRequest): Promise<ReadAnswer>
+    open(input: { id: string; begin?: number; end?: number }): Promise<{ status: string }>
+    save(input: AndroidCalendarEditorFields & { calendarId: string; creationId: string; separateCreation: boolean }): Promise<{ status: string; id?: string }>
+    saveOptions(input: { event: OptionEvent; calendarId: string; creationId: string; separateCreation: boolean }): Promise<{ status: string; id?: string }>
+    pendingCreations(): Promise<{ status: string; creations?: ReadonlyArray<{ creationId: string; status: string }> }>
+    acknowledgeCreation(input: { creationId: string; resolution?: "dismissed" }): Promise<{ status: string }>
+    executeAgent(input: AgentRun): Promise<{ status: string; result?: unknown; feedComplete?: boolean }>
+    cancelAgent(input: { operationId: string }): Promise<{ status: string }>
+  }
+  export type OptionEvent = Omit<AndroidCalendarHandoffEvent, "attendees" | "alerts"> & { timeZone: string }
+  /** One agent action as the phone's own review takes it, under the proposal's journal identity. */
+  export interface AgentRun {
+    readonly operation: unknown
+    readonly operationId: string
+    readonly journalIdentity?: { readonly scope: string; readonly proposalId: string }
+  }
+  /** The calendars, dates and limit of a reviewed range read, as the plugin's `readWorkflowRange` takes them. */
+  export interface RangeAsked {
+    readonly calendarIds: readonly string[]
+    readonly start: string
+    readonly end: string
+    readonly timeZone: string
+    readonly maximumEvents: number
+  }
+
+  let made: CalendarClient | undefined
+  /** eliza's client of the calendar plugin, made once: Capacitor registers a plugin a single time for the life of the page. @throws {never} */
+  export function client(): CalendarClient {
+    return (made ??= calendarClient({ plugin: capacitorPlugin<AndroidCalendarPlugin>("ElizaCalendar") }))
+  }
+  /** The same plugin under the calls its typed client does not name yet, registered once like the client. @throws {never} */
+  export function creations(): Creations {
+    return capacitorPlugin<Creations>("ElizaCalendar")
+  }
+}
+import { type AgentRun, type Creations, type OptionEvent, type RangeAsked, client, creations, untilElapsed } from held
+export type { AgentRun, RangeAsked }
+
+/** Android's calendar permission state before or after its one owner-triggered request. */
+export effect function calendarAccess(request: boolean): (string | undefined)!! {
+  if (!registered("ElizaCalendar")) return undefined
+  return effect {
+    if (request) try tryPromise(() => client().requestAccess())
+    return (try tryPromise(() => creations().checkPermissions())).calendar
+  } catch () => undefined
+}
+
+/** The phone's calendar could not be read or written: the plugin refused, or did not answer. */
+export error CalendarUnread { cause: unknown }
+
+/** What Android says of Calendar's access, as the kit's permission takes it. */
+export type Grant = "Unasked" | "Granted" | "Denied"
+
+/** How a write to the phone's calendar ended, as the kit's `A::conclude(attempt, confirmed, known)` takes it. */
+export interface Written {
+  readonly confirmed: boolean
+  readonly known: boolean
+}
+
+/** What the phone's receipts say of one create: whether it was saved, and whether the phone still holds its receipt, which refuses every later create until it is acknowledged or dismissed. */
+export interface Receipt {
+  readonly saved: boolean
+  readonly held: boolean
+}
+
+/** How the phone answered a request to retire a create's receipt: it was saved after all, it was dismissed unsaved, or the phone still holds it. */
+export type Retired = "saved" | "dismissed" | "held"
+
+/** An event of the phone's calendars as the phone inspected it: its own revision and its calendar's, which the agent's reads of it name. */
+export interface Inspected {
+  readonly revision: string
+  readonly sourceRevision: string
+}
+
+/** The phone's own calendar as the phone names it for a new event's form: its id and its revision now. */
+export interface Prepared {
+  readonly sourceId: string
+  readonly sourceRevision: string
+}
+
+/** What the phone's own review of an agent action answered: its status (applied, held, cancelled, conflict, unknown, and the refusals), the record it returned, and whether a read covered the whole feed. */
+export interface Reviewed {
+  readonly status: string
+  readonly result?: unknown
+  readonly feedComplete?: boolean
+}
+
+/** What the phone's calendars gave a reviewed range read: the events, or why none. */
+export type Ranged = { readonly status: "ready"; readonly events: unknown } | { readonly status: "permission-required" | "unavailable" }
+
+/** A timed occurrence uses the basic native save; all-day and repeating events use Android's option fields. */
+export type CalendarCreation = { kind: "Timed"; event: AndroidCalendarEditorFields } | { kind: "Options"; event: OptionEvent }
+
+/** What the phone's review of a deletion found: staged, with how many milliseconds its Undo window has left; for Android Calendar to review; changed since it was read; or refused. */
+export type Staged = { readonly kind: "ready"; readonly window: number } | { readonly kind: "editor" } | { readonly kind: "conflict" } | { readonly kind: "refused" }
+
+/** What the phone's own write review answered, as eliza's bridge says it (`WriteOutcome` of `@elizaos/os`). */
+function writtenOf(outcome: string): Written {
+  return outcome === "Applied" ? { confirmed: true, known: true } : outcome === "Uncertain" ? { confirmed: false, known: false } : { confirmed: false, known: true }
+}
+
+/**
+ * The phone's own calendars, through eliza's `ElizaCalendar` plugin: whether this phone has them, Android's answer on
+ * access and its one prompt, a read of one range, an event opened in Android Calendar or handed to its editor, and
+ * the writes Heir makes itself, each once.
+ */
+export service PhoneCalendar {
+  readonly present: boolean
+  grant(): Grant!!
+  list(range: CalendarRange): AndroidCalendarList!CalendarUnread
+  workflowAccess(): Grant!!
+  workflowCalendars(): unknown!CalendarUnread
+  workflowRange(range: Omit<WorkflowCalendarReadOperation, "type">): unknown!CalendarUnread
+  requestAccess(): boolean!CalendarUnread
+  open(id: string, begin: number, end: number): void!CalendarUnread
+  /** The revisions of the event `selection` names, while it is still as the phone last read it; none when it changed or is gone. */
+  inspect(selection: AndroidCalendarSelection): (Inspected | undefined)!CalendarUnread
+  /** Name the phone's own calendar, which a new event's form saves to; none where Android refuses or Heir is not in front. */
+  prepareSource(): (Prepared | undefined)!CalendarUnread
+  handOff(event: AndroidCalendarHandoffEvent): boolean!CalendarUnread
+  /** Create once under `creationId`, first acknowledging every saved receipt the phone still holds, since any receipt it holds refuses a create that is not `separate`. */
+  create(creation: CalendarCreation, creationId: string, separate: boolean): Written!!
+  /** Read the named creation, including a retained saved receipt that is already acknowledged. */
+  created(creationId: string): Receipt!CalendarUnread
+  acknowledgeSaved(creationId: string): boolean!CalendarUnread
+  /** Retire the receipt of the create `creationId` in doubt: acknowledged where it was saved, dismissed where it is still unknown; whether the phone holds it no more. */
+  dismissCreation(creationId: string): Retired!CalendarUnread
+  update(pick: CalendarPick, fields: AndroidCalendarEditorFields): Written!!
+  /**
+   * Stage the deletion through the phone's review, which inspects the event as it is now, and only while Heir is in front
+   * and the phone unlocked; where it can review nothing now, a deletion of the same occurrences it staged before is the one
+   * it staged, with what is left of its window, and the phone still refuses it if the event changed since.
+   */
+  stage(pick: CalendarPick, scope: AndroidCalendarDeletionScope): Staged!!
+  /** Send a staged deletion once its window is over; one the review still holds is refused, and nothing is sent. */
+  dispatch(id: string): Written!!
+  /** Discard a staged deletion handle when the owner undoes it. */
+  cancel?(id: string): void!!
+  /** An agent action the owner's card approved, handed to the phone's own review in Android, which reads its target again. */
+  review(run: AgentRun): Reviewed!CalendarUnread
+  /** Close the phone's review of the agent action `operationId`, if it still shows. */
+  cancelReview(operationId: string): void!!
+  /** Android's answer on reading every calendar of the phone, asked once. */
+  readAccess(): boolean!CalendarUnread
+  /** The events of the calendars and dates a reviewed step names, no more than its limit, read while the phone is in front. */
+  readRange(asked: RangeAsked): Ranged!CalendarUnread
+  /** The calendars the phone may read at free or busy level, for one availability check in its zone: names and accounts for the owner's sheet, and no event. */
+  availabilitySources(input: { readonly timeZone: string }): SourcesAnswer!CalendarUnread
+  /** The busy, free and tentative times of exactly the calendars `request` names, at the revisions the owner saw; none unless every one lives on this phone. */
+  readAvailability(request: AvailabilityReadRequest): ReadAnswer!CalendarUnread
+}
+
+const plugin = "ElizaCalendar"
+
+const lost: Written = { confirmed: false, known: false }
+const refused: Written = { confirmed: false, known: true }
+
+const uuid4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const uuidPattern = /^([0-9a-f]{8}-[0-9a-f]{4}-)[0-9a-f]([0-9a-f]{3}-)[0-9a-f]([0-9a-f]{3}-[0-9a-f]{12})$/
+const uuidVariants = ["8", "9", "a", "b"] as const
+
+/**
+ * Format a deterministic attempt UUID as the lowercase UUIDv4 that Android `CalendarCreationStore.identity` alone accepts,
+ * where `Attempts.key` names a version 5 one. The editor maps it once, where it names the creation, because a source
+ * note's link is kept under the identity the phone stores with the event.
+ */
+export function phoneCreationId(raw: string): string {
+  const lower = raw.toLowerCase()
+  if (uuid4Pattern.test(lower)) return lower
+  const matched = uuidPattern.exec(lower)
+  if (matched === null) return lower
+  const variant = uuidVariants[Number.parseInt(lower[19] ?? "8", 16) % 4] ?? "8"
+  return `${matched[1]}4${matched[2]}${variant}${matched[3]}`
+}
+
+const definiteRefusalPrefixes = [
+  "Invalid calendar event",
+  "Invalid all-day event",
+  "Calendar is read-only",
+  "Calendar creation identity required",
+  "Calendar creation identity changed",
+  "Creation identity already belongs to",
+  "Creation identity belongs to another calendar journal",
+  "Too many calendar saves are waiting for review.",
+  "Calendar event was not saved. Nothing changed.",
+] as const
+
+function definiteCreateRefusal(cause: unknown): boolean {
+  const text = cause instanceof Error ? cause.message
+    : typeof cause === "object" && cause !== null && "message" in cause && typeof cause.message === "string" ? cause.message
+    : typeof cause === "string" ? cause : ""
+  return definiteRefusalPrefixes.some((prefix) => text.startsWith(prefix))
+}
+
+interface CalendarShelfState {
+  readonly staged: ReadonlyMap<string, { readonly review: ReturnType<CalendarClient["review"]>; readonly scope: AndroidCalendarDeletionScope; readonly begin: number; readonly expiresElapsed: number }>
+  readonly writableCalendarId: string | undefined
+}
+
+const emptyCalendarState = (): CalendarShelfState => ({ staged: new Map(), writableCalendarId: undefined })
+
+const absent = (): CalendarUnread => new CalendarUnread({ cause: "a browser has no phone calendars" })
+
+/** On the phone: eliza's `calendarClient()` of `@elizaos/os-bridges`, where the host registered the plugin. */
+export const phoneCalendar = Layer.effect(PhoneCalendar, effect {
+  const present = registered(plugin)
+  const native = (): Creations => creations()
+  const shelf = createShelf<CalendarShelfState>(emptyCalendarState(), { reset: emptyCalendarState })
+  try addFinalizer(() => sync(() => { shelf.reset() }))
+  const dropStaged = (id: string) => {
+    const review = shelf.get().staged.get(id)
+    shelf.update((current) => {
+      if (!current.staged.has(id)) return current
+      const next = new Map(current.staged)
+      next.delete(id)
+      return { ...current, staged: next }
+    })
+    return review?.review
+  }
+  const acknowledged = async (creationId: string) => (await native().acknowledgeCreation({ creationId })).status === "acknowledged"
+  const pending = async () => {
+    const reply = await native().pendingCreations()
+    if (reply.status !== "ready" || reply.creations === undefined) throw new Error("the phone's creation receipts could not be read")
+    return reply.creations
+  }
+  return {
+    present,
+    grant: () => !present ? succeed("Denied" as Grant) : Effect.orElseSucceed(tryPromise(async () => {
+      const { calendar } = await native().checkPermissions()
+      return (calendar === "granted" ? "Granted" : calendar === "denied" ? "Denied" : "Unasked") as Grant
+    }), () => "Unasked" as Grant),
+    list: (range: CalendarRange) => !present ? fail(absent()) : tryPromise({
+      try: async () => {
+        const listed = await client().list(range)
+        if (listed.status === "ready") {
+          const writable = listed.calendars.find((c) => c.writable && c.local)?.id ?? listed.calendars.find((c) => c.writable)?.id
+          if (writable !== undefined) shelf.update((current) => ({ ...current, writableCalendarId: writable }))
+        }
+        return listed
+      },
+      catch: (cause) => new CalendarUnread({ cause }),
+    }),
+    effect workflowAccess() {
+      if (!present) return "Denied" as Grant
+      return (tryPromise(() => native().requestWorkflowReadAccess())
+      |> flatMap(%, Schema.decodeUnknownEffect(Schema.Struct({ status: Schema.Literals(["granted", "denied"]) })))
+      |> map(%, (answer): Grant => answer.status === "granted" ? "Granted" : "Denied")) catch () => "Denied" as Grant
+    },
+    workflowCalendars: () => !present ? fail(absent()) : tryPromise({ try: () => native().workflowCalendars(), catch: (cause) => new CalendarUnread({ cause }) }),
+    workflowRange: (range: Omit<WorkflowCalendarReadOperation, "type">) => !present ? fail(absent()) : tryPromise({ try: () => native().readWorkflowRange(range), catch: (cause) => new CalendarUnread({ cause }) }),
+    requestAccess: () => !present ? fail(absent()) : tryPromise({ try: async () => (await client().requestAccess()).status === "granted", catch: (cause) => new CalendarUnread({ cause }) }),
+    open: (id: string, begin: number, end: number) => !present ? fail(absent()) : tryPromise({ try: async () => { await native().open({ id, begin, end }) }, catch: (cause) => new CalendarUnread({ cause }) }),
+    inspect: (selection: AndroidCalendarSelection) => !present ? fail(absent()) : tryPromise({
+      try: async (): Promise<Inspected | undefined> => {
+        const reply = await native().inspect(selection)
+        return reply.status === "ready" ? { revision: reply.revision, sourceRevision: reply.sourceRevision } : undefined
+      },
+      catch: (cause) => new CalendarUnread({ cause }),
+    }),
+    prepareSource: () => !present ? fail(absent()) : tryPromise({
+      try: async (): Promise<Prepared | undefined> => {
+        const reply = await native().prepareAgentSource()
+        return reply.status === "ready" && typeof reply.sourceId === "string" && typeof reply.sourceRevision === "string"
+          ? { sourceId: reply.sourceId, sourceRevision: reply.sourceRevision } : undefined
+      },
+      catch: (cause) => new CalendarUnread({ cause }),
+    }),
+    handOff: (event: AndroidCalendarHandoffEvent) => !present ? fail(absent()) : tryPromise({ try: async () => (await client().insertHandoff(event)).outcome === "Opened", catch: (cause) => new CalendarUnread({ cause }) }),
+    create: (creation: CalendarCreation, creationId: string, separate: boolean) => !present ? succeed(refused) : Effect.orElseSucceed(tryPromise(async (): Promise<Written> => {
+      for (const old of await pending().catch(() => [])) {
+        if (old.creationId !== creationId && old.status === "saved") await acknowledged(old.creationId).catch(() => false)
+      }
+      const calendarId = shelf.get().writableCalendarId ?? "local"
+      const destination = { calendarId, creationId, separateCreation: separate }
+      try {
+        const { status } = await (creation.kind === "Options" ? native().saveOptions({ ...destination, event: creation.event }) : native().save({ ...destination, ...creation.event }))
+        return status === "saved" ? { confirmed: true, known: true } : status === "unknown" ? lost : refused
+      } catch (cause) {
+        return definiteCreateRefusal(cause) ? refused : lost
+      }
+    }), () => lost),
+    created: (creationId: string) => !present ? fail(absent()) : tryPromise({
+      try: async (): Promise<Receipt> => {
+        const row = (await pending()).find((one) => one.creationId === creationId)
+        return { saved: row === undefined ? await acknowledged(creationId).catch(() => false) : row.status === "saved", held: row !== undefined }
+      },
+      catch: (cause) => new CalendarUnread({ cause }),
+    }),
+    acknowledgeSaved: (creationId: string) => !present ? fail(absent()) : tryPromise({ try: () => acknowledged(creationId), catch: (cause) => new CalendarUnread({ cause }) }),
+    dismissCreation: (creationId: string) => !present ? fail(absent()) : tryPromise({
+      try: async (): Promise<Retired> => {
+        const pending = await native().pendingCreations()
+        if (pending.status !== "ready") return "held"
+        const row = (pending.creations ?? []).find((one) => one.creationId === creationId)
+        if (row === undefined) return (await acknowledged(creationId).catch(() => false)) ? "saved" : "dismissed"
+        const { status } = await native().acknowledgeCreation(row.status === "saved" ? { creationId } : { creationId, resolution: "dismissed" })
+        return status === "acknowledged" ? "saved" : status === "dismissed" ? "dismissed" : "held"
+      },
+      catch: (cause) => new CalendarUnread({ cause }),
+    }),
+    update: (pick: CalendarPick, fields: AndroidCalendarEditorFields) => !present ? succeed(refused) : Effect.orElseSucceed(tryPromise(async (): Promise<Written> => {
+      const review = client().review(pick)
+      const inspected = await review.inspectUpdate()
+      return inspected.kind === "ready" ? writtenOf(await review.save(inspected.ticket, fields)) : refused
+    }), () => lost),
+    stage: (pick: CalendarPick, scope: AndroidCalendarDeletionScope) => !present ? succeed<Staged>({ kind: "refused" }) : Effect.orElseSucceed(tryPromise(async (): Promise<Staged> => {
+      const review = client().review(pick)
+      const inspected = await review.inspectDeletion(scope)
+      if (inspected.kind !== "ready") return { kind: inspected.kind === "editor" ? "editor" : "conflict" }
+      const deadline = await review.stageDeletion(inspected.ticket)
+      shelf.update((current) => {
+        const next = new Map(current.staged)
+        next.set(pick.event.id, { review, scope, begin: pick.event.begin, expiresElapsed: deadline.expiresElapsed })
+        return { ...current, staged: next }
+      })
+      return { kind: "ready", window: untilElapsed(deadline.expiresElapsed) }
+    }), (): Staged => {
+      const kept = shelf.get().staged.get(pick.event.id)
+      return kept !== undefined && kept.scope === scope && kept.begin === pick.event.begin ? { kind: "ready", window: untilElapsed(kept.expiresElapsed) } : { kind: "refused" }
+    }),
+    dispatch: (id: string) => !present ? succeed(refused) : Effect.orElseSucceed(tryPromise(async (): Promise<Written> => {
+      const review = dropStaged(id)
+      if (review === undefined) return refused
+      const dispatched = await review.dispatchDeletion().then(writtenOf, (cause: unknown) => (typeof cause === "object" && cause !== null && "_tag" in cause && cause._tag === "CalendarNotAllowed" ? refused : lost))
+      return dispatched
+    }), () => lost),
+    cancel: (id: string) => sync(() => { dropStaged(id) }),
+    review: (run: AgentRun) => !present ? fail(absent()) : tryPromise({ try: (): Promise<Reviewed> => native().executeAgent({ ...run }), catch: (cause) => new CalendarUnread({ cause }) }),
+    cancelReview: (operationId: string) => !present ? Effect.void : Effect.ignore(tryPromise(() => native().cancelAgent({ operationId }))),
+    readAccess: () => !present ? fail(absent()) : tryPromise({ try: async () => (await native().requestWorkflowReadAccess()).status === "granted", catch: (cause) => new CalendarUnread({ cause }) }),
+    readRange: (asked: RangeAsked) => !present ? fail(absent()) : tryPromise({
+      try: async (): Promise<Ranged> => {
+        const reply = await native().readWorkflowRange({ ...asked })
+        return reply.status === "ready" ? { status: "ready", events: reply.events } : { status: reply.status === "permission-required" ? "permission-required" : "unavailable" }
+      },
+      catch: (cause) => new CalendarUnread({ cause }),
+    }),
+    availabilitySources: (input: { readonly timeZone: string }) => !present ? fail(absent()) : tryPromise({ try: () => native().availabilitySources({ ...input }), catch: (cause) => new CalendarUnread({ cause }) }),
+    readAvailability: (request: AvailabilityReadRequest) => !present ? fail(absent()) : tryPromise({ try: () => native().readAvailability({ ...request }), catch: (cause) => new CalendarUnread({ cause }) }),
+  }
+})
+
+/** In a browser: no phone, so no phone calendars. */
+export const browserCalendar = Layer.succeed(PhoneCalendar, {
+  present: false,
+  grant: () => succeed("Denied" as Grant),
+  list: () => fail(absent()),
+  workflowAccess: () => succeed("Denied" as Grant),
+  workflowCalendars: () => fail(absent()),
+  workflowRange: () => fail(absent()),
+  requestAccess: () => fail(absent()),
+  open: () => fail(absent()),
+  inspect: () => fail(absent()),
+  prepareSource: () => fail(absent()),
+  handOff: () => fail(absent()),
+  create: () => succeed(refused),
+  created: () => fail(absent()),
+  acknowledgeSaved: () => fail(absent()),
+  dismissCreation: () => fail(absent()),
+  update: () => succeed(refused),
+  stage: () => succeed<Staged>({ kind: "refused" }),
+  dispatch: () => succeed(refused),
+  cancel: () => Effect.void,
+  review: () => fail(absent()),
+  cancelReview: () => Effect.void,
+  readAccess: () => fail(absent()),
+  readRange: () => fail(absent()),
+  availabilitySources: () => fail(absent()),
+  readAvailability: () => fail(absent()),
+})

@@ -1,0 +1,291 @@
+// spec/app/photos/agent.md, "Story: Let Heir read my library"; spec/app/photos/agent.md, "Story: Let Heir change my photos"
+import type { DeviceOperation, OperationResultOf } from "@elizaos/agent"
+import type { MediaItem } from "@elizaos/os-bridges"
+import * as Library from "../../gen/app__photos.effect.vibe"
+import type { Actor } from "../../gen/app__photos__actor.effect.vibe"
+import * as Assistant from "../../gen/app__photos__agent.effect.vibe"
+import * as Graph from "../../gen/app__photos__memoryGraph.effect.vibe"
+import * as Viewer from "../../gen/app__photos__viewer.effect.vibe"
+import * as Changes from "../../gen/app__photos__changes.effect.vibe"
+import { isIOS, PhotosPort } from "../platform/index.vibe"
+import { say } from "../notices/index.vibe"
+import { reacting, run, started, together, type Job, type SentBy } from "../runtime/index.vibe"
+import { Catalog, type Row } from "./catalog.vibe"
+import { sectionAvailable, showTab } from "./tabs.vibe"
+import * as Shell from "../../gen/app__shell.effect.vibe"
+import { contained } from "../runtime/index.vibe"
+import { From } from "../runtime/index.vibe"
+import { type Sender, fileReceipt } from "../../gen/_machine.ts"
+
+module mediaIds {
+  import { Schema } from "effect"
+  import { MediaId } from "@elizaos/os-bridges"
+
+  /** @throws {never} */
+  export function mediaId(id: string) {
+    const read = Schema.decodeUnknownOption(MediaId)(id)
+    return read._tag === "Some" ? read.value : undefined
+  }
+}
+import { mediaId } from mediaIds
+
+type Names = "photos_filter" | "photos_open" | "photos_album_create" | "photos_share" | "photo_library_search" | "photo_library_inspect" | "photo_library_select" | "photo_library_review"
+type Operation = Extract<DeviceOperation, { type: Names }>
+type Receipt = OperationResultOf<Names>
+
+const changes = { trash: "Trash", share: "Share", favorite: "Favorite", unfavorite: "Unfavorite" } as const
+
+// spec/app/photos/agent.md, "The agent asks for a search by kind, favourites, dates or the Camera and Screenshots albums, or for one item, reading only identities, revisions, kinds, dates and sizes in pixels, never from the lock screen or without access"
+/** Only the shared fields of an item: its identity, revision, kind, date taken and size in pixels. */
+function summary(item: MediaItem) {
+  return {
+    id: item.id, revision: item.mutationRevision ?? item.revision, kind: item.kind,
+    takenAt: [item.takenAt, item.dateTaken, item.taken, item.date].find((date) => date !== undefined && date > 0) ?? 0, width: item.width, height: item.height,
+  }
+}
+
+const unbounded = Number.MAX_SAFE_INTEGER
+
+/** The phone's filter for the narrowing the owner confirmed; none for an album the phone's reviewed read cannot narrow to. */
+const filters: Record<Assistant.Narrowing, { readonly kind?: "image" | "video"; readonly favorites?: boolean } | undefined> = {
+  AllItems: {}, FavouritesOnly: { favorites: true }, NotFavourites: { favorites: false }, VideosOnly: { kind: "video" }, StillsOnly: { kind: "image" },
+  CameraAlbum: undefined, Screenshots: undefined,
+}
+
+effect function accepted(event: Assistant.Event, by: Sender<Actor>) {
+  return try exit((try Assistant.Machine).send(event, by))
+}
+
+effect function read(op: Extract<Operation, { type: "photo_library_search" | "photo_library_inspect" }>, current: Library.Photos) {
+  const { reviewed } = try PhotosPort
+  if (Option.isNone(reviewed)) return undefined
+  const library = try Library.Machine
+  const inspect = op.type === "photo_library_inspect"
+  const id = inspect ? mediaId(op.id) : undefined
+  if (inspect && id === undefined) return undefined
+  const narrowing: Assistant.Narrowing = inspect ? "AllItems" : op.favorites === true ? "FavouritesOnly"
+    : op.favorites === false ? "NotFavourites" : op.kind === "image" ? "StillsOnly" : op.kind === "video" ? "VideosOnly" : "AllItems"
+  const { rows: indexed } = try (try Catalog).displayed()
+  const requestedPhoto = id === undefined ? undefined : (handle(id, current.rows, indexed) ?? indexedHandle(id, indexed))
+  if (inspect && requestedPhoto === undefined) return undefined
+  const fields = { columns: [...Assistant.sharedFields], allowed: true, secure: false }
+  const wanted: Assistant.Event = inspect
+    ? { type: "askInspect", photo: requestedPhoto ?? 0, ...fields }
+    : { type: "askSearch", narrowing, earliest: op.from ?? 0, latest: op.to ?? unbounded, limit: op.limit ?? 20, ...fields }
+  if (!Exit.isSuccess(try accepted(wanted, From.agent))) return undefined
+  const confirmed = try accepted({ type: "confirm", revision: current.revision }, From.owner)
+  if (!Exit.isSuccess(confirmed)) return undefined
+  const ticket = confirmed.value.state.read.ticket
+  const asked = confirmed.value.out[0]
+  let receipt: Receipt | undefined
+  let count = 0
+  if (asked?.tag === "InspectItem" && id !== undefined) {
+    const item = tryPromise(() => reviewed.value.inspect(id, false)) catch () => undefined
+    if (item !== undefined) {
+      receipt = { kind: "photo_library_inspect", item: summary(item) }
+      count = 1
+      fileReceipt("app__photos__agent", "InspectItem", confirmed.value)
+    }
+  } else if (asked?.tag === "SearchLibrary" && filters[asked.narrowing] !== undefined) {
+    const filter = filters[asked.narrowing]
+    const from = asked.earliest === 0 ? undefined : asked.earliest
+    const to = asked.latest === unbounded ? undefined : asked.latest
+    const page = tryPromise(() => reviewed.value.page({ ...filter, from, to, limit: asked.limit, thumbnails: false })) catch () => undefined
+    if (page !== undefined && (page.scope === "full" || page.scope === "partial" || page.scope === "selected") && !page.locked) {
+      const items = page.items.slice(0, asked.limit).map(summary)
+      receipt = { kind: "photo_library_search", scope: page.scope, items, more: page.next !== null }
+      count = items.length
+      fileReceipt("app__photos__agent", "SearchLibrary", confirmed.value)
+    }
+  }
+  const after = try library.get()
+  const allowed = Library.unlocked(after) && after.revision === current.revision
+  const answered = try accepted({ type: "answered", ticket, ok: allowed && receipt !== undefined, rows: allowed ? count : 0 }, From.phone)
+  if (!allowed || !Exit.isSuccess(answered) || receipt === undefined) return undefined
+  fileReceipt("app__photos__agent", "Answer", answered.value)
+  return receipt
+}
+
+function handle(id: string, rows: readonly number[], indexed: ReadonlyMap<number, Row>): number | undefined {
+  return rows.find((number) => indexed.get(number)?.item.id === id)
+}
+
+function indexedHandle(id: string, indexed: ReadonlyMap<number, Row>): number | undefined {
+  for (const [number, row] of indexed) if (row.item.id === id) return number
+  return undefined
+}
+
+// spec/app/photos/index.md, "The owner, or the agent, narrows the Library to favourites, videos, or a search, without changing it"; spec/app/photos/index.md, "The agent can select items the owner is looking at, while no change runs"
+effect function gridInFront() {
+  if (!(try sectionAvailable())) return undefined
+  const state = try (try Library.Machine).get()
+  const available = isIOS() && (try (try Graph.Machine).get()).available
+  return Library.unlocked(state) && Library.showsItems(state)
+    && state.library.status === "Loaded" && !Library.memoryShown(state, available) ? state : undefined
+}
+
+/** Execute a phone proposal the shared coordinator has authorized; destructive/share proposals only show a Photos review. */
+/** Open the Library row `number` in the viewer for the agent, and report it opened once the viewer has read it. */
+effect function openRow(number: number) {
+  const viewer = try Viewer.Machine
+  const reviewing = (try (try Assistant.Machine).get()).stage === "Shown"
+  const sent = try exit(viewer.send({ type: "openItem", photo: number, listed: true, secure: false, only: [], reviewing, origin: "LibraryItem" }, From.agent))
+  if (!Exit.isSuccess(sent)) return undefined
+  const ticket = sent.value.state.read.ticket
+  const waited = try Effect.timeoutOption(
+    Stream.runHead(Stream.filter(viewer.changes, (state) => state.read.ticket !== ticket || state.read.status !== "Loading" || state.open !== number)),
+    "10 seconds",
+  )
+  const response = Option.flatten(waited)
+  const opened: Receipt | undefined = Option.isSome(response) && response.value.read.ticket === ticket && response.value.read.status === "Loaded" && response.value.open === number
+    ? { kind: "photos_open", opened: true } : undefined
+  return opened
+}
+
+const kindOf = (row: Row | undefined) => row?.kind === "phone" ? row.item.kind : "image"
+
+// spec/app/photos/index.md, "The owner, or the agent, narrows the Library to favourites, videos, or a search, without changing it"
+/** Bring Photos in front on its Library and open the newest item the grid lists, of `kind` where the owner asked for a photo or a video. */
+effect function openNewest(kind: "image" | "video" | undefined) {
+  const shell = try Shell.Machine
+  if (!Shell.showing(try shell.get(), "Photos") && !(try contained(shell.send({ type: "openView", view: "Photos" }), "opening Photos"))) return undefined
+  if (!(try showTab("Library"))) return undefined
+  const now = try (try Library.Machine).get()
+  const { rows } = try (try Catalog).displayed()
+  const number = now.rows.find((one) => kind === undefined || kindOf(rows.get(one)) === kind)
+  return number === undefined ? undefined : try openRow(number)
+}
+
+export effect function photoAction(input: DeviceOperation): (Receipt | undefined)!!(PhotosPort | Catalog | Library.Machine | Viewer.Machine | Assistant.Machine | Shell.Machine | Effect.Services<ReturnType<typeof gridInFront>> | Effect.Services<ReturnType<typeof showTab>>) {
+  if (input.type === "photos_open" && "newest" in input) return try openNewest(input.kind)
+  const library = try Library.Machine
+  const viewer = try Viewer.Machine
+  const now = try library.get()
+  if (!Library.unlocked(now) || now.library.status !== "Loaded") return undefined
+  const { rows } = try (try Catalog).displayed()
+  switch (input.type) {
+    case "photo_library_search":
+    case "photo_library_inspect":
+      return try read(input, now)
+    case "photos_open": {
+      const number = handle(input.id, now.rows, rows)
+      return number === undefined ? undefined : try openRow(number)
+    }
+    case "photo_library_select": {
+      const grid = try gridInFront()
+      if (grid === undefined || grid.library.ticket !== now.library.ticket) return undefined
+      const uniqueIds = [...new Set(input.ids)]
+      const selected = [...new Set(uniqueIds.flatMap((id) => {
+        const number = handle(id, grid.rows, rows)
+        return number === undefined ? [] : [number]
+      }))]
+      if (selected.length === 0) return { kind: "photo_library_select", selected: 0, missing: uniqueIds.length }
+      const result = try exit(library.send({ type: "agentSelect", items: selected }, From.agent))
+      if (!Exit.isSuccess(result)) return undefined
+      const shown = try gridInFront()
+      return shown?.library.ticket === grid.library.ticket && shown.selecting
+        && shown.selected.length === selected.length && selected.every((item) => shown.selected.includes(item))
+        ? { kind: "photo_library_select", selected: selected.length, missing: uniqueIds.length - selected.length } : undefined
+    }
+    case "photos_filter": {
+      if (input.favorite === false || input.kind === "image" || input.from !== undefined || input.to !== undefined) return undefined
+      const requested = [input.favorite === true, input.kind === "video", input.text !== undefined && input.text !== "", input.album !== undefined].filter(Boolean).length
+      if (requested > 1) return undefined
+      if (input.album !== undefined) return undefined
+      const narrowing = input.favorite === true ? "Favorites" : input.kind === "video" ? "Videos" : input.text ? "Matching" : "Everything"
+      const query = input.text ?? ""
+      const grid = try gridInFront()
+      if (grid?.tab !== "Library") return undefined
+      if (grid.filter === narrowing && grid.query === query) {
+        return { kind: "photos_filter", shown: grid.rows.length, more: grid.more }
+      }
+      const selected = try exit(library.send({ type: "narrow", narrowing, query }, From.agent))
+      if (!Exit.isSuccess(selected)) return undefined
+      const ticket = selected.value.state.library.ticket
+      const waited = try Effect.timeoutOption(
+        Stream.runHead(Stream.filter(library.changes, (state) => state.library.ticket !== ticket || state.library.status !== "Loading" || !state.visible)),
+        "10 seconds",
+      )
+      if (Option.isNone(Option.flatten(waited))) return undefined
+      const shown = try gridInFront()
+      return shown?.library.ticket === ticket && shown.tab === "Library" && shown.filter === narrowing && shown.query === query
+        ? { kind: "photos_filter", shown: shown.rows.length, more: shown.more } : undefined
+    }
+    case "photo_library_review":
+    case "photos_album_create":
+    case "photos_share": {
+      if (!Library.still(now)) return undefined
+      const view = try viewer.get()
+      let picked: number[]
+      let missing = 0
+      if (input.type === "photo_library_review") {
+        const seen = new Set<string>()
+        const resolved: number[] = []
+        for (const item of input.items) {
+          if (seen.has(item.id)) return undefined
+          seen.add(item.id)
+          const number = handle(item.id, now.rows, rows)
+          if (number === undefined) return undefined
+          const row = rows.get(number)
+          if (row?.kind !== "phone" || (row.item.mutationRevision ?? row.item.revision) !== item.revision) return undefined
+          resolved.push(number)
+        }
+        picked = [...new Set(resolved)]
+        if (picked.length !== input.items.length || picked.length === 0) return undefined
+      } else {
+        const ids = [...new Set(input.ids ?? [])]
+        const selected = "selected" in input && input.selected === true
+        picked = selected ? [view.open].filter((id) => id > 0 && now.rows.includes(id))
+          : [...new Set(ids.flatMap((id) => {
+            const number = handle(id, now.rows, rows)
+            return number === undefined ? [] : [number]
+          }))]
+        missing = selected ? 0 : ids.length - picked.length
+        if (picked.length === 0) return undefined
+      }
+      if (input.type === "photos_album_create") {
+        const letters = Array.from(input.name).length
+        if (letters < 1 || letters > 80 || now.made.length >= 24) return undefined
+      }
+      const facts = { items: picked, basis: now.revision, revision: now.revision, listed: true, running: Changes.running(now.job), allowed: true, secure: false }
+      const event: Assistant.Event = input.type === "photos_album_create"
+        ? { type: "proposeAlbum", name: input.name, letters: Array.from(input.name).length, ...facts }
+        : { type: "propose", change: input.type === "photos_share" ? "Share" : changes[input.action], ...facts }
+      const sent = try accepted(event, From.agent)
+      if (!Exit.isSuccess(sent) || sent.value.state.stage !== "Shown") return undefined
+      return input.type === "photo_library_review"
+        ? { kind: input.type, status: "review_opened", action: input.action, count: picked.length }
+        : { kind: input.type, status: "review_opened", count: picked.length, missing }
+    }
+    default:
+      return undefined
+  }
+}
+
+type AgentCarryNeeds = Library.Machine | Effect.Services<ReturnType<typeof say>>
+
+function carry(fx: Assistant.Effect): Job<Assistant.Event, AgentCarryNeeds, SentBy<Actor>> {
+  return match (fx) {
+    when { tag: "Hand", let change, let items, let basis }: run("apply", effect {
+      const sent = try exit((try Library.Machine).send({ type: "confirmProposal", change, items, basis }, From.owner))
+      if (Exit.isFailure(sent)) try say("Couldn’t apply the confirmed photo change.", true)
+    }, From.phone);
+    when { tag: "HandAlbum", let name, let letters, let items, let basis }: run("album", effect {
+      const sent = try exit((try Library.Machine).send({ type: "confirmAlbum", name, letters, items, basis }, From.owner))
+      if (Exit.isFailure(sent)) try say("Couldn’t create the confirmed album.", true)
+    }, From.phone);
+    when { tag: "SearchLibrary" }: run("search", Effect.void, From.phone);
+    when { tag: "InspectItem" }: run("inspect", Effect.void, From.phone);
+    when { tag: "Answer" }: run("answer", Effect.void, From.phone);
+  }
+}
+
+const leaving = started(effect {
+  const library = try Library.Machine
+  const agent = try Assistant.Machine
+  try Stream.runForEach(Stream.changes(Stream.map(library.changes, Library.unlocked)), effect (unlocked) => {
+    if (!unlocked) try ignore(agent.send({ type: "leave" }, From.phone))
+  })
+}, "Photos agent review visibility")
+
+export const agentPhotos = together(reacting(Assistant, { carry }), leaving)

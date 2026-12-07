@@ -1,0 +1,392 @@
+// spec/app/account/google.md, "Story: See my Google accounts"; spec/app/account/google.md, "Story: Connect a Google account"; spec/app/account/google.md, "Story: Disconnect a Google account"; spec/app/account/access.md, "Story: Decide what the agent may change in Google"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import * as Access from "../../gen/app__account__access.effect.vibe"
+import * as Google from "../../gen/app__account__google.effect.vibe"
+import * as Session from "../../gen/app__account__session.effect.vibe"
+import * as Prefs from "../../gen/app__settings__preferences.effect.vibe"
+import { afterMailSignIn, leaseRefusalReason } from "../../gen/app__platform.effect.vibe"
+import { Cloud, Device, Refused, ask, choicesDocument, googleConnectReturn, mailSignIn, native, parseGoogleAuthUrl, preferenceKeys } from "../platform/index.vibe"
+import { From, type Job, type SentBy, answer, contained, due, reacting, run, started, together, untimed } from "../runtime/index.vibe"
+import { AccountShelf, type ConnectedGoogleAccount } from "./bridge.vibe"
+import { accountIdNumber } from "./clock.vibe"
+
+const GoogleAccountEntry = Schema.Struct({
+  connected: Schema.Boolean,
+  identity: Schema.NullOr(Schema.Struct({ email: Schema.String })),
+  grantedCapabilities: Schema.Array(Schema.String),
+  connectionId: Schema.NullOr(Schema.String),
+  linkedAt: Schema.NullOr(Schema.String),
+})
+
+const GoogleAccountsList = Schema.Array(GoogleAccountEntry)
+
+function linkFromCaps(id: number, caps: ReadonlyArray<string>): Google.Link {
+  const modify = caps.includes("google.gmail.manage") || caps.includes("google.gmail.drafts")
+  const read = modify || caps.includes("google.gmail.triage") || caps.includes("google.gmail.mailbox")
+  const send = caps.includes("google.gmail.send")
+  return { id, read, modify, send }
+}
+
+function mappedAccounts(entries: ReadonlyArray<{ readonly connected: boolean; readonly identity: { readonly email: string } | null; readonly grantedCapabilities: ReadonlyArray<string>; readonly connectionId: string | null; readonly linkedAt: string | null }>): {
+  readonly links: Google.Link[]
+  readonly display: ReadonlyArray<ConnectedGoogleAccount>
+} {
+  const links: Google.Link[] = []
+  const display: ConnectedGoogleAccount[] = []
+  for (const item of entries) {
+    if (!item.connected) continue
+    const grantId = item.connectionId ?? ""
+    const email = item.identity?.email ?? ""
+    const key = grantId || email
+    if (key === "") continue
+    const id = accountIdNumber(key)
+    const link = linkFromCaps(id, item.grantedCapabilities)
+    links.push(link)
+    display.push({ id, grantId, email, linkedAt: item.linkedAt ?? "", read: link.read, modify: link.modify, send: link.send })
+  }
+  return { links, display }
+}
+
+type GoogleCapability = "google.basic_identity" | "google.calendar.read" | "google.calendar.write" | "google.gmail.drafts" | "google.gmail.mailbox" | "google.gmail.manage" | "google.gmail.send" | "google.gmail.triage"
+
+schema GoogleConnectReply { authUrl: string }
+
+// spec/app/account/google.md, "Connecting is the owner's, opens a new visit, only once the accounts are known, and never asks for less than an account already allows"
+/** Google's consent page for `capabilities`, as the cloud answers the phone's device key or the browser's session, or nothing where it did not. */
+effect function initiateGoogleConnect(capabilities: ReadonlyArray<GoogleCapability>): (string | undefined)!!Cloud {
+  return effect {
+    const redirectUrl = native() ? try googleConnectReturn() : undefined
+    const body = redirectUrl === undefined ? { capabilities } : { capabilities, redirectUrl }
+    const reply = try ask(Cloud, HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post("/api/v1/eliza/google/connect/initiate"), body), GoogleConnectReply)
+    return parseGoogleAuthUrl(reply.authUrl)?.href
+  } catch () => undefined
+}
+
+effect function requestGoogleDisconnect(grantId: string): void!!Cloud {
+  const cloud = try Cloud
+  try ignore(timeout(cloud.call(HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post("/api/v1/eliza/google/disconnect"), { grantId })), "10 seconds"))
+}
+
+effect function finishGoogleTab(tab: number, result: Google.Result): void!!Google.Machine {
+  const google = try Google.Machine
+  if (Google.canReturned(try google.get(), tab)) {
+    try contained(google.send({ type: "returned", tab, result }), "google consent returned")
+  }
+}
+
+effect function finishGoogleDisconnect(ticket: number): void!!Google.Machine {
+  const google = try Google.Machine
+  if (Google.canDisconnectAnswered(try google.get(), ticket)) {
+    try contained(google.send({ type: "disconnectAnswered", ticket }), "google disconnect answered")
+  }
+}
+
+/** The consent tab Account opened, so a return to Heir settles only the visit it began, and whether Android held the last accounts read back for the mail lease. */
+export service GoogleConsent {
+  leaseNeeded(): boolean
+  setLeaseNeeded(needed: boolean): void!!
+  isOpened(tab: number): boolean!!
+  open(tab: number, authUrl: string): boolean!!(AccountShelf | Google.Machine)
+  visiting(openTab: number): void!!
+}
+
+const googleConsentLive = Layer.sync(GoogleConsent, () => {
+  let openedTab = 0
+  let leaseRequired = false
+  return {
+    leaseNeeded: () => leaseRequired,
+    setLeaseNeeded: (needed: boolean) => sync(() => { leaseRequired = needed }),
+    isOpened: (tab: number) => sync(() => tab > 0 && openedTab === tab),
+    effect open(tab: number, authUrl: string) {
+      const google = try Google.Machine
+      const shelf = try AccountShelf
+      if (!Google.canReturned(try google.get(), tab)) return false
+      if (try shelf.openExternal(authUrl)) {
+        openedTab = tab
+        return true
+      }
+      try finishGoogleTab(tab, "Broken")
+      return false
+    },
+    visiting: (openTab: number) => sync(() => { if (openedTab !== 0 && openTab !== openedTab) openedTab = 0 }),
+  }
+})
+
+/** Refresh Google accounts on an owner tap, upgrading the phone's mail lease first when Android held reads back for it. */
+export effect function refreshGoogleAccounts(signIn: number): void!!(Google.Machine | GoogleConsent) {
+  const google = try Google.Machine
+  const consent = try GoogleConsent
+  if (!Google.canRefresh(try google.get(), signIn)) return
+  if (consent.leaseNeeded()) {
+    const next = afterMailSignIn(try mailSignIn())
+    if (next === "StayAsItWas") return
+  }
+  if (Google.canRefresh(try google.get(), signIn)) {
+    try contained(google.send({ type: "refresh", signIn }), "refresh google accounts")
+  }
+}
+
+effect function readGoogleAccounts(check: number): Google.Event!!(Cloud | AccountShelf | GoogleConsent) {
+  const cloud = try Cloud
+  const shelf = try AccountShelf
+  const consent = try GoogleConsent
+  let heldForLease = false
+  const listed = ask(Cloud, HttpClientRequest.get("/api/v1/eliza/google/accounts"), GoogleAccountsList) catch (cause) => {
+    if (cause instanceof Refused && cause.reason === leaseRefusalReason) heldForLease = true
+    return undefined
+  }
+  if (listed !== undefined) {
+    try consent.setLeaseNeeded(false)
+    const mapped = mappedAccounts(listed)
+    try shelf.update((now) => ({ ...now, googleAccounts: mapped.display }))
+    return { type: "listed", ticket: check, ok: true, links: mapped.links } satisfies Google.Event
+  }
+  const single = timeout(tryPromise(() => cloud.client.googleStatus()), "10 seconds") catch () => undefined
+  if (single !== undefined) {
+    try consent.setLeaseNeeded(false)
+    const mapped = mappedAccounts([single])
+    try shelf.update((now) => ({ ...now, googleAccounts: mapped.display }))
+    return { type: "listed", ticket: check, ok: true, links: mapped.links } satisfies Google.Event
+  }
+  try consent.setLeaseNeeded(heldForLease)
+  return { type: "listed", ticket: check, ok: false, links: [] } satisfies Google.Event
+}
+
+effect function openGoogleConsent(tab: number, read: boolean, modify: boolean, send: boolean): void!!(Cloud | AccountShelf | Google.Machine | GoogleConsent) {
+  const capabilities: GoogleCapability[] = ["google.basic_identity", "google.calendar.read", "google.calendar.write"]
+  if (read || modify) capabilities.push("google.gmail.triage", "google.gmail.mailbox")
+  if (modify) capabilities.push("google.gmail.manage", "google.gmail.drafts")
+  if (send) capabilities.push("google.gmail.send")
+  const authUrl = try initiateGoogleConnect(capabilities)
+  if (authUrl === undefined) try finishGoogleTab(tab, "Broken")
+  else try (try GoogleConsent).open(tab, authUrl)
+}
+
+effect function disconnectGoogleAccount(ticket: number, account: number): void!!GooglePorts {
+  const shelf = try AccountShelf
+  if (!Google.canDisconnectAnswered(try (try Google.Machine).get(), ticket)) return
+  const grantId = shelf.snapshot().googleAccounts.find((item) => item.id === account)?.grantId
+  if (grantId) try requestGoogleDisconnect(grantId)
+  try finishGoogleDisconnect(ticket)
+}
+
+type GooglePorts = Cloud | AccountShelf | Google.Machine | GoogleConsent
+
+function carryGoogle(fx: Google.Effect): Job<Google.Event, GooglePorts, []> {
+  return match (fx) {
+    when { tag: "ReadAccounts", let check }: answer("read google accounts", readGoogleAccounts(check), { type: "listed", ticket: check, ok: false, links: [] });
+    when { tag: "OpenConsent", let tab, let read, let modify, let send }: run("open google consent", openGoogleConsent(tab, read, modify, send));
+    when { tag: "Disconnect", let ticket, let account }: run("disconnect google", disconnectGoogleAccount(ticket, account));
+    when { tag: "PauseSync", let account }: run(`pause sync ${account}`, effect {
+      try (try AccountShelf).update((now) => ({
+        ...now,
+        pausedSyncAccounts: now.pausedSyncAccounts.includes(account) ? now.pausedSyncAccounts : [...now.pausedSyncAccounts, account],
+      }))
+    });
+    when { tag: "ResumeSync", let account }: run(`resume sync ${account}`, effect {
+      try (try AccountShelf).update((now) => ({
+        ...now,
+        pausedSyncAccounts: now.pausedSyncAccounts.filter((one) => one !== account),
+      }))
+    });
+    when { tag: "Forget", let account }: run(`forget mail ${account}`, effect {
+      try (try AccountShelf).update((now) => ({
+        ...now,
+        forgottenMailAccounts: now.forgottenMailAccounts.includes(account) ? now.forgottenMailAccounts : [...now.forgottenMailAccounts, account],
+      }))
+    });
+  }
+}
+
+function googleTimers(state: Google.Google) {
+  return state.tab.open
+    ? [due<Google.Event, []>("googleConsentTimeout", state.tab.at + Google.consentLimit, { type: "consentTimedOut", now: untimed })]
+    : []
+}
+
+const resumeGoogleConsent = started(effect {
+  const device = try Device
+  const google = try Google.Machine
+  const session = try Session.Machine
+  const consent = try GoogleConsent
+  try Stream.runForEach(Stream.filter(device.visible, (shown) => shown), effect () => {
+    const current = try google.get()
+    if (Google.canResumed(current) && (try consent.isOpened(current.tab.number))) {
+      try contained(google.send({ type: "resumed" }), "google consent resumed")
+      return
+    }
+    const signIn = Session.currentSignIn(try session.get())
+    if (signIn > 0 && !current.tab.open && (current.list.status === "Failed" || current.note === "Unconfirmed") && Google.canRefresh(current, signIn)) {
+      try contained(google.send({ type: "refresh", signIn }), "auto refresh google on resume")
+    }
+  })
+}, "google consent resume watcher")
+
+const watchGoogleTabClosed = started(effect {
+  const google = try Google.Machine
+  const consent = try GoogleConsent
+  try Stream.runForEach(google.changes, effect (state) => {
+    try consent.visiting(state.tab.open ? state.tab.number : 0)
+  })
+}, "google consent tab watcher")
+
+// spec/app/account/google.md, "A restart keeps the accounts last read back for the sign-in still saved, orphans an open visit, leaves a disconnect in flight unconfirmed, and reads the accounts again; with no sign-in it keeps nothing"
+/** Connected Google accounts, OAuth consent browser visit, and disconnect readback machine. */
+export const googleMachine = together(
+  googleConsentLive,
+  reacting(Google, { keep: 1, open: effect {
+    return [{ type: "restart", signIn: Session.currentSignIn(try (try Session.Machine).get()) }] as const
+  }, carry: carryGoogle, timers: googleTimers }),
+  resumeGoogleConsent,
+  watchGoogleTabClosed,
+)
+
+function accessStorageKey(account: number): string {
+  return `heir/account/google-access/${account}@1`
+}
+
+type AccessPorts = KeyValueStore.KeyValueStore | Device | Session.Machine
+
+effect function readStoredAccountAccess(account: number): ({ readonly mail: boolean; readonly calendar: boolean } | undefined)!!KeyValueStore.KeyValueStore {
+  if (account <= 0) return undefined
+  const raw = (try KeyValueStore.KeyValueStore).get(accessStorageKey(account)) catch () => undefined
+  if (raw === undefined) return undefined
+  const decoded = Schema.decodeUnknownOption(Schema.fromJsonString(Access.Schemas.Access))(raw)
+  return Option.isSome(decoded) ? decoded.value : undefined
+}
+
+effect function syncPreferencesGoogleConsent(mail: boolean, calendar: boolean, reloadPrefs: boolean): void!!KeyValueStore.KeyValueStore {
+  const store = try KeyValueStore.KeyValueStore
+  const ctx = try Effect.context<never>()
+  const prefsOpt = Context.getOption(ctx, Prefs.Machine)
+  const own = store.get(preferenceKeys.choices) catch () => undefined
+  const previous = own === undefined ? (store.get(preferenceKeys.previousChoices) catch () => undefined) : undefined
+  if (own === undefined && previous === undefined && Option.isNone(prefsOpt)) return
+  const current = choicesDocument(own, previous)
+  if (current === undefined) return
+  const hadMail = current.shares.includes("GmailChanges")
+  const hadCalendar = current.shares.includes("CalendarEdits")
+  if (hadMail === mail && hadCalendar === calendar) return
+  const other = current.shares.filter((share) => share !== "GmailChanges" && share !== "CalendarEdits")
+  const shares = [
+    ...other,
+    ...(mail ? ["GmailChanges" as const] : []),
+    ...(calendar ? ["CalendarEdits" as const] : []),
+  ]
+  try ignore(store.set(preferenceKeys.choices, JSON.stringify({ ...current, shares })))
+  if (reloadPrefs && Option.isSome(prefsOpt)) {
+    const state = try prefsOpt.value.get()
+    if (Prefs.canOpened(state, untimed, "Phone")) {
+      try contained(prefsOpt.value.send({ type: "opened", at: untimed }, From.phone), "syncing privacy preferences with Google access")
+    }
+  }
+}
+
+/** Keeps native Google write consent and Settings privacy aligned across sign-out and account switches. */
+export effect function syncAgentConsentForSignIn(signIn: number, account: number): void!!(Device | KeyValueStore.KeyValueStore) {
+  const device = try Device
+  if (signIn <= 0 || account <= 0) {
+    try ignore(device.agentConsent({ gmailChanges: false, calendarEdits: false }))
+    try syncPreferencesGoogleConsent(false, false, true)
+    return
+  }
+  const stored = try readStoredAccountAccess(account)
+  if (stored !== undefined) {
+    try ignore(device.agentConsent({ gmailChanges: stored.mail, calendarEdits: stored.calendar }))
+    try syncPreferencesGoogleConsent(stored.mail, stored.calendar, true)
+  }
+}
+
+effect function readAgentAccess(check: number): Access.Event!!AccessPorts {
+  const session = try (try Session.Machine).get()
+  if (session.account <= 0) {
+    return { type: "accessRead", ticket: check, ok: true, mail: false, calendar: false }
+  }
+  const stored = try readStoredAccountAccess(session.account)
+  if (stored !== undefined) {
+    return { type: "accessRead", ticket: check, ok: true, mail: stored.mail, calendar: stored.calendar }
+  }
+  const ctx = try Effect.context<never>()
+  const prefsOpt = Context.getOption(ctx, Prefs.Machine)
+  if (Option.isSome(prefsOpt)) {
+    const prefs = try prefsOpt.value.get()
+    if (prefs.document.read.status === "Loaded") {
+      return {
+        type: "accessRead",
+        ticket: check,
+        ok: true,
+        mail: Prefs.allows(prefs, "GmailChanges"),
+        calendar: Prefs.allows(prefs, "CalendarEdits"),
+      }
+    }
+  }
+  return { type: "accessRead", ticket: check, ok: true, mail: false, calendar: false }
+}
+
+effect function saveAgentAccess(ticket: number, mail: boolean, calendar: boolean): Access.Event!!AccessPorts {
+  const device = try Device
+  const store = try KeyValueStore.KeyValueStore
+  const session = try (try Session.Machine).get()
+  const enforced = try device.agentConsent({ gmailChanges: mail, calendarEdits: calendar })
+  if (!enforced) {
+    return { type: "accessSaved", ticket, ok: false }
+  }
+  if (session.account > 0) {
+    const written = effect {
+      try store.set(accessStorageKey(session.account), JSON.stringify({ mail, calendar }))
+      return true
+    } catch () => false
+    if (written) try syncPreferencesGoogleConsent(mail, calendar, true)
+    return { type: "accessSaved", ticket, ok: written }
+  }
+  try syncPreferencesGoogleConsent(mail, calendar, true)
+  return { type: "accessSaved", ticket, ok: true }
+}
+
+function carryAccess(fx: Access.Effect): Job<Access.Event, AccessPorts, SentBy<Access.Sender>> {
+  return match (fx) {
+    when { tag: "ReadAccess", let check }: answer("read google access", readAgentAccess(check), { type: "accessRead", ticket: check, ok: false, mail: false, calendar: false }, From.phone);
+    when { tag: "SaveAccess", let ticket, let mail, let calendar }: answer("save google access", saveAgentAccess(ticket, mail, calendar), { type: "accessSaved", ticket, ok: false }, From.phone);
+  }
+}
+
+const syncAccessFromPrefs = started(effect {
+  const ctx = try Effect.context<never>()
+  const prefsOpt = Context.getOption(ctx, Prefs.Machine)
+  if (Option.isNone(prefsOpt)) return
+  const access = try Access.Machine
+  const session = try Session.Machine
+  const store = try KeyValueStore.KeyValueStore
+  let lastSavedTicket = 0
+  const snapshots = Stream.changesWith(
+    Stream.map(prefsOpt.value.changes, (state) => ({
+      loaded: state.document.read.status === "Loaded",
+      saveLoaded: state.saving.read.status === "Loaded",
+      saveTicket: state.saving.read.ticket,
+      mail: Prefs.allows(state, "GmailChanges"),
+      calendar: Prefs.allows(state, "CalendarEdits"),
+    })),
+    (a, b) => a.loaded === b.loaded && a.saveLoaded === b.saveLoaded && a.saveTicket === b.saveTicket && a.mail === b.mail && a.calendar === b.calendar,
+  )
+  try Stream.runForEach(snapshots, effect (snap) => {
+    if (!snap.loaded) return
+    const ses = try session.get()
+    if (ses.account <= 0) return
+    if (snap.saveLoaded && snap.saveTicket > lastSavedTicket) {
+      lastSavedTicket = snap.saveTicket
+      try ignore(store.set(accessStorageKey(ses.account), JSON.stringify({ mail: snap.mail, calendar: snap.calendar })))
+    }
+    const current = try access.get()
+    if (current.saving || !Access.canReadAccess(current, "Phone")) return
+    const shown = Access.shown(current)
+    if (current.read.status !== "Loaded" || shown.mail !== snap.mail || shown.calendar !== snap.calendar) {
+      try contained(access.send({ type: "readAccess" }, From.phone), "refreshing Google access from privacy preferences")
+    }
+  })
+}, "syncing Google access with privacy preferences")
+
+/** Per-sign-in agent Google write toggles (mail changes and calendar edits), unified with Settings Privacy and enforced via Device.agentConsent. */
+export const accessMachine = together(
+  reacting(Access, { keep: 1, open: [{ type: "restart" }, From.phone], carry: carryAccess }),
+  syncAccessFromPrefs,
+)

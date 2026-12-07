@@ -1,0 +1,968 @@
+package es.heir.phone.overlay;
+
+import es.heir.phone.HeirAgentService;
+import es.heir.phone.HeirCoreSpeechHost;
+import es.heir.phone.SpokenDomainNormalizer;
+import es.heir.phone.ipc.HeirPreferencesProvider;
+import es.heir.phone.control.HeirAccessibilityService;
+import es.heir.phone.control.HeirControlBridgeClient;
+import es.heir.phone.control.HeirControlPolicy;
+import es.heir.phone.ipc.HeirIpcContract;
+import es.heir.phone.localllm.HeirLocalInferenceHost;
+import ai.eliza.os.agent.AgentChannel;
+import ai.eliza.os.agent.AgentService;
+import ai.eliza.os.agent.ChannelPolicy.CallerKind;
+import ai.eliza.os.agent.ChannelPolicy.Outcome;
+import ai.eliza.os.agent.ChannelPolicy.OutcomeKind;
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.util.Log;
+import android.view.Display;
+import java.io.IOException;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * In-process chat, voice, screen-context, and device-control client for the native floating Ask Arthur UI.
+ * Routes turns directly over {@link AgentService#channel()} (serving both local Gemma 4 and Cloud LLM),
+ * reuses headless {@link HeirCoreSpeechHost} honoring independent {@code heir.voiceMode}, and attaches
+ * policy-gated screen context and optional {@code mmproj} vision descriptions.
+ */
+public final class HeirOverlayChatClient implements AutoCloseable {
+    private static final String TAG = "HeirOverlayChat";
+    private static final String KEY_VOICE_MODE = "heir.voiceMode";
+    private static final String VOICE_CAPTURE_PLUGIN = "HeirVoiceCloud";
+    private static final String VOICE_TRANSCRIBE_METHOD = "transcribeLocalRecording";
+    private static final int MAX_LOCAL_TTS_CHARS = 500;
+    private static final long CONTROL_TIMEOUT_MS = 10_000L;
+    private static final long CHAT_TIMEOUT_MS = 180_000L;
+    private static final String TURN_FAILED = "Heir could not complete that turn.";
+    private static final int MAX_CONTEXT_NODES = 24;
+    private static final int MAX_CONTROL_OPS = 12;
+    private static final long DEFAULT_LEASE_MS = 180_000L;
+    private static final int MAX_SCREEN_REQUEST_UNITS = 4_500;
+    private static final Pattern NAMED_SCREEN_REQUEST = Pattern.compile(
+        "(?i:press|tap|click) \\S.{0,119}|(?i:fill) \\S.{0,119}? (?i:with) \\S.*"
+    );
+    private static final Pattern SCREEN_REQUEST_BREAK = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]");
+    private static final Pattern CHAT_PHRASE_PREFIX = Pattern.compile("^(?i:press release|tap into|fill me in)\\b");
+
+    @FunctionalInterface
+    interface SpeechDispatch {
+        boolean dispatch(
+            String pluginName,
+            String methodName,
+            String callId,
+            JSONObject options,
+            java.util.function.Consumer<JSONObject> resolve,
+            java.util.function.BiConsumer<String, String> reject
+        );
+    }
+
+    @FunctionalInterface
+    interface NotesReader {
+        void read(Consumer<HeirNativeScreen.Description> reply);
+    }
+
+    record CoreScreenAccess(BooleanSupplier current, BooleanSupplier admittedOwnedApp,
+        Consumer<HeirCoreScreenTurn> run, Supplier<Runnable> yieldFocus) {}
+
+    /** Callback receiving streamed assistant replies, voice transcripts, and control state updates. */
+    public interface Listener {
+        void onAssistantDelta(String accumulatedText);
+        void onAssistantDone(String finalText, boolean spoken);
+        void onAssistantError(String message);
+        void onVoiceState(boolean listening, String statusText);
+        void onVoiceTranscript(String transcript);
+        void onLeaseRequested(String packageName, String appLabel);
+        void onControlState(boolean active, String packageName, String label, int usedOps, int maxOps);
+        default void onScreenReview(String title, String detail, Consumer<Boolean> choose) { choose.accept(false); }
+    }
+
+    /** Policy-gated screen context captured before expanding the Ask Arthur sheet. */
+    public static final class ScreenSnapshot {
+        public final String packageName;
+        public final String appLabel;
+        public final String webUri;
+        public final boolean protectedScreen;
+        public final boolean blockedTarget;
+        public final String summary;
+        public final int readableNodes;
+
+        ScreenSnapshot(
+            String packageName,
+            String appLabel,
+            String webUri,
+            boolean protectedScreen,
+            boolean blockedTarget,
+            String summary,
+            int readableNodes
+        ) {
+            this.packageName = packageName;
+            this.appLabel = appLabel;
+            this.webUri = webUri;
+            this.protectedScreen = protectedScreen;
+            this.blockedTarget = blockedTarget;
+            this.summary = summary;
+            this.readableNodes = readableNodes;
+        }
+
+        public boolean canShare() {
+            return !protectedScreen && !blockedTarget && !packageName.isEmpty();
+        }
+    }
+
+    private final Context appContext;
+    private final Listener listener;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "HeirOverlayChatWorker");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final HeirControlBridgeClient bridgeClient;
+    private final AtomicReference<AgentChannel.Call> activeCall = new AtomicReference<>();
+    private final AtomicReference<HeirCoreScreenTurn> activeCoreTurn = new AtomicReference<>();
+    private final AtomicReference<String> latestSpeechRequest = new AtomicReference<>();
+    private final AtomicBoolean listening = new AtomicBoolean(false);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Object speechLock = new Object();
+
+    private final SpeechDispatch speechDispatchOverride;
+    private HeirCoreSpeechHost speechHost;
+    private volatile String conversationId = "";
+    private volatile String conversationRoom = "";
+    private volatile String activeRecordingId = "";
+
+    public HeirOverlayChatClient(Context context, Listener listener) {
+        this(context, listener, null);
+    }
+
+    HeirOverlayChatClient(Context context, Listener listener, SpeechDispatch speechDispatchOverride) {
+        this.appContext = context.getApplicationContext();
+        this.listener = listener;
+        this.bridgeClient = new HeirControlBridgeClient(this.appContext);
+        this.speechDispatchOverride = speechDispatchOverride;
+    }
+
+    /** Captures a policy-gated snapshot of the underlying application before sheet expansion. */
+    public ScreenSnapshot captureUnderlyingScreen() {
+        HeirAccessibilityService service = HeirAccessibilityService.live();
+        if (service == null) {
+            return new ScreenSnapshot("", "", null, false, false, "", 0);
+        }
+        String previousPackage = service.currentForegroundPackage();
+        if (HeirNativeScreen.isOwnedScreenPackage(previousPackage)) {
+            return new ScreenSnapshot(previousPackage, resolveAppLabel(previousPackage), null, false, true, "", 0);
+        }
+        HeirAccessibilityService.CapturedObservation obs = service.captureObservation(false, 40);
+        if (obs == null) {
+            return new ScreenSnapshot("", "", null, false, false, "", 0);
+        }
+        String pkg = obs.packageName == null ? "" : obs.packageName.trim();
+        boolean protectedScreen = obs.protection != HeirControlPolicy.ScreenProtection.ScreenClear;
+        boolean blocked = pkg.isEmpty() || HeirNativeScreen.isOwnedScreenPackage(pkg)
+            || HeirControlPolicy.isBlockedTarget(pkg, obs.activityName);
+        String label = resolveAppLabel(pkg);
+        if (protectedScreen || blocked) {
+            return new ScreenSnapshot(pkg, label, null, protectedScreen, blocked, "", 0);
+        }
+        StringBuilder summary = new StringBuilder();
+        summary.append("App: ").append(label).append(" (").append(pkg).append(")");
+        if (obs.webUri != null && !obs.webUri.isBlank()) {
+            summary.append("\nURL: ").append(obs.webUri.trim());
+        }
+        int readable = 0;
+        List<HeirAccessibilityService.SerializedNode> nodes = obs.nodes;
+        if (nodes != null && !nodes.isEmpty()) {
+            StringBuilder items = new StringBuilder();
+            for (HeirAccessibilityService.SerializedNode node : nodes) {
+                if (node == null || node.sensitive) continue;
+                String text = firstNonBlank(node.text, node.contentDescription, node.hintText);
+                if (text.isEmpty()) continue;
+                if (readable > 0) items.append(" | ");
+                items.append(truncate(text, 64));
+                readable++;
+                if (readable >= MAX_CONTEXT_NODES) break;
+            }
+            if (readable > 0) {
+                summary.append("\nVisible on screen: ").append(items);
+            }
+        }
+        return new ScreenSnapshot(pkg, label, obs.webUri, false, false, summary.toString(), readable);
+    }
+
+    /** Sends a prompt over the resident agent UDS stream, optionally enriching with screen context and vision. */
+    void sendPrompt(String rawPrompt, ScreenSnapshot screen, boolean seeScreen, boolean speakReply, NotesReader notes,
+        CoreScreenAccess coreScreen) {
+        if (closed.get()) return;
+        String prompt = rawPrompt == null ? "" : rawPrompt.trim();
+        if (prompt.isEmpty()) return;
+        cancelActiveTurn();
+        worker.execute(() -> runTurn(prompt, screen, seeScreen, speakReply, notes, coreScreen));
+    }
+
+    /** Cancels any in-flight assistant stream. */
+    public void cancelActiveTurn() {
+        stopSpeech(latestSpeechRequest.getAndSet(null));
+        HeirCoreScreenTurn coreTurn = activeCoreTurn.getAndSet(null);
+        if (coreTurn != null) coreTurn.end(HeirCoreScreenTurn.End.FAILED, "");
+        AgentChannel.Call current = activeCall.getAndSet(null);
+        if (current != null) {
+            try {
+                current.close();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    /** Toggles push-to-talk voice dictation through headless {@link HeirCoreSpeechHost}. */
+    public void toggleVoiceInput() {
+        if (closed.get()) return;
+        if (listening.get()) {
+            stopVoiceCapture();
+        } else {
+            startVoiceCapture();
+        }
+    }
+
+    /** Grants an owner-approved device-control lease for {@code packageName}. */
+    public void approveControlLease(String packageName) {
+        if (closed.get() || packageName == null || packageName.isBlank()) return;
+        worker.execute(() -> {
+            try {
+                JSONObject body = new JSONObject()
+                    .put("packageName", packageName.trim())
+                    .put("maxOps", MAX_CONTROL_OPS)
+                    .put("durationMs", DEFAULT_LEASE_MS);
+                AgentService.channel()
+                    .request(CallerKind.RENDERER, "POST", "/api/heir/control/lease", body.toString().getBytes(StandardCharsets.UTF_8))
+                    .get(CONTROL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                refreshControlState();
+            } catch (Exception failed) {
+                Log.w(TAG, "Lease approval failed: " + failed.getMessage());
+            }
+        });
+    }
+
+    /** Immediately halts any active device-control lease and pending operation. */
+    public void cancelControl() {
+        if (closed.get()) return;
+        worker.execute(() -> {
+            try {
+                byte[] body = new JSONObject().put("reason", "kill_switch").toString().getBytes(StandardCharsets.UTF_8);
+                AgentService.channel()
+                    .request(CallerKind.RENDERER, "POST", "/api/heir/control/stop", body)
+                    .get(CONTROL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                AgentService.request("POST", "/api/heir-control/interrupt", body)
+                    .get(CONTROL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (Exception failed) {
+                Log.w(TAG, "Control cancel failed: " + failed.getMessage());
+            } finally {
+                listener.onControlState(false, "", "", 0, 0);
+            }
+        });
+    }
+
+    /** Polls the resident agent's current device-control lease and pending operation state. */
+    public void refreshControlState() {
+        if (closed.get()) return;
+        worker.execute(() -> {
+            try {
+                AgentChannel.Response response = AgentService.channel()
+                    .request(CallerKind.RENDERER, "GET", "/api/heir/control/state", null)
+                    .get(CONTROL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                if (response == null || response.status() != 200 || response.body() == null) return;
+                JSONObject state = new JSONObject(new String(response.body(), StandardCharsets.UTF_8));
+                JSONObject lease = state.optJSONObject("lease");
+                if (lease == null) {
+                    listener.onControlState(false, "", "", 0, 0);
+                    return;
+                }
+                boolean active = "LeaseActive".equals(lease.optString("status", ""));
+                String pkg = lease.optString("packageName", "");
+                int usedOps = lease.optInt("usedOps", 0);
+                int maxOps = lease.optInt("maxOps", MAX_CONTROL_OPS);
+                listener.onControlState(active, pkg, resolveAppLabel(pkg), usedOps, maxOps);
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private static final java.util.Set<String> HOME_LAUNCHER_PACKAGES = java.util.Set.of(
+        "com.google.android.apps.nexuslauncher",
+        "com.android.launcher3",
+        "com.android.launcher",
+        "com.sec.android.app.launcher",
+        "com.oneplus.launcher",
+        "com.miui.home"
+    );
+
+    /** Resolves a human-readable application label for {@code packageName}. */
+    public String resolveAppLabel(String packageName) {
+        if (packageName == null || packageName.isBlank()) return "";
+        String normalized = packageName.trim();
+        if (HOME_LAUNCHER_PACKAGES.contains(normalized)) return "Home";
+        try {
+            PackageManager pm = appContext.getPackageManager();
+            ApplicationInfo info = pm.getApplicationInfo(normalized, 0);
+            CharSequence label = pm.getApplicationLabel(info);
+            if (label != null && label.length() > 0) return label.toString();
+        } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
+        }
+        int dot = normalized.lastIndexOf('.');
+        String fallback = dot >= 0 && dot + 1 < normalized.length() ? normalized.substring(dot + 1) : normalized;
+        if (fallback.isEmpty()) return normalized;
+        return Character.toUpperCase(fallback.charAt(0)) + fallback.substring(1);
+    }
+
+    /** Notifies the underlying speech host when the overlay sheet becomes visible. */
+    public void onSheetVisible() {
+        synchronized (speechLock) {
+            if (speechHost != null) speechHost.onOverlayShow();
+        }
+    }
+
+    /** Notifies the underlying speech host when the overlay sheet collapses. */
+    public void onSheetCollapsed() {
+        if (listening.get()) {
+            cancelVoiceCapture();
+        }
+        synchronized (speechLock) {
+            if (speechHost != null) speechHost.onOverlayHide();
+        }
+    }
+
+    @Override public void close() {
+        if (!closed.compareAndSet(false, true)) return;
+        listening.set(false);
+        activeRecordingId = "";
+        cancelActiveTurn();
+        synchronized (speechLock) {
+            if (speechHost != null) {
+                speechHost.close();
+                speechHost = null;
+            }
+        }
+        bridgeClient.disconnect();
+        worker.shutdownNow();
+    }
+
+    private void runTurn(String prompt, ScreenSnapshot screen, boolean seeScreen, boolean speakReply, NotesReader notes,
+        CoreScreenAccess coreScreen) {
+        try {
+            HeirVoiceInteractionService.ensureResidentAgentStarted(appContext);
+            String convId = ensureConversationId();
+            if (convId.isEmpty()) {
+                listener.onAssistantError("Heir agent is starting up. Try again in a moment.");
+                return;
+            }
+            AgentChannel channel = AgentService.channel();
+            long epoch = channel.policy().servingEpoch();
+            HeirNativeScreen.Description description = seeScreen && notes != null ? readNotes(channel, epoch, notes) : null;
+            if (description != null && description.current().getAsBoolean() && epoch == channel.policy().servingEpoch()) {
+                JSONObject shown = description.metadata().optJSONObject("screen");
+                JSONArray controls = shown == null ? null : shown.optJSONArray("controls");
+                if (coreScreen != null && controls != null && controls.length() > 0 && !conversationRoom.isEmpty()
+                    && coreScreen.current().getAsBoolean() && runCoreScreen(convId, prompt, speakReply, epoch, channel, coreScreen)) return;
+            }
+            boolean ownedScreen = coreScreen != null && coreScreen.admittedOwnedApp().getAsBoolean();
+            if (!ownedScreen && screen != null && screen.blockedTarget && HeirNativeScreen.isOwnedScreenPackage(screen.packageName)) {
+                ownedScreen = HeirIpcContract.hasCoreSignature(appContext, screen.packageName);
+            }
+            String unavailable = missingOwnedScreenReply(prompt, ownedScreen, seeScreen);
+            if (unavailable != null) {
+                if (speakReply) speakText(unavailable);
+                listener.onAssistantDone(unavailable, speakReply);
+                return;
+            }
+            JSONObject payload = description != null && description.current().getAsBoolean() && epoch == channel.policy().servingEpoch()
+                ? new JSONObject().put("text", prompt).put("metadata", description.metadata())
+                : existingTurnPayload(prompt, screen, seeScreen);
+            streamTurn(channel, convId, payload.toString().getBytes(StandardCharsets.UTF_8), screen, speakReply,
+                new StreamedReply(prompt), CHAT_TIMEOUT_MS);
+        } catch (Exception failed) {
+            Log.w(TAG, "Overlay turn failed: " + failed.getMessage());
+            listener.onAssistantError("Could not reach Heir right now.");
+        }
+    }
+
+    static String missingOwnedScreenReply(String prompt, boolean ownedScreen, boolean seeScreen) {
+        if (!ownedScreen || prompt.length() > MAX_SCREEN_REQUEST_UNITS
+            || SCREEN_REQUEST_BREAK.matcher(prompt).find() || CHAT_PHRASE_PREFIX.matcher(prompt).find()
+            || !NAMED_SCREEN_REQUEST.matcher(prompt).matches()) return null;
+        return seeScreen ? "I couldn’t see the active app screen. Reopen Ask Arthur and try again."
+            : "Turn on See screen to use the app’s controls.";
+    }
+
+    private boolean runCoreScreen(String conversation, String prompt, boolean speakReply, long epoch, AgentChannel channel,
+        CoreScreenAccess access) throws Exception {
+        HeirCoreScreenTurn turn = new HeirCoreScreenTurn(conversation, conversationRoom, prompt,
+            () -> !closed.get() && channel.policy().servingEpoch() == epoch && access.current().getAsBoolean(),
+            listener::onAssistantDelta, listener::onScreenReview, access.yieldFocus());
+        activeCoreTurn.set(turn);
+        HeirCoreScreenTurn.Result answer;
+        try {
+            access.run().accept(turn);
+            answer = turn.result.get(turn.remainingMillis(), TimeUnit.MILLISECONDS);
+        } finally {
+            activeCoreTurn.compareAndSet(turn, null);
+            turn.end(HeirCoreScreenTurn.End.FAILED, "");
+        }
+        if (answer.end() == HeirCoreScreenTurn.End.UNAVAILABLE) return false;
+        if (answer.end() == HeirCoreScreenTurn.End.FAILED) {
+            listener.onAssistantError("Heir could not complete that screen request.");
+        } else {
+            if (speakReply && !answer.text().isEmpty()) speakText(answer.text());
+            listener.onAssistantDone(answer.text(), speakReply && !answer.text().isEmpty());
+        }
+        return true;
+    }
+
+    private JSONObject existingTurnPayload(String prompt, ScreenSnapshot screen, boolean seeScreen) throws JSONException {
+        JSONObject payload = new JSONObject().put("text", buildEnrichedPrompt(prompt, screen, seeScreen));
+        if (seeScreen && screen != null && screen.canShare()) {
+            JSONObject meta = new JSONObject().put("packageName", screen.packageName).put("appLabel", screen.appLabel);
+            if (screen.webUri != null) meta.put("webUri", screen.webUri);
+            payload.put("metadata", new JSONObject().put("overlayContext", meta));
+        }
+        return payload;
+    }
+
+    private HeirNativeScreen.Description readNotes(AgentChannel channel, long epoch, NotesReader notes) throws InterruptedException {
+        if (epoch <= 0) return null;
+        try {
+            AgentChannel.Response status = channel.request(CallerKind.RENDERER, "GET", "/api/status", null)
+                .get(CONTROL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            if (channel.policy().servingEpoch() != epoch || status == null || status.status() != 200 || status.body() == null
+                || !(new JSONObject(new String(status.body(), StandardCharsets.UTF_8)).opt("serverInstanceId") instanceof String instance)
+                || instance.isEmpty()) return null;
+            CompletableFuture<HeirNativeScreen.Description> offered = new CompletableFuture<>();
+            notes.read(offered::complete);
+            return offered.get(CONTROL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            throw interrupted;
+        } catch (Exception unavailable) {
+            return null;
+        }
+    }
+
+    private String ensureConversationId() throws Exception {
+        if (!conversationId.isEmpty()) return conversationId;
+        AgentChannel.Response created = AgentService.channel()
+            .request(CallerKind.RENDERER, "POST", "/api/conversations", "{}".getBytes(StandardCharsets.UTF_8))
+            .get(CONTROL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        if (created == null || created.status() < 200 || created.status() >= 300 || created.body() == null) {
+            return "";
+        }
+        String raw = new String(created.body(), StandardCharsets.UTF_8);
+        JSONObject json = raw.isBlank() ? new JSONObject() : new JSONObject(raw);
+        JSONObject conv = json.optJSONObject("conversation");
+        String id = conv != null ? conv.optString("id", "") : json.optString("id", "");
+        if (!id.isEmpty()) {
+            conversationId = id;
+            conversationRoom = conv != null ? conv.optString("roomId", "") : json.optString("roomId", "");
+        }
+        return id;
+    }
+
+    private String buildEnrichedPrompt(String prompt, ScreenSnapshot screen, boolean seeScreen) {
+        if (!seeScreen || screen == null || !screen.canShare()) {
+            return prompt;
+        }
+        StringBuilder contextBlock = new StringBuilder();
+        if (!screen.summary.isEmpty()) {
+            contextBlock.append(screen.summary);
+        }
+        if (shouldAttachVisionDescription(prompt, screen)) {
+            String visionSummary = describeCurrentScreen(screen);
+            if (!visionSummary.isEmpty()) {
+                if (contextBlock.length() > 0) contextBlock.append('\n');
+                contextBlock.append("Visual description: ").append(visionSummary);
+            }
+        }
+        if (contextBlock.length() == 0) {
+            return prompt;
+        }
+        return "[Screen context]\n" + contextBlock + "\n[/Screen context]\n\n" + prompt;
+    }
+
+    private boolean shouldAttachVisionDescription(String prompt, ScreenSnapshot screen) {
+        if (screen == null || !screen.canShare() || prompt == null) return false;
+        String lower = prompt.toLowerCase(Locale.ROOT);
+        return lower.contains("on my screen")
+            || lower.contains("describe this")
+            || lower.contains("describe the screen")
+            || lower.contains("what do you see")
+            || lower.contains("look at my screen")
+            || lower.contains("screenshot");
+    }
+
+    private String describeCurrentScreen(ScreenSnapshot screen) {
+        if (screen == null || !screen.canShare()) return "";
+        HeirAccessibilityService active = HeirAccessibilityService.live();
+        if (active != null) {
+            String previous = active.currentForegroundPackage();
+            if (HeirNativeScreen.isOwnedScreenPackage(previous)) return "";
+        }
+        try {
+            HeirLocalInferenceHost host = HeirLocalInferenceHost.shared(appContext);
+            if (!host.isVisionAvailable()) return "";
+            byte[] jpeg = captureScreenJpeg();
+            if (jpeg == null || jpeg.length == 0) return "";
+            String described = host.describeImage(null, jpeg, "Briefly describe what is visible on this phone screen.");
+            return described == null ? "" : truncate(described.trim(), 400);
+        } catch (IOException | RuntimeException unavailable) {
+            return "";
+        }
+    }
+
+    private byte[] captureScreenJpeg() {
+        if (bridgeClient.connect(500L) && bridgeClient.supportsCaptureDisplay()) {
+            byte[] bytes = bridgeClient.captureDisplayBytes(Display.DEFAULT_DISPLAY, 720, 70);
+            if (bytes != null && bytes.length > 0) return bytes;
+        }
+        HeirAccessibilityService service = HeirAccessibilityService.live();
+        if (service == null) return null;
+        HeirAccessibilityService.ScreenshotCapture shot = service.captureTier1Screenshot(720, 70);
+        if (shot == null || shot.base64Jpeg == null || shot.base64Jpeg.isEmpty()) return null;
+        return android.util.Base64.decode(shot.base64Jpeg, android.util.Base64.DEFAULT);
+    }
+
+    void streamTurn(AgentChannel channel, String convId, byte[] body, ScreenSnapshot screen, boolean speakReply,
+        StreamedReply reply, long timeoutMs) throws Exception {
+        ByteArrayOutputStream sseRemainder = new ByteArrayOutputStream();
+        AtomicBoolean terminalReported = new AtomicBoolean(false);
+        String path = "/api/conversations/" + convId + "/messages/stream";
+        Object lock = new Object();
+        java.util.concurrent.CompletableFuture<Void> done = new java.util.concurrent.CompletableFuture<>();
+        AtomicReference<AgentChannel.Call> thisCall = new AtomicReference<>();
+        AgentChannel.Call call = channel.requestStream(
+            CallerKind.RENDERER,
+            "POST",
+            path,
+            body,
+            Map.of(),
+            new AgentChannel.Listener() {
+                @Override public void head(String id, long index, int status, Map<String, String> headers) {
+                    if (status >= 400 && terminalReported.compareAndSet(false, true)) {
+                        listener.onAssistantError("Heir returned status " + status + ".");
+                    }
+                }
+
+                @Override public void chunk(String id, long index, byte[] data) {
+                    if (data == null || data.length == 0) return;
+                    synchronized (lock) {
+                        int start = 0;
+                        for (int end = 0; end < data.length; end++) {
+                            if (data[end] != '\n') continue;
+                            sseRemainder.write(data, start, end - start);
+                            if (!terminalReported.get() && consumeSseLine(new String(sseRemainder.toByteArray(), StandardCharsets.UTF_8).trim(), reply, screen, speakReply)) {
+                                terminalReported.set(true);
+                            }
+                            sseRemainder.reset();
+                            start = end + 1;
+                        }
+                        sseRemainder.write(data, start, data.length - start);
+                    }
+                }
+
+                @Override public void event(String id, long index, JSONObject event) {
+                    if (event == null) return;
+                    synchronized (lock) {
+                        if (!terminalReported.get() && consumeEventObject(event, reply, screen, speakReply)) terminalReported.set(true);
+                    }
+                }
+
+                @Override public void settled(String id, Outcome outcome, byte[] replyBody) {
+                    String finalText;
+                    synchronized (lock) {
+                        if (!terminalReported.get() && sseRemainder.size() > 0) {
+                            if (consumeSseLine(new String(sseRemainder.toByteArray(), StandardCharsets.UTF_8).trim(), reply, screen, speakReply)) terminalReported.set(true);
+                        }
+                        if (!reply.ready && reply.words.length() == 0 && replyBody != null && replyBody.length > 0) {
+                            String fallback = extractTextFromJson(new String(replyBody, StandardCharsets.UTF_8));
+                            if (!fallback.isEmpty()) reply.words.append(fallback);
+                        }
+                        finalText = reply.words.toString().trim();
+                    }
+                    AgentChannel.Call ownCall = thisCall.get();
+                    if (ownCall != null) {
+                        activeCall.compareAndSet(ownCall, null);
+                    }
+                    if (terminalReported.compareAndSet(false, true)) {
+                        if (outcome != null && outcome.kind() != OutcomeKind.RESPONSE && finalText.isEmpty()) {
+                            listener.onAssistantError(TURN_FAILED);
+                        } else {
+                            if (speakReply && !finalText.isEmpty()) speakText(finalText);
+                            listener.onAssistantDone(finalText, speakReply && !finalText.isEmpty());
+                        }
+                    }
+                    refreshControlState();
+                    done.complete(null);
+                }
+            }
+        );
+        thisCall.set(call);
+        if (!done.isDone()) {
+            activeCall.set(call);
+        }
+        try {
+            done.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException expired) {
+            synchronized (lock) {
+                if (terminalReported.compareAndSet(false, true)) {
+                    String partial = reply.words.toString().trim();
+                    listener.onAssistantError(partial.isEmpty() ? TURN_FAILED : partial + "\n\n" + TURN_FAILED);
+                }
+            }
+        } finally {
+            activeCall.compareAndSet(call, null);
+            call.close();
+        }
+    }
+
+    static final class StreamedReply {
+        private static final Pattern QUIET = Pattern.compile("\\b(?:quietly|silently|in silence|without (?:speaking|saying anything|(?:an? |any )?(?:acknowledg(?:e)?ment|cue|narration|commentary))|no (?:acknowledg(?:e)?ment|cue|narration|commentary)|(?:do not|don['’]t) (?:acknowledge|narrate|say anything))\\b", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        final boolean quiet;
+        final StringBuilder words = new StringBuilder();
+        int stepCount;
+        String activity = "";
+        boolean acknowledged;
+        boolean ranTool;
+        boolean ready;
+        boolean done;
+
+        StreamedReply(String prompt) {
+            quiet = QUIET.matcher(prompt).find();
+        }
+
+        String nextActivity(JSONArray steps) {
+            if (steps == null || steps.length() <= stepCount) return "";
+            stepCount = steps.length();
+            if (stepCount < 2) return "";
+            for (int index = 0; index < stepCount; index++) {
+                JSONObject step = steps.optJSONObject(index);
+                if (step == null) return "";
+                String status = step.optString("status");
+                if (index == stepCount - 1 ? !"running".equals(status) : !List.of("done", "not_done", "proposed").contains(status)) return "";
+            }
+            JSONObject previous = steps.optJSONObject(stepCount - 2);
+            JSONObject next = steps.optJSONObject(stepCount - 1);
+            String outcome = switch (previous.optString("status")) {
+                case "not_done" -> "That step didn’t finish.";
+                case "proposed" -> "VIEWS".equals(previous.optString("name")) ? "The view is ready to open." : "I’ve prepared that action.";
+                default -> "I’ve finished that step.";
+            };
+            String nextLabel = next.optString("label");
+            String intent = "work on the next step";
+            if (nextLabel.startsWith("Using ") && nextLabel.length() > 6) {
+                intent = ("VIEWS".equals(next.optString("name")) ? "open " : "work in ") + nextLabel.substring(6);
+            }
+            return outcome + " Next I’ll " + intent + ".";
+        }
+    }
+
+    private boolean consumeSseLine(String line, StreamedReply reply, ScreenSnapshot screen, boolean speakReply) {
+        if (line.isEmpty() || line.startsWith(":") || line.startsWith("event:")) return false;
+        String payload = line.startsWith("data:") ? line.substring(5).trim() : line;
+        if (payload.isEmpty() || "[DONE]".equals(payload)) return false;
+        try {
+            JSONObject obj = new JSONObject(payload);
+            return consumeEventObject(obj, reply, screen, speakReply);
+        } catch (JSONException notJson) {
+            if (!line.startsWith("id:") && !reply.ready) {
+                reply.words.append(payload);
+                listener.onAssistantDelta(reply.words.toString());
+            }
+        }
+        return false;
+    }
+
+    boolean consumeEventObject(JSONObject obj, StreamedReply reply, ScreenSnapshot screen, boolean speakReply) {
+        if (reply.done) return false;
+        String type = obj.optString("type", "");
+        if ("error".equals(type) || ("done".equals(type) && !obj.optString("failureKind", "").isEmpty() && obj.optString("fullText", "").isBlank())) {
+            reply.done = true;
+            listener.onAssistantError(firstNonBlank(obj.optString("message", ""), TURN_FAILED));
+            return true;
+        }
+        if (obj.optBoolean("provisional", false)) return false;
+        boolean acknowledgment = "acknowledgment".equals(type);
+        if (acknowledgment || "steps".equals(type)) {
+            if (reply.quiet || reply.ready || reply.words.length() != 0) return false;
+            String words = acknowledgment ? obj.optString("text", "").trim() : reply.nextActivity(obj.optJSONArray("steps"));
+            if (words.isEmpty()) return false;
+            if (acknowledgment && (reply.acknowledged || reply.ranTool || reply.stepCount != 0 || words.length() > 120)) return false;
+            if (acknowledgment) reply.acknowledged = true;
+            reply.activity = words;
+            listener.onAssistantDelta(words);
+            if (speakReply) speakText(words);
+            return false;
+        }
+        if ("tool".equals(type)) reply.ranTool = true;
+        boolean done = "done".equals(type) || "message".equals(type) || "final".equals(type);
+        if (done || "reply_ready".equals(type)) {
+            reply.ready = true;
+            reply.done = done;
+            String full = firstNonBlank(obj.optString("fullText", ""), obj.optString("text", ""), obj.optString("content", ""), extractNestedText(obj));
+            if (obj.has("fullText") || !full.isEmpty()) {
+                reply.words.setLength(0);
+                reply.words.append(full);
+                listener.onAssistantDelta(full);
+            }
+        } else if (!reply.ready && (type.isEmpty() || "token".equals(type) || "chunk".equals(type) || "delta".equals(type))) {
+            if (obj.has("fullText")) {
+                reply.words.setLength(0);
+                reply.words.append(obj.optString("fullText", ""));
+                if (reply.words.length() != 0 || reply.activity.isEmpty()) listener.onAssistantDelta(reply.words.toString());
+            } else {
+                String delta = obj.optString("text", obj.optString("delta", obj.optString("content", "")));
+                if (!delta.isEmpty()) {
+                    reply.words.append(delta);
+                    listener.onAssistantDelta(reply.words.toString());
+                }
+            }
+        }
+        String code = obj.optString("code", "");
+        if ("LEASE_REQUIRED".equals(code) && screen != null && screen.canShare()) {
+            listener.onLeaseRequested(screen.packageName, screen.appLabel);
+        }
+        return false;
+    }
+
+    private boolean isLocalVoiceMode() {
+        String voicePref = HeirPreferencesProvider.readForCore(appContext, KEY_VOICE_MODE);
+        if (voicePref != null) {
+            String trimmed = voicePref.trim().toLowerCase(Locale.ROOT);
+            if ("local".equals(trimmed)) return true;
+            if ("cloud".equals(trimmed)) return false;
+        }
+        String aiPref = HeirPreferencesProvider.readForCore(appContext, HeirIpcContract.KEY_AI_MODE);
+        if (aiPref != null && "local".equals(aiPref.trim().toLowerCase(Locale.ROOT))) {
+            return true;
+        }
+        return HeirAgentService.isLocalAiMode(appContext);
+    }
+
+    private HeirCoreSpeechHost ensureSpeechHost() {
+        synchronized (speechLock) {
+            if (speechHost == null) {
+                speechHost = new HeirCoreSpeechHost(appContext, (pluginName, eventName, data) -> {
+                    if ("transcript".equals(eventName) && data != null) {
+                        String text = SpokenDomainNormalizer.normalize(data.optString("text", "").trim());
+                        if (!text.isEmpty()) {
+                            listener.onVoiceTranscript(text);
+                        }
+                    }
+                });
+            }
+            return speechHost;
+        }
+    }
+
+    static String resolveRecordingId(JSONObject stopResult, String fallbackRecordingId) {
+        String fromResult = stopResult == null ? "" : stopResult.optString("recordingId", "").trim();
+        if (!fromResult.isEmpty()) return fromResult;
+        return fallbackRecordingId == null ? "" : fallbackRecordingId.trim();
+    }
+
+    private SpeechDispatch speechDispatch() {
+        if (speechDispatchOverride != null) return speechDispatchOverride;
+        return ensureSpeechHost()::dispatch;
+    }
+
+    private SpeechDispatch existingSpeechDispatch() {
+        if (speechDispatchOverride != null) return speechDispatchOverride;
+        synchronized (speechLock) {
+            return speechHost == null ? null : speechHost::dispatch;
+        }
+    }
+
+    private void startVoiceCapture() {
+        String plugin = VOICE_CAPTURE_PLUGIN;
+        SpeechDispatch dispatcher = speechDispatch();
+        listening.set(true);
+        listener.onVoiceState(true, "Listening...");
+        String callId = "overlay-rec-" + UUID.randomUUID();
+        dispatcher.dispatch(
+            plugin,
+            "startRecording",
+            callId,
+            new JSONObject(),
+            result -> {
+                String recId = result == null ? "" : result.optString("recordingId", "");
+                if (!listening.get() || closed.get()) {
+                    return;
+                }
+                activeRecordingId = recId;
+                listener.onVoiceState(true, "Listening...");
+            },
+            (code, message) -> {
+                if (!listening.compareAndSet(true, false)) {
+                    return;
+                }
+                activeRecordingId = "";
+                listener.onVoiceState(false, message == null ? "Voice unavailable" : message);
+            }
+        );
+    }
+
+    private void stopVoiceCapture() {
+        listening.set(false);
+        String fallbackRecordingId = activeRecordingId;
+        activeRecordingId = "";
+        String plugin = VOICE_CAPTURE_PLUGIN;
+        listener.onVoiceState(false, "Transcribing...");
+        SpeechDispatch dispatcher = speechDispatch();
+        dispatcher.dispatch(
+            plugin,
+            "stopRecording",
+            "overlay-stop-" + UUID.randomUUID(),
+            new JSONObject(),
+            result -> transcribeRecording(dispatcher, plugin, resolveRecordingId(result, fallbackRecordingId)),
+            (code, message) -> listener.onVoiceState(false, "")
+        );
+    }
+
+    private void cancelVoiceCapture() {
+        listening.set(false);
+        activeRecordingId = "";
+        listener.onVoiceState(false, "");
+        SpeechDispatch dispatcher = existingSpeechDispatch();
+        if (dispatcher == null) return;
+        dispatcher.dispatch(
+            VOICE_CAPTURE_PLUGIN,
+            "cancelRecording",
+            "overlay-cancel-" + UUID.randomUUID(),
+            new JSONObject(),
+            ignored -> {},
+            (code, message) -> {}
+        );
+    }
+
+    private void transcribeRecording(SpeechDispatch dispatcher, String plugin, String recordingId) {
+        if (recordingId == null || recordingId.isEmpty()) {
+            listener.onVoiceState(false, "");
+            return;
+        }
+        JSONObject opts = new JSONObject();
+        try {
+            opts.put("requestId", "overlay-asr-" + UUID.randomUUID());
+            opts.put("recordingId", recordingId);
+            opts.put("automatic", false);
+        } catch (JSONException ignored) {
+        }
+        dispatcher.dispatch(
+            plugin,
+            VOICE_TRANSCRIBE_METHOD,
+            "overlay-tx-" + UUID.randomUUID(),
+            opts,
+            result -> {
+                String text = result == null ? "" : SpokenDomainNormalizer.normalize(result.optString("text", "").trim());
+                listener.onVoiceState(false, "");
+                if (!text.isEmpty()) {
+                    listener.onVoiceTranscript(text);
+                }
+            },
+            (code, message) -> listener.onVoiceState(false, message == null ? "" : message)
+        );
+    }
+
+    private void stopSpeech(String speech) {
+        if (speech == null) return;
+        SpeechDispatch dispatcher = existingSpeechDispatch();
+        if (dispatcher == null) return;
+        try {
+            JSONObject options = new JSONObject().put("requestId", speech);
+            dispatcher.dispatch(VOICE_CAPTURE_PLUGIN, "cancel", "cancel-" + speech, options, r -> {}, (code, message) -> {});
+            dispatcher.dispatch(VOICE_CAPTURE_PLUGIN, "stopPlayback", "stop-" + speech, options, r -> {}, (code, message) -> {});
+        } catch (JSONException ignored) {
+        }
+    }
+
+    void speakText(String text) {
+        if (!isLocalVoiceMode()) return;
+        SpeechDispatch dispatcher = speechDispatch();
+        String requestId = "overlay-tts-" + UUID.randomUUID();
+        stopSpeech(latestSpeechRequest.getAndSet(requestId));
+        JSONObject opts = new JSONObject();
+        try {
+            opts.put("requestId", requestId);
+            opts.put("text", truncate(text, MAX_LOCAL_TTS_CHARS));
+            opts.put("replace", true);
+        } catch (JSONException ignored) {
+        }
+        dispatcher.dispatch(
+            VOICE_CAPTURE_PLUGIN,
+            "synthesizeLocal",
+            requestId,
+            opts,
+            result -> {
+                String playbackId = result == null ? "" : result.optString("playbackId", "");
+                if (playbackId.isEmpty() || !requestId.equals(latestSpeechRequest.get())) return;
+                JSONObject playOpts = new JSONObject();
+                try {
+                    playOpts.put("playbackId", playbackId);
+                    playOpts.put("replace", true);
+                } catch (JSONException ignored) {
+                }
+                dispatcher.dispatch(VOICE_CAPTURE_PLUGIN, "play", "overlay-play-" + requestId, playOpts, r -> {}, (c, m) -> {});
+            },
+            (code, message) -> {}
+        );
+    }
+
+    private static String extractNestedText(JSONObject obj) {
+        JSONObject msg = obj.optJSONObject("message");
+        if (msg != null) {
+            return firstNonBlank(msg.optString("text", ""), msg.optString("content", ""));
+        }
+        JSONArray messages = obj.optJSONArray("messages");
+        if (messages != null && messages.length() > 0) {
+            JSONObject last = messages.optJSONObject(messages.length() - 1);
+            if (last != null) return firstNonBlank(last.optString("text", ""), last.optString("content", ""));
+        }
+        return "";
+    }
+
+    private static String extractTextFromJson(String raw) {
+        if (raw == null || raw.isBlank()) return "";
+        try {
+            JSONObject obj = new JSONObject(raw);
+            return firstNonBlank(obj.optString("text", ""), obj.optString("content", ""), extractNestedText(obj));
+        } catch (JSONException ignored) {
+            return "";
+        }
+    }
+
+    private static String firstNonBlank(String... candidates) {
+        for (String candidate : candidates) {
+            if (candidate != null && !candidate.isBlank()) return candidate;
+        }
+        return "";
+    }
+
+    private static String truncate(String value, int maxChars) {
+        if (value == null || value.length() <= maxChars) return value == null ? "" : value;
+        return value.substring(0, maxChars);
+    }
+}

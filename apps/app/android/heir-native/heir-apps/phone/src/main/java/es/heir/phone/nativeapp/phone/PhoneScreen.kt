@@ -1,0 +1,1336 @@
+package es.heir.phone.nativeapp.phone
+
+import es.heir.phone.nativeapp.common.ui.HeirSectionLabel
+import es.heir.phone.nativeapp.common.ui.ContactMonogramAvatar
+import es.heir.phone.nativeapp.common.ui.MaterialPillSearchBar
+import es.heir.phone.nativeui.theme.LocalHeirDarkTheme
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.view.View
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Backspace
+import androidx.compose.material.icons.automirrored.outlined.CallMade
+import androidx.compose.material.icons.automirrored.outlined.CallMissed
+import androidx.compose.material.icons.automirrored.outlined.CallReceived
+import androidx.compose.material.icons.automirrored.outlined.Message
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.People
+import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material.icons.outlined.Voicemail
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.Dialpad
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.People
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+
+@Composable
+fun PhoneScreen(
+    uiState: PhoneUiState,
+    onSelectTab: (PhoneTab) -> Unit,
+    onSearchChange: (String) -> Unit,
+    onToggleExpandRecent: (String) -> Unit,
+    onEnrichRecent: (String) -> Unit,
+    onSelectContact: (ContactEntry) -> Unit,
+    onCloseContactDetail: (Long) -> Unit,
+    onContactDetailDrawn: (Long, Boolean) -> Unit,
+    onToggleFavorite: (String) -> Unit,
+    onNewContact: () -> Unit,
+    onAddRecentToContacts: (String) -> Unit = {},
+    onNewContactDraftChange: (Long, NewContactField, String) -> Unit,
+    onCloseContactDraft: (Long) -> Unit,
+    onSaveContactDraft: (Long) -> Unit,
+    onContactDraftRendered: (View) -> Unit,
+    onDialChar: (String) -> Unit,
+    onDialBackspace: () -> Unit,
+    onDialClear: () -> Unit,
+    onStartCall: (phoneNumber: String, displayName: String?) -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onAnswerCall: () -> Unit = {},
+    onEndCall: () -> Unit,
+    onRequestPermissions: () -> Unit = {},
+) {
+    var callOverlayMinimized by remember(uiState.activeCall?.phoneNumber) { mutableStateOf(false) }
+
+    BackHandler(enabled = uiState.activeCall != null && !callOverlayMinimized) {
+        callOverlayMinimized = true
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.surface,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding(),
+            ) {
+                val activeCall = uiState.activeCall
+                if (activeCall != null && callOverlayMinimized) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { callOverlayMinimized = false },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Active call - ${activeCall.displayName}",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "Return",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+                if (uiState.showsPhoneSearch) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
+                        MaterialPillSearchBar(
+                            query = uiState.searchQuery,
+                            onQueryChange = onSearchChange,
+                            placeholder = PHONE_SEARCH_LABEL,
+                        )
+                    }
+                }
+            }
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                tonalElevation = 0.dp,
+            ) {
+                NavigationBarItem(
+                    selected = uiState.selectedTab == PhoneTab.RECENTS,
+                    onClick = { onSelectTab(PhoneTab.RECENTS) },
+                    icon = {
+                        Icon(
+                            imageVector = if (uiState.selectedTab == PhoneTab.RECENTS) Icons.Rounded.Schedule else Icons.Outlined.Schedule,
+                            contentDescription = "Recents",
+                        )
+                    },
+                    label = { Text(PhoneTab.RECENTS.label) },
+                )
+                NavigationBarItem(
+                    selected = uiState.selectedTab == PhoneTab.CONTACTS,
+                    onClick = { onSelectTab(PhoneTab.CONTACTS) },
+                    icon = {
+                        Icon(
+                            imageVector = if (uiState.selectedTab == PhoneTab.CONTACTS) Icons.Rounded.People else Icons.Outlined.People,
+                            contentDescription = "Contacts",
+                        )
+                    },
+                    label = { Text(PhoneTab.CONTACTS.label) },
+                )
+                NavigationBarItem(
+                    selected = uiState.selectedTab == PhoneTab.KEYPAD,
+                    onClick = { onSelectTab(PhoneTab.KEYPAD) },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Dialpad,
+                            contentDescription = "Keypad",
+                        )
+                    },
+                    label = { Text(PhoneTab.KEYPAD.label) },
+                )
+            }
+        },
+        floatingActionButton = {
+            if (uiState.selectedTab == PhoneTab.CONTACTS) {
+                FloatingActionButton(
+                    onClick = onNewContact,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.PersonAdd,
+                        contentDescription = NEW_CONTACT_LABEL,
+                    )
+                }
+            }
+        },
+    ) { innerPadding ->
+        when (uiState.selectedTab) {
+            PhoneTab.RECENTS -> RecentsTab(
+                recents = uiState.recents,
+                contacts = uiState.contacts,
+                searchQuery = uiState.searchQuery,
+                hasCallLogPermission = uiState.permissions.readCallLog,
+                onRequestPermissions = onRequestPermissions,
+                expandedRecentId = uiState.expandedRecentId,
+                onToggleExpand = { id ->
+                    onToggleExpandRecent(id)
+                    onEnrichRecent(id)
+                },
+                onCall = onStartCall,
+                onOpenContact = onSelectContact,
+                onAddContact = onAddRecentToContacts,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            )
+
+            PhoneTab.CONTACTS -> ContactsTab(
+                contacts = uiState.contacts,
+                searchQuery = uiState.searchQuery,
+                hasContactsPermission = uiState.permissions.readContacts,
+                onRequestPermissions = onRequestPermissions,
+                onContactClick = onSelectContact,
+                onQuickCall = { contact -> onStartCall(contact.phoneNumber, contact.name) },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            )
+
+            PhoneTab.KEYPAD -> KeypadTab(
+                dialInput = uiState.dialInput,
+                contacts = uiState.contacts,
+                onDialChar = onDialChar,
+                onBackspace = onDialBackspace,
+                onClear = onDialClear,
+                onCall = onStartCall,
+                onAddToContacts = onAddRecentToContacts,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(innerPadding),
+            )
+        }
+    }
+
+    uiState.contactDetail?.let { detail ->
+        val contact = detail.contact
+        ContactDetailBottomSheet(
+            detail = detail,
+            onToggleFavorite = { onToggleFavorite(contact.id) },
+            onCall = { onStartCall(contact.phoneNumber, contact.name) },
+            onDismiss = { onCloseContactDetail(detail.visit) },
+            onDrawn = onContactDetailDrawn,
+        )
+    }
+
+    uiState.newContactDraft?.let { draft ->
+        AddContactDialog(
+            draft = draft,
+            onChange = { field, value -> onNewContactDraftChange(draft.visit, field, value) },
+            onDismiss = { onCloseContactDraft(draft.visit) },
+            onConfirm = { onSaveContactDraft(draft.visit) },
+            onRendered = onContactDraftRendered,
+        )
+    }
+
+    uiState.activeCall?.let { callState ->
+        if (!callOverlayMinimized) {
+            ActiveCallOverlay(
+                callState = callState,
+                onToggleMute = onToggleMute,
+                onToggleSpeaker = onToggleSpeaker,
+                onMinimize = { callOverlayMinimized = true },
+                onAnswerCall = onAnswerCall,
+                onEndCall = onEndCall,
+            )
+        }
+    }
+}
+
+private fun openSmsComposer(context: Context, phoneNumber: String) {
+    val dialable = PhoneDialUriParser.parseDialableNumber(phoneNumber)
+    if (dialable.isEmpty()) return
+    val intent = Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", dialable, null))
+    runCatching { context.startActivity(intent) }
+}
+
+private fun openCallNotes(context: Context, callerLabel: String) {
+    val subject = "Call with $callerLabel"
+    val directNotes = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        setPackage("es.heir.phone.native.notes")
+        putExtra(Intent.EXTRA_SUBJECT, subject)
+        putExtra(Intent.EXTRA_TEXT, "")
+    }
+    val openedDirect = runCatching {
+        context.startActivity(directNotes)
+        true
+    }.getOrDefault(false)
+    if (!openedDirect) {
+        val fallback = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, "")
+        }
+        runCatching { context.startActivity(Intent.createChooser(fallback, "Take call notes")) }
+    }
+}
+
+@Composable
+private fun RecentsTab(
+    recents: List<CallLogEntry>,
+    contacts: List<ContactEntry>,
+    searchQuery: String,
+    hasCallLogPermission: Boolean,
+    onRequestPermissions: () -> Unit,
+    expandedRecentId: String?,
+    onToggleExpand: (String) -> Unit,
+    onCall: (String, String?) -> Unit,
+    onOpenContact: (ContactEntry) -> Unit,
+    onAddContact: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val filtered = remember(recents, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            recents
+        } else {
+            recents.filter { entry ->
+                entry.displayName?.lowercase()?.contains(q) == true ||
+                    entry.phoneNumber.lowercase().contains(q) ||
+                    entry.agentInsight?.label?.lowercase()?.contains(q) == true ||
+                    entry.agentInsight?.detail?.lowercase()?.contains(q) == true
+            }
+        }
+    }
+    val grouped = remember(filtered) { filtered.groupBy { it.groupLabel } }
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
+        if (!hasCallLogPermission && searchQuery.isBlank()) {
+            item(key = "recents-perm-row") {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Allow Call Log access to show recent calls",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onRequestPermissions) {
+                            Text("Allow")
+                        }
+                    }
+                }
+            }
+        }
+        if (grouped.isEmpty()) {
+            item(key = "recents-empty") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 48.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (searchQuery.isBlank()) "No recent calls" else "No matching calls",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        grouped.forEach { (group, entries) ->
+            item(key = "header-$group") {
+                HeirSectionLabel(text = group)
+            }
+            items(entries, key = { it.id }) { entry ->
+                val isExpanded = entry.id == expandedRecentId
+                val title = entry.displayName ?: entry.agentInsight?.label ?: entry.phoneNumber
+                val matchedContact = entry.contactId?.let { id -> contacts.firstOrNull { it.id == id } }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleExpand(entry.id) }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ContactMonogramAvatar(name = title, size = 44.dp)
+                        Spacer(modifier = Modifier.width(14.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (entry.direction == CallDirection.MISSED) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+
+                            Spacer(modifier = Modifier.height(2.dp))
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = when (entry.direction) {
+                                        CallDirection.INCOMING -> Icons.AutoMirrored.Outlined.CallReceived
+                                        CallDirection.OUTGOING -> Icons.AutoMirrored.Outlined.CallMade
+                                        CallDirection.MISSED -> Icons.AutoMirrored.Outlined.CallMissed
+                                        CallDirection.VOICEMAIL -> Icons.Outlined.Voicemail
+                                    },
+                                    contentDescription = entry.direction.name,
+                                    tint = when (entry.direction) {
+                                        CallDirection.MISSED -> MaterialTheme.colorScheme.error
+                                        CallDirection.VOICEMAIL -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                val subtitle = buildString {
+                                    if (entry.direction == CallDirection.VOICEMAIL) {
+                                        append("Voicemail")
+                                    } else if (entry.displayName == null) {
+                                        append(entry.phoneNumber)
+                                    } else {
+                                        append(matchedContact?.phoneLabel ?: "Mobile")
+                                    }
+                                    append(" · ")
+                                    append(entry.timeLabel)
+                                    if (entry.durationLabel != null && entry.direction != CallDirection.VOICEMAIL) {
+                                        append(" · ")
+                                        append(entry.durationLabel)
+                                    }
+                                }
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            entry.agentInsight?.let { insight ->
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                ) {
+                                    Text(
+                                        text = if (insight.isVoicemailSummary) {
+                                            "Voicemail · ${insight.detail}"
+                                        } else {
+                                            insight.detail
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = if (isExpanded) 3 else 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        IconButton(onClick = { onCall(entry.phoneNumber, entry.displayName) }) {
+                            Icon(
+                                imageVector = Icons.Outlined.Call,
+                                contentDescription = "Call $title",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isExpanded) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 10.dp, start = 58.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = { onCall(entry.phoneNumber, entry.displayName) },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Call", style = MaterialTheme.typography.labelLarge)
+                            }
+                            FilledTonalButton(
+                                onClick = { openSmsComposer(context, entry.phoneNumber) },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.Message, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Message", style = MaterialTheme.typography.labelLarge)
+                            }
+                            if (matchedContact != null) {
+                                FilledTonalButton(
+                                    onClick = { onOpenContact(matchedContact) },
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Contact", style = MaterialTheme.typography.labelLarge)
+                                }
+                            } else {
+                                FilledTonalButton(
+                                    onClick = { onAddContact(entry.phoneNumber) },
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Outlined.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Save", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContactsTab(
+    contacts: List<ContactEntry>,
+    searchQuery: String,
+    hasContactsPermission: Boolean,
+    onRequestPermissions: () -> Unit,
+    onContactClick: (ContactEntry) -> Unit,
+    onQuickCall: (ContactEntry) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val favorites = remember(contacts) { ContactsOrganizer.favorites(contacts) }
+    val filtered = remember(contacts, searchQuery) { ContactsOrganizer.filterContacts(contacts, searchQuery) }
+    val grouped = remember(filtered) { ContactsOrganizer.groupHeirbetically(filtered) }
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(bottom = 88.dp),
+    ) {
+        if (!hasContactsPermission && searchQuery.isBlank()) {
+            item(key = "contacts-perm-row") {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Allow Contacts access to show device contacts",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onRequestPermissions) {
+                            Text("Allow")
+                        }
+                    }
+                }
+            }
+        }
+        if (searchQuery.isBlank() && favorites.isNotEmpty()) {
+            item(key = "favorites-header") {
+                HeirSectionLabel(text = "Favorites")
+            }
+            item(key = "favorites-row") {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    items(favorites, key = { "fav-${it.id}" }) { contact ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .width(68.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { onContactClick(contact) }
+                                .padding(vertical = 6.dp),
+                        ) {
+                            ContactMonogramAvatar(name = contact.name, size = 54.dp)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = contact.name.substringBefore(" "),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+            item(key = "favorites-divider") {
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(heir = 0.6f),
+                )
+            }
+        }
+
+        if (grouped.isEmpty()) {
+            item(key = "contacts-empty") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 48.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (searchQuery.isBlank()) "No contacts yet" else "No matching contacts",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        grouped.forEach { (letter, sectionContacts) ->
+            item(key = "letter-$letter") {
+                Text(
+                    text = letter.toString(),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                )
+            }
+            items(sectionContacts, key = { it.id }) { contact ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onContactClick(contact) }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ContactMonogramAvatar(name = contact.name, size = 42.dp)
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = contact.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = buildString {
+                                append(contact.phoneNumber)
+                                contact.role?.let {
+                                    append(" · ")
+                                    append(it)
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(onClick = { onQuickCall(contact) }) {
+                        Icon(
+                            imageVector = Icons.Outlined.Call,
+                            contentDescription = "Call ${contact.name}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun KeypadTab(
+    dialInput: String,
+    contacts: List<ContactEntry>,
+    onDialChar: (String) -> Unit,
+    onBackspace: () -> Unit,
+    onClear: () -> Unit,
+    onCall: (String, String?) -> Unit,
+    onAddToContacts: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptic = LocalHapticFeedback.current
+    val matches = remember(dialInput, contacts) { T9DialMatcher.matchContacts(dialInput, contacts) }
+    val darkTheme = LocalHeirDarkTheme.current ?: isSystemInDarkTheme()
+    val callGreenBg = if (darkTheme) Color(0xFF6DD58C) else Color(0xFF146C2E)
+    val callGreenFg = if (darkTheme) Color(0xFF0A3818) else Color(0xFFFFFFFF)
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 20.dp),
+        verticalArrangement = Arrangement.Bottom,
+    ) {
+        // Live T9 predictive matches occupy top flexible area cleanly without shifting dialpad.
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(vertical = 8.dp),
+        ) {
+            if (dialInput.isNotEmpty() && matches.isEmpty()) {
+                item(key = "keypad-add-contact") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onAddToContacts(dialInput) }
+                            .padding(horizontal = 10.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.PersonAdd,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Add to contacts",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
+            items(matches.take(4), key = { "t9-${it.id}" }) { match ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onCall(match.phoneNumber, match.name) }
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ContactMonogramAvatar(name = match.name, size = 40.dp)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = match.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${match.phoneLabel} · ${match.phoneNumber}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Outlined.Call,
+                        contentDescription = "Call ${match.name}",
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        }
+
+        // Formatted dialed number readout + backspace.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(60.dp)
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Spacer(modifier = Modifier.width(44.dp))
+            Text(
+                text = T9DialMatcher.formatDialNumber(dialInput),
+                style = MaterialTheme.typography.displaySmall.copy(fontSize = 30.sp),
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (dialInput.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = DIAL_BACKSPACE_LABEL }
+                        .combinedClickable(
+                            role = Role.Button,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onBackspace()
+                            },
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onClear()
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.Backspace,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.width(48.dp))
+            }
+        }
+
+        HorizontalDivider(
+            color = MaterialTheme.colorScheme.outlineVariant.copy(heir = 0.5f),
+            modifier = Modifier.padding(bottom = 14.dp),
+        )
+
+        // Tactile 3x4 Material 3 tonal T9 grid.
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            keypadRows.forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    row.forEach { key ->
+                        Surface(
+                            shape = RoundedCornerShape(28.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(64.dp)
+                                .clip(RoundedCornerShape(28.dp))
+                                .combinedClickable(
+                                    enabled = dialInput.hasRoomForDialDigit,
+                                    role = Role.Button,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onDialChar(key.digit)
+                                    },
+                                    onLongClick = if (key.digit == "0") {
+                                        {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onDialChar("+")
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                ),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Text(
+                                    text = key.digit,
+                                    fontSize = 26.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    lineHeight = 28.sp,
+                                )
+                                if (key.letters.isNotEmpty()) {
+                                    Text(
+                                        text = key.letters,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        letterSpacing = 1.1.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // Authentic centered Material 3 Call pill button.
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = callGreenBg,
+                contentColor = callGreenFg,
+                modifier = Modifier
+                    .width(96.dp)
+                    .height(58.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = dialInput.isNotEmpty()) {
+                        onCall(dialInput, null)
+                        onClear()
+                    },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Call,
+                        contentDescription = "Place call",
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ContactDetailBottomSheet(
+    detail: PhoneContactDetail,
+    onToggleFavorite: () -> Unit,
+    onCall: () -> Unit,
+    onDismiss: () -> Unit,
+    onDrawn: (Long, Boolean) -> Unit,
+) {
+    val contact = detail.contact
+    val context = LocalContext.current
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            DisposableEffect(detail.visit) {
+                onDispose { onDrawn(detail.visit, false) }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(CONTACT_DETAILS_TITLE, style = MaterialTheme.typography.titleMedium)
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.onGloballyPositioned { close ->
+                        val bounds = close.boundsInWindow()
+                        onDrawn(detail.visit, close.isAttached && !bounds.isEmpty &&
+                            bounds.width + 1 >= close.size.width && bounds.height + 1 >= close.size.height)
+                    },
+                ) {
+                    Icon(Icons.Outlined.Close, contentDescription = CLOSE_CONTACT_DETAILS_LABEL)
+                }
+            }
+            ContactMonogramAvatar(name = contact.name, size = 68.dp)
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = contact.name,
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            contact.role?.let { role ->
+                Text(
+                    text = role,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilledTonalButton(onClick = onCall) {
+                    Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Call")
+                }
+                FilledTonalButton(onClick = { openSmsComposer(context, contact.phoneNumber) }) {
+                    Icon(Icons.AutoMirrored.Outlined.Message, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Message")
+                }
+                FilledTonalButton(onClick = onToggleFavorite) {
+                    Icon(
+                        imageVector = if (contact.isFavorite) Icons.Rounded.Star else Icons.Outlined.StarBorder,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (contact.isFavorite) "Starred" else "Star")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column {
+                        Text(
+                            text = contact.phoneNumber,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = contact.phoneLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    contact.email?.let { email ->
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(heir = 0.6f))
+                        Column {
+                            Text(
+                                text = email,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Email",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun AddContactDialog(
+    draft: NewContactDraft,
+    onChange: (NewContactField, String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+    onRendered: (View) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(NEW_CONTACT_LABEL) },
+        text = {
+            val view = LocalView.current
+            SideEffect { onRendered(view) }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = draft.name,
+                    onValueChange = { onChange(NewContactField.NAME, it) },
+                    label = { Text(NewContactField.NAME.label) },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = draft.phone,
+                    onValueChange = { onChange(NewContactField.PHONE, it) },
+                    label = { Text(NewContactField.PHONE.label) },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = draft.label,
+                    onValueChange = { onChange(NewContactField.LABEL, it) },
+                    label = { Text(NewContactField.LABEL.label) },
+                    singleLine = true,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                enabled = draft.name.isNotBlank() && draft.phone.isNotBlank(),
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(CANCEL_CONTACT_LABEL)
+            }
+        },
+    )
+}
+
+@Composable
+private fun ActiveCallOverlay(
+    callState: ActiveCallState,
+    onToggleMute: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onMinimize: () -> Unit,
+    onAnswerCall: () -> Unit,
+    onEndCall: () -> Unit,
+) {
+    val context = LocalContext.current
+    val darkTheme = LocalHeirDarkTheme.current ?: isSystemInDarkTheme()
+    val answerGreenBg = if (darkTheme) Color(0xFF6DD58C) else Color(0xFF146C2E)
+    val answerGreenFg = if (darkTheme) Color(0xFF0A3818) else Color(0xFFFFFFFF)
+    var elapsedSeconds by remember(callState.phoneNumber, callState.isIncomingRinging) { mutableIntStateOf(0) }
+    LaunchedEffect(callState.phoneNumber, callState.isIncomingRinging) {
+        if (!callState.isIncomingRinging) {
+            while (true) {
+                delay(1000L)
+                elapsedSeconds += 1
+            }
+        }
+    }
+    val statusText = when {
+        callState.isIncomingRinging -> "Incoming call"
+        elapsedSeconds == 0 -> "Calling..."
+        else -> {
+            val mins = (elapsedSeconds / 60).toString().padStart(2, '0')
+            val secs = (elapsedSeconds % 60).toString().padStart(2, '0')
+            "$mins:$secs"
+        }
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 32.dp, vertical = 48.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                ContactMonogramAvatar(name = callState.displayName, size = 84.dp)
+                Spacer(modifier = Modifier.height(20.dp))
+                Text(
+                    text = callState.displayName,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "${callState.phoneNumber} - $statusText",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(28.dp),
+            ) {
+                if (!callState.isIncomingRinging) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                        CallToggleCircle(
+                            icon = Icons.Rounded.MicOff,
+                            label = "Mute",
+                            active = callState.isMuted,
+                            onClick = onToggleMute,
+                        )
+                        CallToggleCircle(
+                            icon = Icons.AutoMirrored.Rounded.VolumeUp,
+                            label = "Speaker",
+                            active = callState.isSpeakerOn,
+                            onClick = onToggleSpeaker,
+                        )
+                        CallToggleCircle(
+                            icon = Icons.AutoMirrored.Outlined.Message,
+                            label = "Notes",
+                            active = false,
+                            onClick = {
+                                onMinimize()
+                                openCallNotes(context, callState.displayName)
+                            },
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                    if (callState.isIncomingRinging) {
+                        FilledIconButton(
+                            onClick = onAnswerCall,
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = answerGreenBg,
+                                contentColor = answerGreenFg,
+                            ),
+                            modifier = Modifier.size(width = 88.dp, height = 60.dp),
+                            shape = CircleShape,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Call,
+                                contentDescription = "Answer call",
+                                modifier = Modifier.size(28.dp),
+                            )
+                        }
+                    }
+
+                    FilledIconButton(
+                        onClick = onEndCall,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                        modifier = Modifier.size(width = 88.dp, height = 60.dp),
+                        shape = CircleShape,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CallEnd,
+                            contentDescription = if (callState.isIncomingRinging) "Decline call" else "End call",
+                            modifier = Modifier.size(28.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallToggleCircle(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            modifier = Modifier
+                .size(58.dp)
+                .clip(CircleShape)
+                .background(
+                    if (active) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainerHigh,
+                )
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) MaterialTheme.colorScheme.onPrimaryContainer
+                else MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}

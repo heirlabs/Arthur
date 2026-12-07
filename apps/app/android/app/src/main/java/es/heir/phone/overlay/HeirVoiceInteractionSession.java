@@ -1,0 +1,728 @@
+package es.heir.phone.overlay;
+
+import es.heir.phone.HeirCorePluginDispatch;
+import es.heir.phone.BuildConfig;
+import es.heir.phone.ipc.HeirContextRegistryService;
+import es.heir.phone.ipc.HeirSuitePolicyLoader;
+import es.heir.phone.control.HeirControlPolicy;
+import es.heir.phone.ipc.HeirIpcContract;
+import es.heir.phone.ipc.HeirSuitePolicy;
+import es.heir.phone.ipc.IHeirActionCallback;
+import android.app.ActivityOptions;
+import android.app.KeyguardManager;
+import android.app.assist.AssistContent;
+import android.app.assist.AssistStructure;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.Region;
+import android.graphics.drawable.ColorDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.service.voice.VoiceInteractionSession;
+import android.text.InputType;
+import android.view.ActionMode;
+import android.view.KeyEvent;
+import android.view.KeyboardShortcutGroup;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.MotionEvent;
+import android.view.SearchEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.WebView;
+import android.widget.FrameLayout;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.function.Consumer;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.json.JSONTokener;
+
+/** System-wide Ask Arthur {@link VoiceInteractionSession} providing region-based touch passthrough, IME focus control, and Assist capture. */
+public final class HeirVoiceInteractionSession extends VoiceInteractionSession implements HeirOverlayHostPlugin.HostDelegate {
+    private static final int MAX_ASSIST_TEXT_CHARS = 4_096;
+    private static final int MAX_ASSIST_NODES = 256;
+    private static final int FALLBACK_BAR_HEIGHT_DP = 88;
+
+    private final HeirVoiceInteractionSessionService.WarmOverlayWebViewPool webViewPool;
+    private final HeirSuitePolicy suitePolicy;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final HeirNativeScreen nativeScreen;
+    private final Object regionsLock = new Object();
+    private final List<Rect> touchableRects = new ArrayList<>();
+
+    private record InsetsSnapshot(int top, int bottom, boolean keyboard) {}
+
+    private FrameLayout container;
+    private WebView attachedWebView;
+    private OnBackInvokedCallback backInvokedCallback;
+    private volatile InsetsSnapshot lastInsets;
+    private volatile boolean overlayFocusable;
+    private volatile CoreAssistVisit coreAssistVisit;
+
+    public HeirVoiceInteractionSession(Context context, HeirVoiceInteractionSessionService.WarmOverlayWebViewPool webViewPool) {
+        super(context);
+        this.webViewPool = webViewPool;
+        this.suitePolicy = HeirSuitePolicyLoader.load(context);
+        this.nativeScreen = new HeirNativeScreen(this, context, mainHandler);
+    }
+
+    @Override public View onCreateContentView() {
+        FrameLayout root = new FrameLayout(getContext());
+        root.setBackgroundColor(Color.TRANSPARENT);
+        root.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        container = root;
+        configureOverlayWindow();
+        if (BuildConfig.HEIR_CORE_HEADLESS) {
+            return root;
+        }
+        attachedWebView = webViewPool.acquire();
+        root.addView(attachedWebView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        ViewCompat.setOnApplyWindowInsetsListener(root, (view, incoming) -> {
+            var bars = incoming.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            float density = getContext().getResources().getDisplayMetrics().density;
+            if (!Float.isFinite(density) || density <= 0f) density = 1f;
+            InsetsSnapshot measured = new InsetsSnapshot(
+                Math.round(bars.top / density),
+                Math.round(bars.bottom / density),
+                incoming.isVisible(WindowInsetsCompat.Type.ime())
+            );
+            if (!measured.equals(lastInsets)) {
+                lastInsets = measured;
+                webViewPool.publishInsets(measured.top(), measured.bottom(), measured.keyboard());
+            }
+            return ViewCompat.onApplyWindowInsets(view, incoming);
+        });
+        ViewCompat.requestApplyInsets(root);
+        return root;
+    }
+
+    HeirNativeScreen nativeScreen() {
+        return nativeScreen;
+    }
+
+    @Override public void onPrepareShow(Bundle args, int showFlags) {
+        if (BuildConfig.HEIR_CORE_HEADLESS) {
+            setUiEnabled(false);
+            String token = HeirVoiceInteractionService.floatingEntry(args);
+            HeirFloatingOverlayController controller = HeirFloatingOverlayController.shared(getContext());
+            if (token == null) controller.cancelPillEntry();
+            else if (!controller.hasPillEntry(token)) {
+                super.onPrepareShow(args, showFlags);
+                return;
+            }
+        }
+        endCoreAssistVisit();
+        nativeScreen.close();
+        super.onPrepareShow(args, showFlags);
+    }
+
+    @Override public void onShow(Bundle args, int showFlags) {
+        super.onShow(args, showFlags);
+        if (BuildConfig.HEIR_CORE_HEADLESS) {
+            HeirFloatingOverlayController controller = HeirFloatingOverlayController.shared(getContext());
+            String token = HeirVoiceInteractionService.floatingEntry(args);
+            HeirFloatingOverlayController.PillEntry pill = token == null ? null : controller.takePillEntry(token);
+            if (token != null && pill == null) return;
+            String source = args == null ? "assist" : args.getString(HeirVoiceInteractionService.EXTRA_ENTRY_SOURCE, "assist");
+            String query = pill != null || args == null ? null : args.getString(HeirVoiceInteractionService.EXTRA_INITIAL_QUERY);
+            boolean startVoice = pill != null ? pill.startVoice() : args != null && args.getBoolean(HeirVoiceInteractionService.EXTRA_START_VOICE, false);
+            HeirFloatingOverlayService.start(getContext());
+            if (Build.VERSION.SDK_INT >= 33 && (pill != null || (showFlags & SHOW_SOURCE_ASSIST_GESTURE) != 0)
+                && (showFlags & SHOW_WITH_ASSIST) != 0 && !isDeviceLocked()) {
+                nativeScreen.show(showFlags);
+                coreAssistVisit = new CoreAssistVisit();
+                controller.expandFromAssist(query, startVoice, coreAssistVisit);
+            } else {
+                controller.expandFromAssist(source, query, startVoice);
+                hide();
+            }
+            return;
+        }
+        HeirOverlayHostPlugin.attachHost(this);
+        configureOverlayWindow();
+        registerBackInvokedCallback();
+        applyFocusableFlag(overlayFocusable);
+        nativeScreen.show(showFlags);
+        webViewPool.onSessionShow(this);
+        InsetsSnapshot snapshot = lastInsets;
+        if (snapshot != null) {
+            webViewPool.publishInsets(snapshot.top(), snapshot.bottom(), snapshot.keyboard());
+        }
+
+        JSONObject showDetail = new JSONObject();
+        try {
+            showDetail.put("showFlags", showFlags);
+            if (args != null) {
+                String source = args.getString(HeirVoiceInteractionService.EXTRA_ENTRY_SOURCE);
+                String query = args.getString(HeirVoiceInteractionService.EXTRA_INITIAL_QUERY);
+                if (source != null) showDetail.put("entrySource", source);
+                if (query != null) showDetail.put("initialQuery", query);
+                showDetail.put("startVoice", args.getBoolean(HeirVoiceInteractionService.EXTRA_START_VOICE, false));
+            }
+            String activeContext = HeirContextRegistryService.currentActiveContextJson();
+            if (activeContext != null) {
+                showDetail.put("activeContext", new JSONTokener(activeContext).nextValue());
+            }
+            HeirOverlayIntakeActivity.StagedAttachment staged = HeirOverlayIntakeActivity.takePendingAttachment();
+            if (staged != null) {
+                showDetail.put("stagedAttachment", staged.toJson());
+            }
+        } catch (JSONException ignored) {
+        }
+        webViewPool.dispatchWindowEvent("heir-overlay-show", showDetail);
+    }
+
+    @Override public void onBackPressed() {
+        hide();
+    }
+
+    @Override public void onCloseSystemDialogs() {
+        hide();
+    }
+
+    @Override public void onHide() {
+        endCoreAssistVisit();
+        nativeScreen.close();
+        if (BuildConfig.HEIR_CORE_HEADLESS) {
+            webViewPool.onSessionHide(this);
+            super.onHide();
+            return;
+        }
+        unregisterBackInvokedCallback();
+        overlayFocusable = false;
+        applyFocusableFlag(false);
+        HeirOverlayHostPlugin.detachHost(this);
+        webViewPool.onSessionHide(this);
+        webViewPool.dispatchWindowEvent("heir-overlay-hide", new JSONObject());
+        super.onHide();
+    }
+
+    @Override public void onDestroy() {
+        endCoreAssistVisit();
+        nativeScreen.close();
+        webViewPool.onSessionHide(this);
+        unregisterBackInvokedCallback();
+        HeirOverlayHostPlugin.detachHost(this);
+        if (attachedWebView != null) {
+            webViewPool.release(attachedWebView);
+            attachedWebView = null;
+        }
+        container = null;
+        super.onDestroy();
+    }
+
+    @Override public void onComputeInsets(Insets outInsets) {
+        super.onComputeInsets(outInsets);
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
+        outInsets.touchableRegion.setEmpty();
+        synchronized (regionsLock) {
+            if (!touchableRects.isEmpty()) {
+                for (Rect rect : touchableRects) {
+                    outInsets.touchableRegion.op(rect, Region.Op.UNION);
+                }
+                return;
+            }
+        }
+        View root = container;
+        if (root != null && root.getWidth() > 0 && root.getHeight() > 0) {
+            float density = getContext().getResources().getDisplayMetrics().density;
+            int barPx = Math.round(FALLBACK_BAR_HEIGHT_DP * density);
+            int top = Math.max(0, root.getHeight() - barPx);
+            outInsets.touchableRegion.set(0, top, root.getWidth(), root.getHeight());
+        }
+    }
+
+    @Override public void onLockscreenShown() {
+        if (coreAssistVisit != null) coreAssistVisit.dismiss();
+        nativeScreen.forgetForeground();
+        super.onLockscreenShown();
+    }
+
+    private void endCoreAssistVisit() {
+        CoreAssistVisit visit = coreAssistVisit;
+        coreAssistVisit = null;
+        if (visit != null) HeirFloatingOverlayController.shared(getContext()).endAssist(visit);
+    }
+
+    final class CoreAssistVisit {
+        private volatile boolean admittedOwnedApp;
+
+        boolean open() {
+            return coreAssistVisit == this;
+        }
+
+        boolean hasAdmittedOwnedApp() {
+            return admittedOwnedApp;
+        }
+
+        void describe(Consumer<HeirNativeScreen.Description> reply) {
+            if (!open()) reply.accept(null);
+            else nativeScreen.describe(reply);
+        }
+
+        void run(HeirCoreScreenTurn turn) {
+            webViewPool.startCoreScreen(HeirVoiceInteractionSession.this, turn);
+        }
+
+        void dismiss() {
+            if (!open()) return;
+            endCoreAssistVisit();
+            nativeScreen.close();
+            hide();
+        }
+    }
+
+    @Override public void onDirectActionsInvalidated(ActivityId activity) {
+        nativeScreen.invalidate(activity);
+        super.onDirectActionsInvalidated(activity);
+    }
+
+    @Override public void onHandleAssist(AssistState state) {
+        super.onHandleAssist(state);
+        if (!state.isFocused()) return;
+        if (isDeviceLocked()) {
+            nativeScreen.forgetForeground();
+            return;
+        }
+        AssistStructure structure = state.getAssistStructure();
+        ComponentName component = structure == null ? null : structure.getActivityComponent();
+        CoreAssistVisit visit = coreAssistVisit;
+        String ownedView = (!BuildConfig.HEIR_CORE_HEADLESS || visit != null) && Build.VERSION.SDK_INT >= 33
+            ? nativeScreen.seeForeground(state.getActivityId(), component, state.getCount()) : null;
+        if (BuildConfig.HEIR_CORE_HEADLESS) {
+            if (visit != null && component != null && !HeirFloatingOverlayController.isPermissionController(component.getPackageName())) {
+                visit.admittedOwnedApp = ownedView != null || nativeScreen.isSignedOwnedActivity(component);
+            }
+            if (ownedView != null) webViewPool.prewarmCoreEngine();
+            return;
+        }
+        String packageName = component == null ? null : component.getPackageName();
+        if (HeirNativeScreen.isOwnedScreenPackage(packageName)) {
+            if (ownedView != null && component != null) {
+                JSONObject owned = new JSONObject();
+                try {
+                    owned.put("view", ownedView).put("packageName", packageName)
+                        .put("activityName", component.getClassName());
+                } catch (JSONException impossible) {
+                    throw new IllegalStateException(impossible);
+                }
+                webViewPool.emitAssistContext(owned);
+                webViewPool.dispatchWindowEvent("heir-assist-context", owned);
+            }
+            return;
+        }
+        String activityName = component == null ? null : component.getClassName();
+        if (packageName != null && HeirControlPolicy.isBlockedTarget(packageName, activityName)) {
+            return;
+        }
+        JSONObject payload = new JSONObject();
+        Uri webUri = null;
+        try {
+            AssistContent content = state.getAssistContent();
+            if (content != null) {
+                webUri = content.getWebUri();
+                if (webUri != null) {
+                    payload.put("webUri", webUri.toString());
+                }
+                String structured = content.getStructuredData();
+                if (structured != null && structured.length() <= MAX_ASSIST_TEXT_CHARS) {
+                    payload.put("structuredData", structured);
+                }
+            }
+            if (structure != null && component != null) {
+                payload.put("packageName", packageName);
+                payload.put("activityName", activityName);
+                StringBuilder summary = new StringBuilder();
+                int[] visited = new int[] { 0 };
+                String title = extractAssistSummary(structure, summary, visited);
+                if (title != null && !title.isBlank()) {
+                    payload.put("title", title);
+                }
+                if (summary.length() > 0) {
+                    payload.put("text", summary.toString());
+                }
+            }
+            if (packageName != null && webUri != null) {
+                HeirControlRuntimeBridge.forwardAssistWebUri(packageName, webUri);
+            }
+            String activeContext = HeirContextRegistryService.currentActiveContextJson();
+            if (activeContext != null) {
+                payload.put("activeContextJson", activeContext);
+            }
+        } catch (JSONException ignored) {
+        }
+        HeirOverlayHostPlugin.emitAssistContext(payload);
+        webViewPool.emitAssistContext(payload);
+        webViewPool.dispatchWindowEvent("heir-assist-context", payload);
+    }
+
+    @Override public void setTouchableRegions(List<Rect> rects) {
+        synchronized (regionsLock) {
+            touchableRects.clear();
+            if (rects != null) {
+                for (Rect rect : rects) {
+                    if (rect != null && rect.width() > 0 && rect.height() > 0) {
+                        touchableRects.add(new Rect(rect));
+                    }
+                }
+            }
+        }
+        mainHandler.post(() -> {
+            if (container != null) {
+                container.requestLayout();
+                container.invalidate();
+            }
+        });
+    }
+
+    @Override public void setFocusable(boolean focusable) {
+        overlayFocusable = focusable;
+        mainHandler.post(() -> applyFocusableFlag(focusable));
+    }
+
+    @Override public void dismiss() {
+        mainHandler.post(this::hide);
+    }
+
+    @Override public boolean openAppIntent(String rawUri, String claimId, String payloadJson) {
+        if (rawUri == null || rawUri.isBlank()) return false;
+        Uri uri = Uri.parse(rawUri);
+        if (!HeirIpcContract.SCHEME_HEIR.equals(uri.getScheme())) return false;
+        String appId = uri.getHost();
+        List<HeirSuitePolicy.AppRule> candidates = HeirCorePluginDispatch.resolveLaunchCandidates(suitePolicy, appId);
+        if (candidates.isEmpty()) return false;
+        if (payloadJson != null && payloadJson.getBytes(StandardCharsets.UTF_8).length > HeirIpcContract.MAX_INTENT_PAYLOAD_BYTES) {
+            return false;
+        }
+        IHeirActionCallback.Stub callback = null;
+        if (claimId != null && !claimId.isEmpty()) {
+            callback = new IHeirActionCallback.Stub() {
+                @Override public void onResult(String id, boolean switched, String resultJson, String errorCode) {
+                    JSONObject receipt = new JSONObject();
+                    try {
+                        receipt.put("claimId", id == null ? claimId : id)
+                            .put("switched", switched)
+                            .put("resultJson", resultJson == null ? JSONObject.NULL : resultJson)
+                            .put("errorCode", errorCode == null ? "" : errorCode);
+                    } catch (JSONException ignored) {
+                        return;
+                    }
+                    HeirOverlayHostPlugin.emitActionResult(receipt);
+                    webViewPool.emitActionResult(receipt);
+                }
+            };
+        }
+        Context ctx = getContext();
+        android.content.pm.PackageManager packages = ctx.getPackageManager();
+        for (HeirSuitePolicy.AppRule rule : candidates) {
+            String pkg = rule.applicationId();
+            if (!HeirIpcContract.hasCoreSignature(ctx, pkg)) continue;
+            Intent intent = new Intent(HeirIpcContract.ACTION_AGENT_OPEN, uri)
+                .setPackage(pkg)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(HeirIpcContract.EXTRA_NONCE, UUID.randomUUID().toString());
+            if (callback != null) {
+                intent.putExtra(HeirIpcContract.EXTRA_CLAIM_ID, claimId);
+                Bundle callbackExtras = new Bundle();
+                callbackExtras.putBinder(HeirIpcContract.EXTRA_CALLBACK, callback.asBinder());
+                intent.putExtras(callbackExtras);
+            }
+            if (payloadJson != null && !payloadJson.isEmpty()) {
+                intent.putExtra(HeirIpcContract.EXTRA_PAYLOAD, payloadJson);
+            }
+            if (candidates.size() > 1 && packages != null && packages.resolveActivity(intent, 0) == null) {
+                continue;
+            }
+            try {
+                Bundle options = null;
+                if (Build.VERSION.SDK_INT >= 34) {
+                    options = ActivityOptions.makeBasic().setShareIdentityEnabled(true).toBundle();
+                }
+                ctx.startActivity(intent, options);
+                return true;
+            } catch (RuntimeException unavailable) {
+            }
+        }
+        return false;
+    }
+
+    private void configureOverlayWindow() {
+        if (getWindow() == null || getWindow().getWindow() == null) return;
+        Window window = getWindow().getWindow();
+        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        window.clearFlags(
+            WindowManager.LayoutParams.FLAG_DIM_BEHIND
+                | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        );
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        );
+        window.setDimAmount(0f);
+        window.setFormat(PixelFormat.TRANSLUCENT);
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+        );
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.getDecorView().setBackgroundColor(Color.TRANSPARENT);
+        View current = container;
+        while (current != null) {
+            current.setBackgroundColor(Color.TRANSPARENT);
+            if (!(current.getParent() instanceof View parentView)) break;
+            current = parentView;
+        }
+        Window.Callback existing = window.getCallback();
+        if (existing != null && !(existing instanceof OverlayWindowCallback)) {
+            window.setCallback(new OverlayWindowCallback(existing));
+        }
+    }
+
+    private void registerBackInvokedCallback() {
+        if (Build.VERSION.SDK_INT < 33 || getWindow() == null || backInvokedCallback != null) return;
+        OnBackInvokedCallback callback = this::hide;
+        backInvokedCallback = callback;
+        getWindow().getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+            callback
+        );
+    }
+
+    private void unregisterBackInvokedCallback() {
+        if (Build.VERSION.SDK_INT < 33 || backInvokedCallback == null) return;
+        OnBackInvokedCallback callback = backInvokedCallback;
+        backInvokedCallback = null;
+        if (getWindow() != null) {
+            getWindow().getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(callback);
+        }
+    }
+
+    private void applyFocusableFlag(boolean focusable) {
+        if (getWindow() == null || getWindow().getWindow() == null) return;
+        Window window = getWindow().getWindow();
+        window.clearFlags(
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+        );
+        WebView webView = attachedWebView;
+        if (webView == null) return;
+        if (focusable) {
+            webView.requestFocus();
+        } else if (webView.getWindowToken() != null) {
+            InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(webView.getWindowToken(), 0);
+            }
+        }
+    }
+
+    /** Window callback wrapper dismissing the overlay on outside touches and Back key events. */
+    private final class OverlayWindowCallback implements Window.Callback {
+        private final Window.Callback delegate;
+
+        OverlayWindowCallback(Window.Callback delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override public boolean dispatchKeyEvent(KeyEvent event) {
+            if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    return true;
+                }
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                    hide();
+                    return true;
+                }
+            }
+            return delegate.dispatchKeyEvent(event);
+        }
+
+        @Override public boolean dispatchKeyShortcutEvent(KeyEvent event) {
+            return delegate.dispatchKeyShortcutEvent(event);
+        }
+
+        @Override public boolean dispatchTouchEvent(MotionEvent event) {
+            if (event != null && event.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
+                hide();
+                return true;
+            }
+            return delegate.dispatchTouchEvent(event);
+        }
+
+        @Override public boolean dispatchTrackballEvent(MotionEvent event) {
+            return delegate.dispatchTrackballEvent(event);
+        }
+
+        @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+            return delegate.dispatchGenericMotionEvent(event);
+        }
+
+        @Override public boolean dispatchPopulateAccessibilityEvent(AccessibilityEvent event) {
+            return delegate.dispatchPopulateAccessibilityEvent(event);
+        }
+
+        @Override public View onCreatePanelView(int featureId) {
+            return delegate.onCreatePanelView(featureId);
+        }
+
+        @Override public boolean onCreatePanelMenu(int featureId, Menu menu) {
+            return delegate.onCreatePanelMenu(featureId, menu);
+        }
+
+        @Override public boolean onPreparePanel(int featureId, View view, Menu menu) {
+            return delegate.onPreparePanel(featureId, view, menu);
+        }
+
+        @Override public boolean onMenuOpened(int featureId, Menu menu) {
+            return delegate.onMenuOpened(featureId, menu);
+        }
+
+        @Override public boolean onMenuItemSelected(int featureId, MenuItem item) {
+            return delegate.onMenuItemSelected(featureId, item);
+        }
+
+        @Override public void onWindowAttributesChanged(WindowManager.LayoutParams attrs) {
+            delegate.onWindowAttributesChanged(attrs);
+        }
+
+        @Override public void onContentChanged() {
+            delegate.onContentChanged();
+        }
+
+        @Override public void onWindowFocusChanged(boolean hasFocus) {
+            delegate.onWindowFocusChanged(hasFocus);
+        }
+
+        @Override public void onAttachedToWindow() {
+            delegate.onAttachedToWindow();
+        }
+
+        @Override public void onDetachedFromWindow() {
+            delegate.onDetachedFromWindow();
+        }
+
+        @Override public void onPanelClosed(int featureId, Menu menu) {
+            delegate.onPanelClosed(featureId, menu);
+        }
+
+        @Override public boolean onSearchRequested() {
+            return delegate.onSearchRequested();
+        }
+
+        @Override public boolean onSearchRequested(SearchEvent searchEvent) {
+            return delegate.onSearchRequested(searchEvent);
+        }
+
+        @Override public ActionMode onWindowStartingActionMode(ActionMode.Callback callback) {
+            return delegate.onWindowStartingActionMode(callback);
+        }
+
+        @Override public ActionMode onWindowStartingActionMode(ActionMode.Callback callback, int type) {
+            return delegate.onWindowStartingActionMode(callback, type);
+        }
+
+        @Override public void onActionModeStarted(ActionMode mode) {
+            delegate.onActionModeStarted(mode);
+        }
+
+        @Override public void onActionModeFinished(ActionMode mode) {
+            delegate.onActionModeFinished(mode);
+        }
+
+        @Override public void onProvideKeyboardShortcuts(List<KeyboardShortcutGroup> data, Menu menu, int deviceId) {
+            delegate.onProvideKeyboardShortcuts(data, menu, deviceId);
+        }
+
+        @Override public void onPointerCaptureChanged(boolean hasCapture) {
+            delegate.onPointerCaptureChanged(hasCapture);
+        }
+    }
+
+    private boolean isDeviceLocked() {
+        KeyguardManager keyguard = getContext().getSystemService(KeyguardManager.class);
+        return keyguard != null && (keyguard.isDeviceLocked() || keyguard.isKeyguardLocked());
+    }
+
+    private static String extractAssistSummary(AssistStructure structure, StringBuilder out, int[] visited) {
+        String title = null;
+        int windows = structure.getWindowNodeCount();
+        for (int index = 0; index < windows; index++) {
+            AssistStructure.WindowNode window = structure.getWindowNodeAt(index);
+            if (window == null) continue;
+            if (title == null && window.getTitle() != null) {
+                title = window.getTitle().toString();
+            }
+            AssistStructure.ViewNode root = window.getRootViewNode();
+            if (root != null) {
+                walkViewNode(root, out, visited);
+            }
+        }
+        return title;
+    }
+
+    private static void walkViewNode(AssistStructure.ViewNode node, StringBuilder out, int[] visited) {
+        if (node == null || visited[0] >= MAX_ASSIST_NODES || out.length() >= MAX_ASSIST_TEXT_CHARS) return;
+        visited[0]++;
+        if (node.getVisibility() != View.VISIBLE || isSensitiveInput(node)) return;
+        CharSequence text = node.getText();
+        if (text != null && text.length() > 0) {
+            appendBounded(out, text.toString().trim());
+        } else {
+            CharSequence desc = node.getContentDescription();
+            if (desc != null && desc.length() > 0) {
+                appendBounded(out, desc.toString().trim());
+            }
+        }
+        int children = node.getChildCount();
+        for (int index = 0; index < children; index++) {
+            walkViewNode(node.getChildAt(index), out, visited);
+        }
+    }
+
+    private static boolean isSensitiveInput(AssistStructure.ViewNode node) {
+        int inputType = node.getInputType();
+        int variation = inputType & InputType.TYPE_MASK_VARIATION;
+        int clazz = inputType & InputType.TYPE_MASK_CLASS;
+        if (clazz == InputType.TYPE_CLASS_TEXT) {
+            return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+        }
+        if (clazz == InputType.TYPE_CLASS_NUMBER) {
+            return variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+        }
+        return false;
+    }
+
+    private static void appendBounded(StringBuilder out, String segment) {
+        if (segment.isEmpty() || out.length() >= MAX_ASSIST_TEXT_CHARS) return;
+        if (out.length() > 0) out.append('\n');
+        int remaining = MAX_ASSIST_TEXT_CHARS - out.length();
+        out.append(segment.length() <= remaining ? segment : segment.substring(0, remaining));
+    }
+}

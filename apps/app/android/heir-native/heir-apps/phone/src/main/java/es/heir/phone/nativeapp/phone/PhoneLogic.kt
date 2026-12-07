@@ -1,0 +1,633 @@
+package es.heir.phone.nativeapp.phone
+
+import es.heir.phone.nativeapp.common.ipc.HeirAgentOpenContract
+import es.heir.phone.nativeapp.common.ipc.HeirAgentOpenRouter
+import es.heir.phone.nativeapp.common.ipc.HeirAgentTransport
+import es.heir.phone.nativeapp.common.ipc.BinderJsonCodec
+import es.heir.phone.nativeapp.common.ipc.CallAgentInsight
+import es.heir.phone.nativeapp.common.ipc.ForegroundContextSnapshot
+import es.heir.phone.nativeapp.common.ipc.VerifiedAgentOpen
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
+
+enum class PhoneTab(val label: String) {
+    RECENTS("Recents"),
+    CONTACTS("Contacts"),
+    KEYPAD("Keypad"),
+}
+
+internal data class DialKeySpec(val digit: String, val letters: String)
+
+internal val keypadRows = listOf(
+    listOf(DialKeySpec("1", ""), DialKeySpec("2", "ABC"), DialKeySpec("3", "DEF")),
+    listOf(DialKeySpec("4", "GHI"), DialKeySpec("5", "JKL"), DialKeySpec("6", "MNO")),
+    listOf(DialKeySpec("7", "PQRS"), DialKeySpec("8", "TUV"), DialKeySpec("9", "WXYZ")),
+    listOf(DialKeySpec("*", ""), DialKeySpec("0", "+"), DialKeySpec("#", "")),
+)
+
+internal val String.hasRoomForDialDigit: Boolean get() = length < 16
+
+enum class PhoneDataSource {
+    SYSTEM_PROVIDER,
+    PERMISSION_REQUIRED,
+}
+
+enum class CallDirection {
+    INCOMING,
+    OUTGOING,
+    MISSED,
+    VOICEMAIL,
+}
+
+data class ContactEntry(
+    val id: String,
+    val name: String,
+    val phoneNumber: String,
+    val phoneLabel: String = "Mobile",
+    val email: String? = null,
+    val role: String? = null,
+    val isFavorite: Boolean = false,
+)
+
+data class CallLogEntry(
+    val id: String,
+    val contactId: String?,
+    val displayName: String?,
+    val phoneNumber: String,
+    val direction: CallDirection,
+    val groupLabel: String,
+    val timeLabel: String,
+    val durationLabel: String? = null,
+    val agentInsight: CallAgentInsight? = null,
+)
+
+data class ActiveCallState(
+    val displayName: String,
+    val phoneNumber: String,
+    val isMuted: Boolean = false,
+    val isSpeakerOn: Boolean = false,
+    val isIncomingRinging: Boolean = false,
+)
+
+enum class NewContactField(val label: String) {
+    NAME("Name"),
+    PHONE("Phone"),
+    LABEL("Label (optional)"),
+}
+
+data class NewContactDraft(
+    val visit: Long,
+    val name: String = "",
+    val phone: String = "",
+    val label: String = "",
+)
+
+data class PhoneContactDetail(val visit: Long, val contact: ContactEntry)
+
+data class PhoneUiState(
+    val selectedTab: PhoneTab = PhoneTab.RECENTS,
+    val searchQuery: String = "",
+    val dialInput: String = "",
+    val contacts: List<ContactEntry> = emptyList(),
+    val recents: List<CallLogEntry> = emptyList(),
+    val contactsSource: PhoneDataSource = PhoneDataSource.PERMISSION_REQUIRED,
+    val recentsSource: PhoneDataSource = PhoneDataSource.PERMISSION_REQUIRED,
+    val permissions: PhonePermissionsSnapshot = PhonePermissionsSnapshot(),
+    val expandedRecentId: String? = null,
+    val contactDetail: PhoneContactDetail? = null,
+    val newContactDraft: NewContactDraft? = null,
+    val activeCall: ActiveCallState? = null,
+)
+
+object PhoneDialUriParser {
+    fun decodePercentEscapes(raw: String): String {
+        if (!raw.contains('%')) return raw
+        val out = ByteArrayOutputStream(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '%' && i + 2 < raw.length) {
+                val hi = raw[i + 1].digitToIntOrNull(16)
+                val lo = raw[i + 2].digitToIntOrNull(16)
+                if (hi != null && lo != null) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            out.write(ch.toString().toByteArray(Charsets.UTF_8))
+            i += 1
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    fun parseDialableNumber(raw: String): String {
+        val trimmed = raw.trim()
+        val withoutScheme = if (trimmed.startsWith("tel:", ignoreCase = true)) {
+            trimmed.substring(4)
+        } else {
+            trimmed
+        }
+        val withoutParams = withoutScheme.substringBefore(';').substringBefore('?').substringBefore('#')
+        val decoded = decodePercentEscapes(withoutParams)
+        return decoded.filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
+    }
+}
+
+/**
+ * Pure-Kotlin T9 keypad matcher and North American phone number formatter.
+ */
+object T9DialMatcher {
+    private fun charToT9Digit(c: Char): Char? = when (c.lowercaseChar()) {
+        'a', 'b', 'c' -> '2'
+        'd', 'e', 'f' -> '3'
+        'g', 'h', 'i' -> '4'
+        'j', 'k', 'l' -> '5'
+        'm', 'n', 'o' -> '6'
+        'p', 'q', 'r', 's' -> '7'
+        't', 'u', 'v' -> '8'
+        'w', 'x', 'y', 'z' -> '9'
+        in '0'..'9' -> c
+        else -> null
+    }
+
+    fun encodeNameToT9(name: String): String {
+        val sb = StringBuilder(name.length)
+        for (ch in name) {
+            val digit = charToT9Digit(ch)
+            if (digit != null) sb.append(digit)
+        }
+        return sb.toString()
+    }
+
+    fun digitsOnly(input: String): String = input.filter { it.isDigit() }
+
+    /**
+     * Matches contacts against a keypad digit sequence via either phone digits or T9 name encoding
+     * (whole name or individual word prefixes such as first/last name).
+     */
+    fun matchContacts(dialInput: String, contacts: List<ContactEntry>): List<ContactEntry> {
+        val cleanQuery = dialInput.filter { it.isDigit() }
+        if (cleanQuery.isEmpty()) return emptyList()
+
+        return contacts.filter { contact ->
+            val phoneDigits = digitsOnly(contact.phoneNumber)
+            if (phoneDigits.contains(cleanQuery)) return@filter true
+
+            val fullT9 = encodeNameToT9(contact.name)
+            if (fullT9.contains(cleanQuery)) return@filter true
+
+            contact.name
+                .split(Regex("\\s+"))
+                .any { token -> encodeNameToT9(token).startsWith(cleanQuery) }
+        }.sortedWith(
+            compareByDescending<ContactEntry> { contact ->
+                val words = contact.name.split(Regex("\\s+"))
+                words.any { encodeNameToT9(it).startsWith(cleanQuery) }
+            }.thenBy { it.name.lowercase() },
+        )
+    }
+
+    fun formatDialNumber(raw: String): String {
+        if (raw.any { it == '*' || it == '#' || it == '+' }) return raw
+        val digits = digitsOnly(raw)
+        return when {
+            digits.length <= 3 -> digits
+            digits.length <= 6 -> "(${digits.substring(0, 3)}) ${digits.substring(3)}"
+            digits.length <= 10 -> "(${digits.substring(0, 3)}) ${digits.substring(3, 6)}-${digits.substring(6)}"
+            digits.length == 11 && digits.startsWith("1") ->
+                "+1 (${digits.substring(1, 4)}) ${digits.substring(4, 7)}-${digits.substring(7)}"
+            else -> raw
+        }
+    }
+}
+
+/**
+ * Contacts consolidation queries shared by the Contacts tab and unified Phone search bar.
+ */
+object ContactsOrganizer {
+    fun favorites(contacts: List<ContactEntry>): List<ContactEntry> =
+        contacts.filter { it.isFavorite }.sortedBy { it.name.lowercase() }
+
+    fun filterContacts(contacts: List<ContactEntry>, query: String): List<ContactEntry> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return contacts.sortedBy { it.name.lowercase() }
+        val lower = trimmed.lowercase()
+        val digitQuery = T9DialMatcher.digitsOnly(trimmed)
+        return contacts.filter { c ->
+            c.name.lowercase().contains(lower) ||
+                c.role?.lowercase()?.contains(lower) == true ||
+                c.email?.lowercase()?.contains(lower) == true ||
+                (digitQuery.isNotEmpty() && T9DialMatcher.digitsOnly(c.phoneNumber).contains(digitQuery))
+        }.sortedBy { it.name.lowercase() }
+    }
+
+    fun groupHeirbetically(contacts: List<ContactEntry>): Map<Char, List<ContactEntry>> {
+        return contacts
+            .sortedBy { it.name.lowercase() }
+            .groupBy { entry ->
+                val first = entry.name.trim().firstOrNull()?.uppercaseChar()
+                if (first != null && first in 'A'..'Z') first else '#'
+            }
+    }
+
+    fun resolveContactByNumber(phoneNumber: String, contacts: List<ContactEntry>): ContactEntry? {
+        val target = T9DialMatcher.digitsOnly(phoneNumber)
+        if (target.length < 7) return null
+        val suffix = target.takeLast(7)
+        return contacts.firstOrNull { T9DialMatcher.digitsOnly(it.phoneNumber).endsWith(suffix) }
+    }
+}
+
+class PhoneStore(
+    private val transport: HeirAgentTransport,
+    private val systemProvider: PhoneSystemProvider = NoOpPhoneSystemProvider(),
+    initialContacts: List<ContactEntry> = emptyList(),
+    initialRecents: List<CallLogEntry> = emptyList(),
+) {
+    private val _uiState = MutableStateFlow(
+        PhoneUiState(
+            contacts = initialContacts,
+            recents = initialRecents,
+        ),
+    )
+    val uiState: StateFlow<PhoneUiState> = _uiState.asStateFlow()
+
+    private var nextId = 100
+    private var nextContactVisit = 0L
+
+    /**
+     * Queries real Android `ContactsContract` and `CallLog.Calls` providers.
+     * Uses real system contacts and call logs whenever permissions are granted (including empty
+     * results on a fresh device) and reports `PERMISSION_REQUIRED` when ungranted.
+     */
+    fun refreshFromSystemProviders() {
+        val perms = systemProvider.permissionsSnapshot()
+        val sysContacts = if (perms.readContacts) systemProvider.readSystemContacts().orEmpty() else null
+        val activeContacts = sysContacts ?: _uiState.value.contacts
+
+        val sysCallLogs = if (perms.readCallLog) systemProvider.readSystemCallLogs(activeContacts).orEmpty() else null
+
+        _uiState.update { state ->
+            state.copy(
+                permissions = perms,
+                contacts = sysContacts ?: state.contacts,
+                contactsSource = if (sysContacts != null) PhoneDataSource.SYSTEM_PROVIDER else PhoneDataSource.PERMISSION_REQUIRED,
+                recents = sysCallLogs ?: state.recents,
+                recentsSource = if (sysCallLogs != null) PhoneDataSource.SYSTEM_PROVIDER else PhoneDataSource.PERMISSION_REQUIRED,
+            )
+        }
+    }
+
+    fun selectTab(tab: PhoneTab) {
+        _uiState.update { state -> state.copy(selectedTab = tab, contactDetail = state.contactDetail.takeIf { state.selectedTab == tab }) }
+    }
+
+    fun selectTabByName(tabName: String?) {
+        val target = when (tabName?.trim()?.lowercase()) {
+            "contacts" -> PhoneTab.CONTACTS
+            "keypad", "dialer" -> PhoneTab.KEYPAD
+            "recents" -> PhoneTab.RECENTS
+            else -> null
+        }
+        if (target != null) selectTab(target)
+    }
+
+    fun updateSearch(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    fun appendDialChar(ch: String) {
+        _uiState.update { state ->
+            if (state.dialInput.hasRoomForDialDigit) state.copy(dialInput = state.dialInput + ch) else state
+        }
+    }
+
+    fun backspaceDial() {
+        _uiState.update { state ->
+            if (state.dialInput.isEmpty()) state else state.copy(dialInput = state.dialInput.dropLast(1))
+        }
+    }
+
+    fun clearDial() {
+        _uiState.update { it.copy(dialInput = "") }
+    }
+
+    fun prefillDialFromIntent(number: String) {
+        val cleaned = PhoneDialUriParser.parseDialableNumber(number)
+        if (cleaned.isNotEmpty()) {
+            _uiState.update { it.copy(selectedTab = PhoneTab.KEYPAD, dialInput = cleaned, contactDetail = null) }
+        }
+    }
+
+    fun toggleExpandedRecent(entryId: String) {
+        _uiState.update { state ->
+            state.copy(expandedRecentId = if (state.expandedRecentId == entryId) null else entryId)
+        }
+    }
+
+    fun openContactDetail(contact: ContactEntry) {
+        val detail = PhoneContactDetail(visit = ++nextContactVisit, contact = contact)
+        _uiState.update { state ->
+            if (!state.showsPhoneSearch || state.activeCall != null || state.newContactDraft != null) state
+            else state.copy(contactDetail = detail)
+        }
+    }
+
+    fun closeContactDetail(visit: Long, matches: (PhoneUiState) -> Boolean = { true }): Boolean {
+        val before = _uiState.getAndUpdate { state ->
+            if (state.contactDetail?.visit == visit && matches(state)) state.copy(contactDetail = null) else state
+        }
+        return before.contactDetail?.visit == visit && matches(before) && _uiState.value.contactDetail == null
+    }
+
+    fun openNewContactDraft(): Boolean {
+        val draft = NewContactDraft(visit = ++nextContactVisit)
+        _uiState.update { state ->
+            if (state.selectedTab != PhoneTab.CONTACTS || state.activeCall != null ||
+                state.contactDetail != null || state.newContactDraft != null
+            ) state else state.copy(newContactDraft = draft)
+        }
+        return _uiState.value.newContactDraft === draft
+    }
+
+    fun startAddContactFromNumber(phoneNumber: String): Boolean {
+        val formatted = T9DialMatcher.formatDialNumber(phoneNumber.trim())
+        val draft = NewContactDraft(visit = ++nextContactDraft, phone = formatted)
+        _uiState.update { state ->
+            if (state.activeCall != null || state.newContactDraft != null) {
+                state
+            } else {
+                state.copy(
+                    selectedTab = PhoneTab.CONTACTS,
+                    selectedContact = null,
+                    expandedRecentId = null,
+                    newContactDraft = draft,
+                )
+            }
+        }
+        return _uiState.value.newContactDraft === draft
+    }
+
+    fun updateNewContactDraft(visit: Long, field: NewContactField, value: String): Boolean =
+        _uiState.getAndUpdate { state ->
+            val draft = state.newContactDraft?.takeIf { it.visit == visit } ?: return@getAndUpdate state
+            state.copy(newContactDraft = when (field) {
+                NewContactField.NAME -> draft.copy(name = value)
+                NewContactField.PHONE -> draft.copy(phone = value)
+                NewContactField.LABEL -> draft.copy(label = value)
+            })
+        }.newContactDraft?.visit == visit
+
+    fun closeNewContactDraft(visit: Long): Boolean =
+        _uiState.getAndUpdate { state ->
+            if (state.newContactDraft?.visit == visit) state.copy(newContactDraft = null) else state
+        }.newContactDraft?.visit == visit
+
+    fun saveNewContactDraft(visit: Long) {
+        val draft = _uiState.value.newContactDraft?.takeIf { it.visit == visit } ?: return
+        addContact(name = draft.name, phoneNumber = draft.phone, role = draft.label)
+    }
+
+    fun toggleFavorite(contactId: String) {
+        val target = _uiState.value.contacts.firstOrNull { it.id == contactId } ?: return
+        val nextStarred = !target.isFavorite
+        systemProvider.setContactStarred(contactId, nextStarred)
+        _uiState.update { state ->
+            val updated = state.contacts.map { contact ->
+                if (contact.id == contactId) contact.copy(isFavorite = nextStarred) else contact
+            }
+            val updatedDetail = state.contactDetail?.let { prior ->
+                updated.firstOrNull { it.id == prior.contact.id }?.let { prior.copy(contact = it) }
+            }
+            state.copy(contacts = updated, contactDetail = updatedDetail)
+        }
+    }
+
+    fun addContact(name: String, phoneNumber: String, role: String = "", isFavorite: Boolean = false) {
+        val cleanName = name.trim()
+        val cleanNumber = T9DialMatcher.formatDialNumber(phoneNumber.trim())
+        if (cleanName.isEmpty() || cleanNumber.isEmpty()) return
+
+        val insertedInSystem = systemProvider.insertSystemContact(
+            name = cleanName,
+            phoneNumber = cleanNumber,
+            role = role.trim().takeIf { it.isNotEmpty() },
+            isFavorite = isFavorite,
+        )
+        if (insertedInSystem) {
+            _uiState.update { it.copy(newContactDraft = null) }
+            refreshFromSystemProviders()
+            return
+        }
+
+        val entry = ContactEntry(
+            id = "c-${++nextId}",
+            name = cleanName,
+            phoneNumber = cleanNumber,
+            role = role.trim().takeIf { it.isNotEmpty() },
+            isFavorite = isFavorite,
+        )
+
+        _uiState.update { state ->
+            val newContacts = (state.contacts + entry).sortedBy { it.name.lowercase() }
+            val updatedRecents = state.recents.map { log ->
+                if (log.contactId == null && ContactsOrganizer.resolveContactByNumber(log.phoneNumber, listOf(entry)) != null) {
+                    log.copy(contactId = entry.id, displayName = entry.name)
+                } else {
+                    log
+                }
+            }
+            state.copy(
+                contacts = newContacts,
+                recents = updatedRecents,
+                newContactDraft = null,
+            )
+        }
+    }
+
+    fun startCall(phoneNumber: String, displayName: String? = null) {
+        val trimmed = phoneNumber.trim()
+        if (trimmed.isEmpty()) return
+
+        val resolvedContact = ContactsOrganizer.resolveContactByNumber(trimmed, _uiState.value.contacts)
+        val formattedNumber = T9DialMatcher.formatDialNumber(trimmed)
+        val label = displayName ?: resolvedContact?.name ?: formattedNumber
+
+        val outcome = systemProvider.placeSystemCall(trimmed)
+        val newLog = CallLogEntry(
+            id = "log-${++nextId}",
+            contactId = resolvedContact?.id,
+            displayName = displayName ?: resolvedContact?.name,
+            phoneNumber = formattedNumber,
+            direction = CallDirection.OUTGOING,
+            groupLabel = "Today",
+            timeLabel = "Just now",
+            durationLabel = if (outcome == CallPlaceOutcome.TELECOM_PLACED) "Telecom" else "Dialing",
+        )
+
+        _uiState.update { state ->
+            state.copy(
+                recents = listOf(newLog) + state.recents,
+                activeCall = if (outcome == CallPlaceOutcome.TELECOM_PLACED) {
+                    null
+                } else {
+                    ActiveCallState(displayName = label, phoneNumber = formattedNumber)
+                },
+                contactDetail = null,
+            )
+        }
+    }
+
+    fun toggleMute() {
+        if (TelecomCallBridge.toggleMuted()) return
+        _uiState.update { state ->
+            val next = state.activeCall?.copy(isMuted = !state.activeCall.isMuted)
+            if (next != null) TelecomCallBridge.setMuted(next.isMuted)
+            state.copy(activeCall = next)
+        }
+    }
+
+    fun toggleSpeaker() {
+        if (TelecomCallBridge.toggleSpeaker()) return
+        _uiState.update { state ->
+            val next = state.activeCall?.copy(isSpeakerOn = !state.activeCall.isSpeakerOn)
+            if (next != null) TelecomCallBridge.setSpeaker(next.isSpeakerOn)
+            state.copy(activeCall = next)
+        }
+    }
+
+    fun answerCall() {
+        TelecomCallBridge.answerActiveCall()
+        _uiState.update { state ->
+            state.copy(activeCall = state.activeCall?.copy(isIncomingRinging = false))
+        }
+    }
+
+    fun endCall() {
+        TelecomCallBridge.endOrRejectActiveCall()
+        _uiState.update { it.copy(activeCall = null) }
+    }
+
+    suspend fun enrichRecentInsight(entryId: String) {
+        val target = _uiState.value.recents.firstOrNull { it.id == entryId } ?: return
+        val insight = transport.lookupCallerOrVoicemail(target.phoneNumber, target.displayName) ?: return
+        _uiState.update { state ->
+            state.copy(
+                recents = state.recents.map { log ->
+                    if (log.id == entryId) log.copy(agentInsight = insight) else log
+                },
+            )
+        }
+    }
+}
+
+object PhoneContextBuilder {
+    private fun looksLikePhoneNumber(value: String): Boolean =
+        value.count { it.isDigit() } >= 7
+
+    fun fromState(state: PhoneUiState): ForegroundContextSnapshot {
+        val activeCall = state.activeCall
+        if (activeCall != null) {
+            val safeCallerLabel = activeCall.displayName
+                .trim()
+                .takeIf { it.isNotEmpty() && !looksLikePhoneNumber(it) && it != activeCall.phoneNumber.trim() }
+                ?: "Active call"
+            return ForegroundContextSnapshot(
+                view = "phone",
+                route = "/phone/call",
+                screen = "active_call",
+                summary = safeCallerLabel,
+                sensitive = true,
+                metadata = mapOf(
+                    "muted" to activeCall.isMuted.toString(),
+                    "speaker" to activeCall.isSpeakerOn.toString(),
+                ),
+            )
+        }
+        val selectedContact = state.selectedContact
+        if (selectedContact != null) {
+            val safeContactName = selectedContact.name
+                .trim()
+                .takeIf { it.isNotEmpty() && !looksLikePhoneNumber(it) }
+                ?: "Contact"
+            return ForegroundContextSnapshot(
+                view = "phone",
+                route = "/phone/contacts/${selectedContact.id}",
+                screen = "contact_detail",
+                focusedEntityId = selectedContact.id,
+                summary = safeContactName,
+                sensitive = false,
+                metadata = mapOf(
+                    "favorite" to selectedContact.isFavorite.toString(),
+                ),
+            )
+        }
+        val tabKey = state.selectedTab.name.lowercase(Locale.ROOT)
+        return ForegroundContextSnapshot(
+            view = "phone",
+            route = "/phone/$tabKey",
+            screen = tabKey,
+            summary = "Phone ${state.selectedTab.label}",
+            sensitive = false,
+            metadata = mapOf(
+                "tab" to tabKey,
+                "contactCount" to state.contacts.size.toString(),
+                "recentCount" to state.recents.size.toString(),
+            ),
+        )
+    }
+}
+
+object PhoneAgentOpenHandler {
+    fun apply(store: PhoneStore, verified: VerifiedAgentOpen): Boolean {
+        val target = verified.parseTarget()
+        if (target == null || !HeirAgentOpenRouter.hostMatchesView(target.host, "phone")) {
+            verified.reply(false, null, HeirAgentOpenContract.FAIL_ROUTE_REFUSED)
+            return false
+        }
+        val firstLower = target.firstSegment()?.lowercase(Locale.ROOT)
+        val tabCandidate = when (firstLower) {
+            "recents", "contacts", "keypad" -> firstLower
+            else -> target.queryOrPayload("tab")
+        }
+        if (!tabCandidate.isNullOrBlank()) {
+            store.selectTabByName(tabCandidate)
+        }
+        val dialNumber = when {
+            firstLower == "dial" -> target.secondSegment() ?: target.queryOrPayload("number", "phone", "phoneNumber")
+            else -> target.queryOrPayload("number", "phone", "phoneNumber")
+        }
+        if (!dialNumber.isNullOrBlank()) {
+            store.prefillDialFromIntent(dialNumber)
+            verified.reply(true, """{"view":"phone","action":"dial_prefill"}""", null)
+            return true
+        }
+        val contactId = when {
+            firstLower == "contact" || firstLower == "contacts" -> target.secondSegment()
+            else -> target.queryOrPayload("contactId")
+        }
+        if (!contactId.isNullOrBlank()) {
+            val contact = store.uiState.value.contacts.firstOrNull { it.id == contactId }
+            if (contact == null) {
+                verified.reply(false, null, "NotFound")
+                return false
+            }
+            store.selectTab(PhoneTab.CONTACTS)
+            store.openContactDetail(contact)
+            verified.reply(true, """{"view":"phone","contactId":"${BinderJsonCodec.escape(contactId)}"}""", null)
+            return true
+        }
+        val search = target.queryOrPayload("search", "q")
+        if (!search.isNullOrBlank()) {
+            store.updateSearch(search)
+        }
+        verified.reply(true, """{"view":"phone"}""", null)
+        return true
+    }
+}

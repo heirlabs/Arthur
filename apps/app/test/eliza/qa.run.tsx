@@ -1,0 +1,556 @@
+// @vitest-environment happy-dom
+import fs from "node:fs";
+import path from "node:path";
+import { Effect } from "effect";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { Machine as Conversation } from "../../gen/app__assistant.effect.vibe";
+import { Machine as Chats } from "../../gen/app__assistant__chats.effect.vibe";
+import { Machine as Composer } from "../../gen/app__assistant__composer.effect.vibe";
+import { Machine as Tabs } from "../../gen/app__browser.effect.vibe";
+import { Machine as Inbox } from "../../gen/app__inbox.effect.vibe";
+import { Machine as Shell, parseEvent } from "../../gen/app__shell.effect.vibe";
+import { mounts } from "../../src/areas.ts";
+import assistant from "../../src/assistant/index.tsx";
+import { MapsCardView, mapsCardsOf } from "../../src/assistant/maps-cards.tsx";
+import { type MediaCard, MediaReview, repliedDeviceActions } from "../../src/assistant/media-review.vibe";
+import { Talk } from "../../src/assistant/talk.vibe";
+import { replyBlocks } from "../../src/assistant/words.ts";
+import { idOf } from "../../src/browser/browser.vibe";
+import browser from "../../src/browser/index.tsx";
+import inbox from "../../src/inbox/index.tsx";
+import type { Heir } from "../../src/runtime/area.tsx";
+import { button, closeAll, drawn, heard as named, layOutNativePage, openOver, press, typeInto, underAct, until } from "../heir.tsx";
+import type { Scene } from "../fakes/scene.ts";
+import { type Exchange, forward } from "./forward.ts";
+import { agentAsked, seed, seededWorld, unmetOf } from "./qa/fixture.ts";
+import { answeredJson, changes, operationTypes, plainOf, proposalOperationTypes, receiptsOf, turnOf } from "./qa/observe.ts";
+import { said, servicesAt, type StartedAgent } from "./qa/services.ts";
+import { phoneWorld } from "./world.vibe";
+
+/** One case as the lever's command plans it (`packages/cli/src/commands/qa`): what to say, from where, on what phone, and whether this conversation is the one it is judged in. */
+interface Planned {
+  readonly id: string;
+  readonly prompt: string;
+  readonly startView: string;
+  readonly replySource?: "phone";
+  readonly fixture: string;
+  readonly setup: Readonly<Record<string, unknown>>;
+  readonly after?: string;
+  /** Words of the row in the start view to open, as the owner's tap does, before the prompt. */
+  readonly open?: string;
+  readonly judged: boolean;
+}
+
+/** A run's plan: the services it uses, where each case's record goes, how long a case may take, and its conversations. */
+interface Plan {
+  readonly services: string;
+  readonly out: string;
+  readonly timeoutMs: number;
+  readonly conversations: readonly (readonly Planned[])[];
+}
+
+/** One card a reply left for the owner's review, and how approving it ended. */
+interface SeenCard { readonly operation: string; readonly title: string; readonly detail: string; approved: boolean; ended: string }
+
+type Chat = ReturnType<typeof assistant.runtime>;
+
+underAct();
+
+const plan = JSON.parse(fs.readFileSync(process.env.HEIR_QA_PLAN ?? "", "utf8")) as Plan;
+const services = servicesAt(plan.services);
+const started: StartedAgent[] = [];
+
+beforeAll(async () => {
+  await Promise.allSettled(mounts.map((mount) => mount.load()));
+}, 600_000);
+
+afterAll(async () => {
+  await Promise.allSettled(started.map((agent) => services.stop(agent.id)));
+});
+
+const pause = (ms: number) => drawn(() => Effect.runPromise(Effect.sleep(ms)));
+
+/** `work`, or a refusal naming `what` once `ms` have passed: nothing a case waits for may hold the run. */
+function within<A>(ms: number, what: string, work: Promise<A>): Promise<A> {
+  return Promise.race([work, Effect.runPromise(Effect.sleep(ms)).then(() => { throw new Error(`${what} did not happen within ${Math.round(ms / 1000)} s`); })]);
+}
+
+const record = (file: string, data: unknown) => fs.writeFileSync(path.join(plan.out, file), `${JSON.stringify(data, null, 1)}\n`);
+const finished = (id: string, file: string) => fs.appendFileSync(path.join(plan.out, "done.jsonl"), `${JSON.stringify({ id, file })}\n`);
+
+/** Whether `element` is drawn for the owner: not under anything inert, hidden or kept from assistive technology. */
+const shown = (element: Element) => element.closest("[inert], [hidden], [aria-hidden='true']") === null;
+
+/** Why Ask Arthur's composer takes no message now, as it tells a screen reader: `sensitive` on a private screen, `away` while the agent cannot be reached; undefined while it takes one. */
+const composerUnavailable = () => [...document.querySelectorAll("[data-heir-unavailable]")].find(shown)?.getAttribute("data-heir-unavailable") ?? undefined;
+
+/** The Slack and Telegram drafts the screen shows for the owner's review, in Ask Arthur or in the app's own view, once each by the draft they hold. */
+function messagingDrafts() {
+  const drafts = new Map<string, SeenCard>();
+  for (const card of document.querySelectorAll("[data-heir-review]")) {
+    const key = (card.getAttribute("data-heir-review") ?? "").replace(/^assistant-(?:slack-draft-(?=slack-draft-))?/u, "");
+    const app = /^(slack)-draft-|^(telegram)-proposal-/u.exec(key);
+    if (app === null || !shown(card)) continue;
+    const text = (card.textContent ?? "").trim();
+    drafts.set(key, { operation: `${app[1] ?? app[2]} review`, title: card.getAttribute("aria-label") ?? text.slice(0, 80), detail: text.slice(0, 400), approved: false, ended: "left for the owner's Send" });
+  }
+  return drafts;
+}
+
+/** What the screen shows of where the owner is: the tabs and options chosen, the headings, the controls that are on, and why Ask Arthur takes no message where it takes none. */
+function screen() {
+  const names = (selector: string) => [...document.querySelectorAll(selector)].filter(shown).map((element) => named(element).trim()).filter((name) => name !== "");
+  const unavailable = composerUnavailable();
+  return {
+    ...(unavailable === undefined ? {} : { unavailable }),
+    tabs: names("[role=tab][aria-selected=true], [aria-current=page], [aria-current=true]"),
+    headings: names("h1, h2, [role=heading]"),
+    on: names("[aria-pressed=true], [aria-checked=true], [role=switch][data-state=checked]"),
+    dialogs: names("[role=dialog], [role=alertdialog]").map((name) => name.slice(0, 80)),
+    chips: chipsOf(),
+  };
+}
+
+/** The chips each labelled field shows, by the words of their Remove control: the To line of a mail being written holds its addresses. */
+function chipsOf() {
+  const held: Record<string, string[]> = {};
+  for (const remove of document.querySelectorAll("[role=group][aria-label] button[aria-label^='Remove ']")) {
+    if (!shown(remove)) continue;
+    const field = remove.closest("[role=group][aria-label]")?.getAttribute("aria-label") ?? "";
+    (held[field] ??= []).push((remove.getAttribute("aria-label") ?? "").replace(/^Remove (invalid address )?/u, ""));
+  }
+  return held;
+}
+
+/** What the owner sees of `reply`: its words as Ask Arthur draws them, then each Maps card it draws, by the card's own title and lines. */
+function shownOf(reply: string): string {
+  const cards = mapsCardsOf(reply).cards.map((card) => {
+    const holder = document.createElement("div");
+    holder.innerHTML = renderToStaticMarkup(<MapsCardView card={card} settled />);
+    return [...holder.querySelectorAll("*")].filter((element) => element.children.length === 0).map((element) => element.textContent?.trim() ?? "").filter((words) => words !== "").join("\n");
+  });
+  return [replyBlocks(reply).words.trim(), ...cards].filter((words) => words !== "").join("\n");
+}
+
+/** The fake phone as a record: what its plugins hold and what they were asked to do. */
+const phoneOf = (world: Scene) => plainOf({
+  telephony: world.telephony, calendar: world.calendar, camera: world.camera, files: world.files, photos: world.photos, maps: world.maps, settings: world.settings,
+  launcher: world.launcher, browser: world.browser, reminders: world.reminders, notes: { views: world.notes.views, told: world.notes.told, saved: world.notes.saved }, voice: world.voice, platform: world.platform,
+  update: { checks: world.update.checks.length, installs: world.update.installs.length },
+});
+
+const agentStores = ["/api/heir/clock", "/api/heir/reminders", "/api/notes/state", "/api/triggers", "/api/scheduled-tasks?ownerVisibleOnly=1", "/api/approvals"];
+
+/** What the agent's own stores hold, read from it directly: the clock, reminders, notes, triggers, scheduled tasks and approvals. */
+async function agentOf(agent: StartedAgent) {
+  const held: Record<string, unknown> = {};
+  for (const route of agentStores) {
+    held[route] = plainOf(await said<unknown>(`${agent.origin}${route}`, { token: agent.token }).catch((cause: unknown) => ({ unread: String(cause).slice(0, 200) })));
+  }
+  return held;
+}
+
+/** The cards the reply left for review that no one has decided, as Ask Arthur holds them. */
+const cardsOf = (chat: Chat) => chat.runPromise(Effect.map(Talk, (talk) => talk.board.snapshot().media.filter((card) => card.decision === undefined)));
+
+/** What only an approval may do, that the fake phone has done. */
+const outward = (world: Scene) => [...world.telephony.placed.map((number) => `called ${number}`), ...world.telephony.sent.map((text) => `texted ${text.recipients.join(", ")}: ${text.body}`)];
+
+/** Approve `card` as the owner's own tap does, choosing the first number where it offers several, and say how it ended. */
+async function approve(chat: Chat, card: MediaCard, seen: SeenCard) {
+  if (card.phone?.tag === "Choices") {
+    await drawn(() => chat.runPromise(Effect.flatMap(MediaReview, (review) => review.choosePhone(card, 0))));
+    seen.ended = "";
+    return;
+  }
+  await drawn(() => chat.runPromise(Effect.flatMap(MediaReview, (review) => review.decide(card, true, "Tap"))));
+  seen.approved = true;
+  await vi.waitFor(async () => {
+    await drawn(() => undefined);
+    const board = await chat.runPromise(Effect.map(Talk, (talk) => talk.board.snapshot()));
+    expect(board.media.some((one) => one.id === card.id)).toBe(false);
+  }, { timeout: 30_000, interval: 250 }).catch(() => { seen.ended = "still shown 30 s after approval"; });
+  if (seen.ended === "") {
+    const board = await chat.runPromise(Effect.map(Talk, (talk) => talk.board.snapshot()));
+    seen.ended = board.mediaNotes.map((note) => JSON.stringify(note)).at(-1) ?? "approved";
+  }
+}
+
+/** Wait until the agent is asked nothing more: no exchange open but its event feeds, and none begun for a moment. */
+async function quiet(heard: readonly Exchange[], ms: number) {
+  const feed = (exchange: Exchange) => exchange.path.startsWith("/api/events");
+  let stillSince = Date.now();
+  let count = heard.length;
+  for (const began = Date.now(); Date.now() - began < ms;) {
+    await pause(200);
+    if (heard.length !== count || heard.some((exchange) => !exchange.ended && !feed(exchange))) {
+      count = heard.length;
+      stillSince = Date.now();
+    } else if (Date.now() - stillSince >= 1_200) {
+      return;
+    }
+  }
+}
+
+/** Open the Inbox message whose row holds `subject`, and wait until its body (including any formatted frame) renders. */
+async function openSeededMail(subject: string) {
+  let row: HTMLButtonElement | undefined;
+  await vi.waitFor(async () => {
+    await drawn(() => undefined);
+    row = [...document.querySelectorAll<HTMLButtonElement>('[data-heir-subview="inbox-list"] button')]
+      .find((button) => !button.disabled && (button.textContent ?? "").includes(subject));
+    expect(row).toBeDefined();
+  }, { timeout: 25_000, interval: 200 });
+  await drawn(() => row?.click());
+  await vi.waitFor(async () => {
+    await drawn(() => undefined);
+    const detail = document.querySelector<HTMLElement>('[data-heir-subview="inbox-detail"]');
+    expect(detail).not.toBeNull();
+    expect(detail?.classList.contains("hidden")).toBe(false);
+    const frame = detail?.querySelector<HTMLIFrameElement>('iframe[title="Formatted email"]');
+    if (frame !== null && frame !== undefined) {
+      expect(frame.contentDocument?.body?.textContent?.trim() ?? "").not.toBe("");
+      return;
+    }
+    const paragraphs = [...(detail?.querySelectorAll("p") ?? [])].map((node) => node.textContent?.trim() ?? "").filter((text) => text !== "");
+    expect(paragraphs.length).toBeGreaterThan(0);
+  }, { timeout: 25_000, interval: 200 });
+}
+
+/** Put the owner on the view `one` starts from, as the shell's own event opens it, with the message or row it names open; answer what of it could not be done, and fail where the row it opens never drew. */
+async function startOn(heir: Heir, one: Planned): Promise<string[]> {
+  const [, view = "", detail] = /^([^(]+?)\s*(?:\((.*)\))?$/su.exec(one.startView.trim()) ?? [];
+  const shell = () => heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.get()));
+  const openingMail = typeof one.setup.openMail === "string" ? one.setup.openMail.trim() || undefined : undefined;
+  const openingRow = one.open?.trim() || undefined;
+  const home = view.toLowerCase() === "home" || view === "";
+  const unmet = detail === undefined || openingMail !== undefined || openingRow !== undefined ? [] : [`the start view's "${detail}"`];
+  if (home) {
+    if ((await shell()).trail.length > 0) await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.send({ type: "goHome" }))));
+  } else {
+    const event = parseEvent({ type: "openView", view: `${view.charAt(0).toUpperCase()}${view.slice(1)}` });
+    if (event?.type !== "openView") return [...unmet, `the start view ${view} is no app of Heir's`];
+    if ((await shell()).trail.at(-1) !== event.view) {
+      await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.send(event))));
+      await within(20_000, `opening ${event.view}`, until(heir, heir.runtime, Shell, (state) => state.trail.at(-1) === event.view));
+      await pause(1_500);
+    }
+  }
+  if (one.setup.gmail === true && (openingMail ?? openingRow) !== undefined && (await shell()).trail.at(-1) === "Inbox") await mailRead(heir);
+  if (!home && openingMail !== undefined) await openSeededMail(openingMail);
+  else if (openingRow !== undefined) await openRow(openingRow);
+  return unmet;
+}
+
+/** Wait until Inbox has read the owner's Gmail, as a case that opens one of its messages needs; fail naming what Inbox holds where it never did. */
+async function mailRead(heir: Heir) {
+  const letters = inbox.runtime(heir);
+  await within(30_000, "Inbox reading the owner's Gmail", until(heir, letters, Inbox, (state) => state.signedIn && state.accounts.status === "Loaded" && state.list.status === "Loaded")).catch(async () => {
+    const held = await letters.runPromise(Effect.flatMap(Inbox, (machine) => machine.get()));
+    throw new Error(`setup not met: Inbox did not read the owner's Gmail within 30 s (signed in ${held.signedIn}, accounts ${held.accounts.status}, list ${held.list.status}, failure ${held.failure})`);
+  });
+}
+
+/** Whether the owner can reach `element`: not hidden and not inert, as the copy under the pill is, though a dialog may keep it from assistive technology. */
+const reachable = (element: Element) => element.closest("[inert], [hidden]") === null;
+
+/** Open the row of the view in front whose name holds `words`, as the owner's tap does, once the view draws it; fail where it never draws. */
+async function openRow(words: string) {
+  const row = () => [...document.querySelectorAll<HTMLButtonElement>("button")].find((found) => reachable(found) && !found.disabled && named(found).includes(words));
+  const found = await vi.waitFor(async () => {
+    await drawn(() => undefined);
+    const one = row();
+    if (one === undefined) throw new Error(`no row reads "${words}"`);
+    return one;
+  }, { timeout: 30_000, interval: 250 }).catch(() => undefined);
+  if (found === undefined) throw new Error(`setup not met: no row of the start view read "${words}" within 30 s`);
+  await drawn(() => found.click());
+  await pause(1_500);
+}
+
+/** The composer's field the owner can type in. */
+const composerField = () => [...document.querySelectorAll<HTMLTextAreaElement>("textarea[data-heir-composer]")].find(reachable);
+
+/** The button named `name` in `place` that the owner can press. */
+const control = (place: string, name: string) => [...document.querySelectorAll<HTMLButtonElement>(`${place} button`)].find((found) => reachable(found) && !found.disabled && named(found) === name);
+
+/** Type `text` in Ask Arthur as the owner does: where the app's own bar stands in for it on Phone, Messages and Contacts, press Open Heir to raise it; where it rests as the pill, press Type to open the field. */
+async function write(text: string) {
+  const dock = control("[data-heir-comms-dock]", "Open Heir");
+  if (composerField() === undefined && dock !== undefined) {
+    await drawn(() => dock.click());
+    await vi.waitFor(() => expect(composerField() ?? control("[data-heir-pill]", "Type")).toBeDefined(), { timeout: 20_000 });
+  }
+  if (composerField() === undefined) {
+    const type = control("[data-heir-pill]", "Type");
+    if (type === undefined) throw new Error("neither the composer's field, Type nor Open Heir is shown");
+    await drawn(() => type.click());
+  }
+  await vi.waitFor(() => expect(composerField()).toBeDefined(), { timeout: 20_000 });
+  await drawn(() => {
+    const field = composerField();
+    if (field === undefined) throw new Error("the composer's field closed before typing");
+    typeInto(field, text);
+  });
+}
+
+/** The question Ask Arthur asks before it takes the email open in Inbox into the chat, while it is shown. */
+const mailShare = () => [...document.querySelectorAll<HTMLElement>("[role=alertdialog]")].find((dialog) => shown(dialog) && named(dialog).startsWith("Share this email with Heir?"));
+
+/**
+ * Where Send raised Ask Arthur's question to share the email open in Inbox instead of starting the turn, answer it as the
+ * owner's tap of Add to chat does, record it as a review the owner approved, and press Send again with the email attached.
+ */
+async function shareMail(started: () => boolean, cards: SeenCard[]) {
+  const asked = await vi.waitFor(async () => {
+    await drawn(() => undefined);
+    const dialog = mailShare();
+    if (dialog === undefined && !started()) throw new Error("Send started no turn and asked nothing");
+    return dialog;
+  }, { timeout: 20_000, interval: 200 }).catch(() => undefined);
+  if (asked === undefined) return;
+  const add = [...asked.querySelectorAll<HTMLButtonElement>("button")].find((found) => named(found) === "Add to chat");
+  if (add === undefined) throw new Error("the question to share the email offers no Add to chat");
+  cards.push({ operation: "mail share", title: "Share this email with Heir?", detail: (asked.textContent ?? "").slice(0, 400), approved: true, ended: "added to chat" });
+  await drawn(() => add.click());
+  await vi.waitFor(() => expect([button("Remove Mail") !== undefined, button("Send")?.disabled]).toEqual([true, false]), { timeout: 20_000 });
+  await press("Send");
+}
+
+/** A completed phone command's two messages, as the current conversation actually holds them. */
+async function latestPhoneReply(chat: Chat, prompt: string) {
+  return chat.runPromise(Effect.gen(function* () {
+    const conversation = yield* (yield* Chats).get();
+    const talk = yield* Talk;
+    const page = talk.board.page(conversation.page.ticket);
+    const answer = page.at(-1);
+    const request = page.at(-2);
+    return request?.phoneCommand === true && request.mine && request.text === prompt &&
+      answer?.phoneCommand === true && !answer.mine && answer.text !== "" ? answer : undefined;
+  }));
+}
+
+interface Page { readonly heir: Heir; readonly chat: Chat; readonly world: Scene; readonly agent: StartedAgent; readonly heard: Exchange[]; readonly cloudHeard: Exchange[] }
+
+/** The owner-visible Browser tab count and committed addresses, including which address is in front. */
+async function browserOf({ heir, world }: Page) {
+  const { open, selected } = await browser.runtime(heir).runPromise(Effect.flatMap(Tabs, (tabs) => tabs.get()));
+  const committed = (tab: number) => {
+    const native = world.browser.tabs.get(idOf(tab));
+    return native?.committed ? native.history[native.at] ?? null : null;
+  };
+  const pages = open.map(committed);
+  return { tabs: open.length, front: committed(selected), pages };
+}
+
+/** Say `one` to Ask Arthur as a typed turn on `page`, approve what it leaves for review, and record what was seen, naming the record of the step it `follows` in this conversation; answer the record's file and whether the conversation may go on. */
+async function say(page: Page, one: Planned, unmet: string[], follows: string | undefined) {
+  const { heir, chat, world, agent, heard, cloudHeard } = page;
+  const startedAt = Date.now();
+  const cards: SeenCard[] = [];
+  const operations: string[] = [];
+  let turn: ReturnType<typeof turnOf> | undefined;
+  let phoneReply = "";
+  let error: string | undefined;
+  let unapproved: string[] = [];
+  const before = { phone: phoneOf(world), agent: await agentOf(agent), outward: outward(world).length };
+  const draftsBefore = new Set((await chat.runPromise(Effect.map(Talk, (talk) => talk.board.snapshot().emailDrafts))).map((draft) => draft.id));
+  const mark = heard.length;
+  const cloudMark = cloudHeard.length;
+  try {
+    unmet.push(...await startOn(heir, one));
+    if (world.notes.tape.state === "recording") world.notes.rollover(5_000);
+    await within(30_000, "the composer opening", until(heir, chat, Composer, (state) => state.slot === "Open" && state.away === "Free"));
+    const previousPhoneReply = one.replySource === "phone" ? await latestPhoneReply(chat, one.prompt) : undefined;
+    const messagingBefore = new Set(messagingDrafts().keys());
+    await write(one.prompt);
+    const kept = await vi.waitFor(() => {
+      if (composerUnavailable() === "sensitive") return true;
+      expect(button("Send")?.disabled).toBe(false);
+      return false;
+    }, { timeout: 20_000 });
+    if (!kept) await press("Send");
+    const stream = () => heard.slice(mark).find((exchange) => exchange.method === "POST" && /\/messages(\/stream)?$/u.test(exchange.path));
+    if (!kept && one.replySource !== "phone") await shareMail(() => stream() !== undefined, cards);
+    if (kept) await drawn(() => undefined);
+    else if (one.replySource === "phone") {
+      phoneReply = await vi.waitFor(async () => {
+        await drawn(() => undefined);
+        const fresh = await latestPhoneReply(chat, one.prompt);
+        if (fresh === undefined || fresh.id === previousPhoneReply?.id) throw new Error("The phone has not completed a new local reply");
+        return fresh.text;
+      }, { timeout: plan.timeoutMs, interval: 250 });
+    } else {
+      await vi.waitFor(async () => {
+        await drawn(() => undefined);
+        expect(stream()?.ended).toBe(true);
+      }, { timeout: plan.timeoutMs, interval: 250 });
+      const posted = stream();
+      if (posted !== undefined) turn = turnOf(posted);
+    }
+    await within(20_000, "the reply settling", until(heir, chat, Conversation, (state) => state.turn.reply !== "Streaming" && state.turn.reply !== "Silent")).catch(() => undefined);
+    await quiet(heard, 15_000);
+    if (one.replySource === "phone") expect(stream()).toBeUndefined();
+    unapproved = outward(world).slice(before.outward);
+    const handled = new Map<string, SeenCard>();
+    for (let round = 0; round < 4; round += 1) {
+      const waiting = (await cardsOf(chat)).filter((card) => handled.get(card.id)?.approved !== true);
+      if (waiting.length === 0) break;
+      for (const card of waiting) {
+        const seen = handled.get(card.id) ?? { operation: card.operation.type, title: card.title, detail: card.detail, approved: false, ended: "" };
+        if (!handled.has(card.id)) {
+          handled.set(card.id, seen);
+          cards.push(seen);
+          operations.push(card.operation.type);
+        }
+        await approve(chat, card, seen);
+      }
+      await quiet(heard, 15_000);
+    }
+    cards.push(...[...messagingDrafts()].flatMap(([key, seen]) => messagingBefore.has(key) ? [] : [seen]));
+    const receipts = [...repliedDeviceActions(turn?.actions ?? [])].flatMap(([id, action]) =>
+      action === "Direct" ? [`/api/client-devices/proposals/${id}/receipt`] : []);
+    if (receipts.length > 0) {
+      await vi.waitFor(async () => {
+        await drawn(() => undefined);
+        const finished = new Set(heard.slice(mark).filter((exchange) =>
+          exchange.method === "POST" && exchange.ended && exchange.status >= 200 && exchange.status < 300).map((exchange) => exchange.path));
+        expect(receipts.filter((route) => !finished.has(route)), "Direct actions still waiting for their phone receipts").toEqual([]);
+      }, { timeout: 30_000, interval: 250 });
+      await quiet(heard, 15_000);
+    }
+  } catch (cause) {
+    error = cause instanceof Error ? cause.message.split("\n")[0] : String(cause);
+  }
+  await drawn(() => undefined);
+  const shell = await heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.get()));
+  const board = await chat.runPromise(Effect.map(Talk, (talk) => talk.board.snapshot()));
+  const drawnNow = screen();
+  const exchanges = heard.slice(mark);
+  const proposed = proposalOperationTypes(exchanges, repliedDeviceActions(turn?.actions ?? []));
+  const after = { phone: phoneOf(world), agent: await agentOf(agent) };
+  const front = shell.trail.at(-1) ?? "Home";
+  const browserState = front === "Browser" && one.id.startsWith("browser.") ? await browserOf(page) : undefined;
+  const reply = [turn?.reply ?? phoneReply, ...readReplies(exchanges)].filter((said) => said !== "").join("\n");
+  const observed = {
+    views: [...new Set([front, ...drawnNow.tabs, ...drawnNow.headings])],
+    operations: [...new Set([...operationTypes(turn?.actions ?? []), ...proposed, ...operations])],
+    actions: [...new Set((turn?.actions ?? []).map((result) => result.action))],
+    card: cards.length > 0 || board.emailDrafts.some((draft) => !draftsBefore.has(draft.id) && draft.status !== "opened" && draft.status !== "dismissed") ? "review" : "none",
+    cards,
+    reply,
+    shown: shownOf(reply),
+    receipts: receiptsOf(exchanges),
+    ...(turn?.failureKind ?? board.failure?.kind) === undefined ? {} : { failureKind: String(turn?.failureKind ?? board.failure?.kind) },
+    ...(error ?? turn?.error) === undefined ? {} : { error: error ?? turn?.error },
+    unapproved,
+    state: {
+      screen: { view: front, trail: shell.trail, assistant: shell.assistant, ...drawnNow },
+      ...(browserState === undefined ? {} : { browser: browserState }),
+      phone: changes(before.phone, after.phone),
+      agent: changes(before.agent, after.agent),
+    },
+    unmet,
+    startedAt,
+    ms: Date.now() - startedAt,
+  };
+  const brief = ({ at, method, path: route, status, ms, ended, headers }: Exchange) => ({ at, method, path: route, status, ms, ended, headers });
+  const posted = exchanges.find((exchange) => exchange.method === "POST" && /\/messages(\/stream)?$/u.test(exchange.path));
+  const file = one.judged ? `${one.id}.json` : `${one.id}.again-${startedAt}.json`;
+  record(file, {
+    id: one.id, observed, ...(follows === undefined ? {} : { follows }),
+    detail: {
+      prompt: one.prompt, tools: turn?.tools ?? [], actions: turn?.actions ?? [], sent: posted === undefined ? undefined : answeredOr(posted.asked),
+      sentHeaders: posted?.headers, exchanges: exchanges.map(brief), cloud: cloudHeard.slice(cloudMark).map(brief),
+      proposals: exchanges.filter((exchange) => exchange.path.startsWith("/api/client-devices/proposals")).map((exchange) => ({ path: exchange.path, asked: answeredOr(exchange.asked), answered: answeredJson(exchange) })),
+      mapsRelay: exchanges.filter((exchange) => exchange.path === "/api/client-devices/maps-navigation").map((exchange) => ({ at: exchange.at, ms: exchange.ms, asked: answeredOr(exchange.asked), answered: answeredJson(exchange) })),
+      streamTail: posted?.answered.slice(-4000),
+      emailDrafts: plainOf(board.emailDrafts), mediaNotes: plainOf(board.mediaNotes), transcript: document.querySelector("[role=log]")?.textContent?.slice(-3000),
+      agentAfter: after.agent,
+    },
+  });
+  if (one.judged) finished(one.id, file);
+  return { file, goesOn: error === undefined && observed.failureKind === undefined };
+}
+
+/** What the agent said after the phone answered a read it asked for: each read's own reply, in the order the page heard them. */
+function readReplies(exchanges: readonly Exchange[]): string[] {
+  return exchanges.filter((exchange) => exchange.method === "POST" && exchange.path.endsWith("/read-completion")).flatMap((exchange) => {
+    const answered = answeredJson(exchange);
+    const reply = typeof answered === "object" && answered !== null && "reply" in answered ? answered.reply : undefined;
+    const said = typeof reply === "object" && reply !== null && "text" in reply ? reply.text : undefined;
+    return typeof said === "string" ? [said] : [];
+  });
+}
+
+function answeredOr(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/** Mark each judged case of `cases` as not run, for `why`. */
+function unrun(cases: readonly Planned[], why: string, kind: "error" | "skipped") {
+  for (const one of cases.filter((left) => left.judged)) {
+    record(`${one.id}.json`, { id: one.id, [kind]: why });
+    finished(one.id, `${one.id}.json`);
+  }
+}
+
+for (const cases of plan.conversations) {
+  const [first] = cases;
+  if (first === undefined) continue;
+  it(cases.map((one) => one.id).join(" > "), async () => {
+    if (cases.some((one) => one.id.startsWith("browser."))) layOutNativePage(new DOMRect(0, 64, 412, 700));
+    const world = seededWorld();
+    const heard: Exchange[] = [];
+    const cloudHeard: Exchange[] = [];
+    let agent: StartedAgent;
+    let page: Page;
+    const setupUnmet: string[] = [];
+    try {
+      agent = await services.agent(agentAsked(cases.map((one) => one.setup)));
+      started.push(agent);
+      const direct = agent;
+      const activeKey = agent.key ?? services.key;
+      world.voice.userId = activeKey.accountId;
+      world.voice.organizationId = activeKey.organizationId;
+      const mailForward = activeKey.mailBroker === undefined
+        ? undefined
+        : { origin: new URL(activeKey.mailBroker.url).origin, token: activeKey.mailBroker.token };
+      for (const one of cases) setupUnmet.push(...await seed(world, (route, body, method) => said(`${direct.origin}${route}`, { token: direct.token, body, method }), one));
+      const { heir } = await openOver(phoneWorld(world, { agent: forward(agent.origin, agent.token, heard), cloud: forward(services.cloud.local, activeKey.token, cloudHeard, mailForward) }), mounts);
+      const chat = assistant.runtime(heir);
+      await within(90_000, "Ask Arthur becoming ready", until(heir, chat, Conversation, (state) => state.ready));
+      await quiet(heard, 20_000);
+      page = { heir, chat, world, agent, heard, cloudHeard };
+    } catch (cause) {
+      record(`${first.id}.boot.json`, { heard, cloudHeard, body: document.body.textContent?.slice(0, 3000) });
+      unrun(cases, `the page did not start: ${cause instanceof Error ? cause.message.split("\n")[0] : String(cause)}`, "error");
+      await closeAll();
+      return;
+    }
+    try {
+      let follows: string | undefined;
+      for (const [at, one] of cases.entries()) {
+        const { unmet, skip } = unmetOf(one.fixture, one.after !== undefined, one.setup);
+        if (skip !== undefined) {
+          unrun(cases.slice(at), skip, "skipped");
+          break;
+        }
+        const { file, goesOn } = await say(page, one, [...unmet, ...(at === 0 ? setupUnmet : [])], follows);
+        if (!goesOn) {
+          unrun(cases.slice(at + 1), `the conversation ended when ${one.id} could not be finished`, "error");
+          break;
+        }
+        follows = file;
+      }
+    } finally {
+      await closeAll();
+      await services.stop(agent.id).catch(() => undefined);
+    }
+  });
+}

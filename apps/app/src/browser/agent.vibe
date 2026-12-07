@@ -1,0 +1,364 @@
+// spec/app/browser/index.md, "Story: Let the agent open a page"; spec/app/browser/index.md, "When the agent opens a new tab, it opens one normal tab at a time for an HTTPS address without a user name or password"; spec/app/browser/index.md, "An open not asked for in a new tab loads in the normal tab the owner is looking at"; spec/app/browser/index.md, "The agent searches, opens, switches, lists and closes tabs and moves through a tab's pages only as the owner's own taps would"; spec/app/browser/index.md, "The agent gives its tab up when it is done"; spec/app/browser/index.md, "A page the owner's whole message asked for opens at once, typed or spoken, and any other page waits for the owner's Open"; spec/app/shell/index.md, "A page the agent opens in Browser lowers Ask Heir to its bar"
+import type { DeviceOperation } from "@elizaos/agent"
+import type { BrowserPageBinding } from "@elizaos/os-bridges"
+import * as Tabs from "../../gen/app__browser.effect.vibe"
+import * as Address from "../../gen/app__browser__address.effect.vibe"
+import { Machine as Shell, canAgentShowPage, showing } from "../../gen/app__shell.effect.vibe"
+import { Device, type AgentBrowserCommand, type AgentBrowserReply, type AgentPage, TabHost, hosted } from "../platform/index.vibe"
+import { contained } from "../runtime/index.vibe"
+import { Pages, addressOf, idOf, inputOf, pageOf, settledTabs, tellPage, tellTabs } from "./browser.vibe"
+
+/** A page the agent asked for, with whether the owner's request that asked for it is still their latest. */
+export interface AskedPage extends AgentPage {
+  readonly current: Effect.Effect<boolean>
+}
+
+/** The page the agent asked for that waits for the owner's Open or Cancel on the Browser's card; only this area writes it. */
+export service Reviewing {
+  get(): AskedPage | undefined
+  set(page: AskedPage | undefined): void
+  subscribe(listener: () => void): () => void
+}
+
+/** The Browser's card for the agent's page, held for the life of the area. */
+export const reviewing = Layer.sync(Reviewing, () => {
+  let held: AskedPage | undefined
+  const listeners = new Set<() => void>()
+  return {
+    get: () => held,
+    set(page: AskedPage | undefined) {
+      held = page
+      for (const listener of [...listeners]) listener()
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+})
+
+
+/** Whether the agent may open `url` at all: HTTPS, with no user name or password, and an address the Browser opens. */
+function opens(url: string): boolean {
+  const input = inputOf(url)
+  return URL.parse(url)?.protocol === "https:" && !input.userInfo && Address.verdict(input) === "Open"
+}
+
+/** Ask Arthur lowered to its bar so the Browser fills the screen. */
+const lowered: void!!Shell = effect {
+  const shell = try Shell
+  if (canAgentShowPage(try shell.get())) try contained(shell.send({ type: "agentShowPage" }), "lowering Ask Arthur over the Browser")
+}
+
+/**
+ * What `typed` opens or searches for, loading `address` in a new normal tab of the agent's, under the agent's guard: the tab
+ * is given up, shown as the tab the owner chose, and Ask Arthur lowered so the page fills the screen, whether it is loading.
+ * The tab, or none where the Browser did not take it.
+ */
+effect function shownTab(typed: string, address: string): (number | undefined)!!(Tabs.Machine | Pages | Shell | TabHost) {
+  const input = inputOf(typed)
+  const secure = URL.parse(address)?.protocol === "https:"
+  const shell = try Shell
+  const tabs = try Tabs.Machine
+  const steady = try settledTabs()
+  if (Option.isNone(steady) || !showing(try shell.get(), "Browser")) return undefined
+  const before = try tabs.get()
+  if (!Tabs.canAgentOpen(before, secure, input.userInfo) || !(try tellTabs({ type: "agentOpen", secure, userInfo: input.userInfo }))) return undefined
+  const tab = before.issued + 1
+  if (!Address.canSubmit(try pageOf(tab), input)) return undefined
+  try (try Pages).aim(tab, address)
+  if (!(try tellPage(tab, { type: "submit", i: input }))) return undefined
+  if (!(try tellTabs({ type: "agentDone" }))) return undefined
+  if (!(try tellTabs({ type: "pick", tab }))) return undefined
+  try lowered
+  return tab
+}
+
+/**
+ * The owner chose Open for `url`, or their whole message asked for it, while the request that asked for it is still their
+ * latest (`current`): it opens in a tab of the agent's, as `shownTab` opens it.
+ */
+effect function opened(url: string, current: boolean): boolean!!(Tabs.Machine | Pages | Shell | TabHost) {
+  if (!current || !opens(url)) return false
+  return (try shownTab(url, url)) !== undefined
+}
+
+/**
+ * The page the agent's reply asked for: opened at once when the owner's whole message asked for it, else held for the
+ * owner's Open on the Browser's card in place of any page an earlier request left there. Either way the card an earlier
+ * request left is cleared first, and an address the agent may not open shows nothing.
+ */
+export effect function openAgentPage(page: AskedPage): boolean!!(Reviewing | Tabs.Machine | Pages | Shell | TabHost) {
+  const card = try Reviewing
+  const held = opens(page.operation.url)
+  card.set(held && !page.atOnce ? page : undefined)
+  if (!held || !page.atOnce) return held
+  return try opened(page.operation.url, try page.current)
+}
+
+/** The owner chose Open on the card: the page opens as shown while the request that asked for it is still the owner's latest. */
+export const approve: boolean!!(Reviewing | Tabs.Machine | Pages | Shell | TabHost) = effect {
+  const card = try Reviewing
+  const held = card.get()
+  card.set(undefined)
+  if (held === undefined) return false
+  return try opened(held.operation.url, try held.current)
+}
+
+/**
+ * The owner approved the phone's `browser_navigate` proposal on Ask Arthur's card while it was still current, or their whole
+ * message asked for it: the Browser comes to the front and the page opens as approved, in the normal tab the owner was
+ * already looking at unless `newTab` asks for a tab of its own, as the owner's own address bar loads it, and else in a new
+ * tab of the agent's. The approval is checked before Browser comes forward, since bringing it forward changes the screen
+ * the card was asked from.
+ */
+export effect function openApproved(url: string, newTab: boolean, current: () => Promise<boolean>): boolean!!(Tabs.Machine | Pages | Shell | TabHost) {
+  if (!(try promise(current))) return false
+  const shell = try Shell
+  const browserShowing = showing(try shell.get(), "Browser")
+  if (!browserShowing && !(try contained(shell.send({ type: "agentOpenView", view: "Browser" }), "opening Browser for the approved page"))) return false
+  if (!opens(url)) return false
+  const tabs = try Tabs.Machine
+  const steady = try settledTabs()
+  if (Option.isNone(steady) || !showing(try shell.get(), "Browser")) return false
+  const front = steady.value
+  if (!Tabs.opensInTabInFront(newTab, browserShowing, front.privates.includes(front.selected))) return (try shownTab(url, url)) !== undefined
+  const input = inputOf(url)
+  if (!Address.canSubmit(try pageOf(front.selected), input)) return false
+  try (try Pages).aim(front.selected, url)
+  if (!(try tellPage(front.selected, { type: "submit", i: input }))) return false
+  if (Tabs.canUncover(try tabs.get())) try tellTabs({ type: "uncover" })
+  try lowered
+  return true
+}
+
+/** The owner chose Cancel: nothing opens. */
+export const decline: void!!Reviewing = effect {
+  const card = try Reviewing
+  card.set(undefined)
+}
+
+const historyRefused = (code: "UNAVAILABLE" | "STALE_REF" | "UNSUPPORTED", message: string): AgentBrowserReply => ({ ok: false, code, message })
+
+/**
+ * Run an agent Browser history command (`back`, `forward`, `reload`) against the selected tab while Browser is in
+ * front and, when the turn observed a tab and revision, only while that exact tab and revision still show.
+ */
+export effect function runAgentHistory(command: AgentBrowserCommand): AgentBrowserReply!!(Tabs.Machine | Pages | Shell | TabHost | Device) {
+  if (!(try (try Device).showing()) || !showing(try (try Shell).get(), "Browser")) {
+    return historyRefused("UNAVAILABLE", "Browser is not showing.")
+  }
+  const tabs = try (try Tabs.Machine).get()
+  if (!Tabs.steady(tabs) || tabs.selected <= 0) {
+    return historyRefused("UNAVAILABLE", "Browser is not ready.")
+  }
+  const host = try TabHost
+  if (command.selection !== undefined) {
+    const current = try sync(() => host.session.selection(idOf(tabs.selected)))
+    if (current === undefined || current.id !== command.selection.id || current.revision !== command.selection.revision) {
+      return historyRefused("STALE_REF", "The browser page changed.")
+    }
+  }
+  const page = try pageOf(tabs.selected)
+  if (command.subaction === "back") {
+    if (!Address.canGoBack(page)) return historyRefused("UNSUPPORTED", "There is no previous page to go back to.")
+    return (try tellPage(tabs.selected, { type: "goBack" }))
+      ? { ok: true, data: { dispatched: true, completed: false, requiresReadback: false } }
+      : historyRefused("UNAVAILABLE", "Browser could not go back right now.")
+  }
+  if (command.subaction === "forward") {
+    if (!Address.canGoForward(page)) return historyRefused("UNSUPPORTED", "There is no next page to go forward to.")
+    return (try tellPage(tabs.selected, { type: "goForward" }))
+      ? { ok: true, data: { dispatched: true, completed: false, requiresReadback: false } }
+      : historyRefused("UNAVAILABLE", "Browser could not go forward right now.")
+  }
+  if (page.phase === "Blank" || !Address.canReload(page)) {
+    return historyRefused("UNSUPPORTED", "There is no loaded page to reload.")
+  }
+  return (try tellPage(tabs.selected, { type: "reload" }))
+    ? { ok: true, data: { dispatched: true, completed: false, requiresReadback: false } }
+    : historyRefused("UNAVAILABLE", "Browser could not reload right now.")
+}
+
+/** One Browser control device operation beyond `browser_navigate`. */
+export type BrowserControlOp = Extract<
+  DeviceOperation,
+  { readonly type: "browser_search" | "browser_tab_new" | "browser_tab_switch" | "browser_tab_close" | "browser_tabs_show" | "browser_find" | "browser_history" }
+>
+
+effect function bringBrowserFront(): boolean!!(Tabs.Machine | Shell) {
+  const shell = try Shell
+  if (!showing(try shell.get(), "Browser") && !(try contained(shell.send({ type: "agentOpenView", view: "Browser" }), "opening Browser for the approved command"))) return false
+  const steady = try settledTabs()
+  return Option.isSome(steady) && showing(try shell.get(), "Browser")
+}
+
+const tabFiller = new Set(["the", "tab", "www", "http", "https", "com", "org", "net"])
+
+function tabWords(text: string): readonly string[] {
+  return (text.match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => !tabFiller.has(word))
+}
+
+effect function matchingTabs(tabs: Tabs.Browser, target: string): number[]!!(Pages | TabHost) {
+  const needle = target.trim().toLowerCase()
+  if (needle === "") return []
+  if (/^[1-9]\d*$/.test(needle)) {
+    const tab = tabs.open[Number(needle) - 1]
+    return tab === undefined ? [] : [tab]
+  }
+  if (needle === "next" || needle === "previous" || needle === "prev") {
+    const at = tabs.open.indexOf(tabs.selected)
+    if (tabs.open.length < 2 || at < 0) return []
+    const tab = tabs.open[(at + (needle === "next" ? 1 : tabs.open.length - 1)) % tabs.open.length]
+    return tab === undefined ? [] : [tab]
+  }
+  const host = try TabHost
+  const pages = try Pages
+  const words = tabWords(needle)
+  const exact: number[] = []
+  const sites: number[] = []
+  const fallback: number[] = []
+  for (const tab of tabs.open) {
+    const id = idOf(tab)
+    const info = try sync(() => host.web !== undefined ? host.web.info(id) : host.session.info(id))
+    const aimed = Option.getOrUndefined(try pages.aimed(tab))
+    const title = (info?.title ?? "").trim().toLowerCase()
+    const url = (info?.url || aimed || "").trim().toLowerCase()
+    const hostName = try sync(() => URL.parse(url)?.hostname.toLowerCase() ?? "")
+    const labels = tabWords(hostName)
+    if (title === needle || hostName === needle || url === needle) exact.push(tab)
+    else if (words.length > 0 && words.every((word) => labels.includes(word))) sites.push(tab)
+    else if (words.length > 0 && words.every((word) => title.includes(word) || url.includes(word))) fallback.push(tab)
+  }
+  return exact.length > 0 ? exact : sites.length > 0 ? sites : fallback
+}
+
+effect function showTabSwitcher(tabs: Tabs.Browser): boolean!!(Tabs.Machine | Shell) {
+  if (tabs.layer !== "Switcher") {
+    if (Tabs.canUncover(tabs) && !(try tellTabs({ type: "uncover" }))) return false
+    const uncovered = try (try Tabs.Machine).get()
+    if (!Tabs.canCover(uncovered, "Switcher") || !(try tellTabs({ type: "cover", layer: "Switcher" }))) return false
+  }
+  try lowered
+  return true
+}
+
+const siteTries = 20
+const siteRetry = 600
+const siteSearched = Schema.decodeUnknownOption(Schema.Struct({ submitted: Schema.Boolean, ready: Schema.Boolean }))
+type SiteSearchResult = "Submitted" | "Fallback" | "Changed"
+
+/** Submit the words on the first page the new tab commits. Wait for the field only while that page and tab still show. */
+effect function submittedInPage(tab: number, query: string): SiteSearchResult!!(TabHost | Pages | Tabs.Machine | Shell) {
+  const { session } = try TabHost
+  const tabs = try Tabs.Machine
+  const shell = try Shell
+  const id = idOf(tab)
+  const inFront = effect { return showing(try shell.get(), "Browser") && (try tabs.get()).selected === tab }
+  let binding: BrowserPageBinding | undefined
+  for (let attempt = 0; attempt < siteTries; attempt += 1) {
+    if (!(try inFront) || (binding !== undefined && !(try sync(() => session.current(binding, id))))) return "Changed"
+    const page = try pageOf(tab)
+    if (page.phase === "Failed" || page.phase === "Stopped") return "Fallback"
+    if (page.phase === "Shown") {
+      binding ??= try sync(() => session.pageBinding(id, { https: true }))
+      if (binding?.private) return "Changed"
+      if (binding !== undefined) {
+        const guard = session.guard(binding)
+        const answer = try Effect.orElseSucceed(hosted("searchSite", (plugin) => plugin.searchSite({ ...guard, query })), (): unknown => undefined)
+        const read = Option.getOrUndefined(siteSearched(answer))
+        if (read?.submitted === true) return "Submitted"
+        if (!(try inFront) || !(try sync(() => session.current(binding, id)))) return "Changed"
+        if (read?.ready === true) return "Fallback"
+      }
+    }
+    if (attempt + 1 < siteTries) try sleep(siteRetry)
+  }
+  return "Fallback"
+}
+
+/** A search of `site` for `query`: the site opens in a tab of the agent's and its own search field takes the words, or the same tab searches the web for the words and the site. */
+effect function searchedSite(site: string, query: string): boolean!!(Tabs.Machine | Pages | Shell | TabHost) {
+  if (!opens(site)) return false
+  const tab = try shownTab(site, site)
+  if (tab === undefined) return false
+  if (Option.isSome((try TabHost).plugin)) {
+    const result = try submittedInPage(tab, query)
+    if (result !== "Fallback") return result === "Submitted"
+  }
+  const words = `${query} ${URL.parse(site)?.hostname ?? site}`
+  try (try Pages).aim(tab, addressOf(words, true))
+  return try tellPage(tab, { type: "submit", i: inputOf(words) })
+}
+
+/** Run an approved or direct Browser control operation on the Browser area while `current` holds. */
+export effect function runBrowserControl(operation: BrowserControlOp, current: () => Promise<boolean>): boolean!!(Tabs.Machine | Pages | Shell | TabHost) {
+  if (!(try promise(current))) return false
+  if (operation.type === "browser_search") {
+    if (operation.site === undefined) return try openApproved(addressOf(operation.query, true), true, () => Promise.resolve(true))
+    return (try bringBrowserFront()) && (try searchedSite(operation.site, operation.query))
+  }
+  if (operation.type === "browser_tab_close" && "all" in operation && operation.all === true) return false
+  if (!(try bringBrowserFront())) return false
+  const tabs = try (try Tabs.Machine).get()
+  switch (operation.type) {
+    case "browser_tab_new": {
+      const kind = operation.private === true ? "Private" : "Normal"
+      if (!Tabs.canOpenTab(tabs, kind) || !(try tellTabs({ type: "openTab", kind }))) return false
+      if (Tabs.canUncover(try (try Tabs.Machine).get())) try tellTabs({ type: "uncover" })
+      try lowered
+      return true
+    }
+    case "browser_tab_switch": {
+      const matches = try matchingTabs(tabs, operation.target)
+      const target = matches[0]
+      const found = matches.length > 1 ? "SeveralTabsMatch" : target === undefined ? "NoTabMatches" : "OneTabMatches"
+      if (Tabs.switched(found) === "SwitcherShown") return try showTabSwitcher(tabs)
+      if (target === undefined) return false
+      if (target !== tabs.selected) {
+        if (!Tabs.canPick(tabs, target) || !(try tellTabs({ type: "pick", tab: target }))) return false
+      } else if (Tabs.canUncover(tabs)) {
+        try tellTabs({ type: "uncover" })
+      }
+      try lowered
+      return true
+    }
+    case "browser_tab_close": {
+      const matches = "target" in operation && operation.target !== undefined ? try matchingTabs(tabs, operation.target) : [tabs.selected]
+      const target = matches[0]
+      if (target === undefined || matches.length !== 1) return false
+      const instead = tabs.open.find((tab) => tab !== target) ?? 0
+      if (!Tabs.canCloseTab(tabs, target, instead) || !(try tellTabs({ type: "closeTab", tab: target, instead }))) return false
+      try lowered
+      return true
+    }
+    case "browser_tabs_show": {
+      return try showTabSwitcher(tabs)
+    }
+    case "browser_find": {
+      if (Option.isNone((try TabHost).plugin)) return false
+      const page = try pageOf(tabs.selected)
+      if (page.phase !== "Shown") return false
+      if (Tabs.canUncover(tabs) && !(try tellTabs({ type: "uncover" }))) return false
+      if (!page.finding && !(try tellPage(tabs.selected, { type: "openFind" }))) return false
+      try (try Pages).seek(tabs.selected, operation.text)
+      if (!(try tellPage(tabs.selected, { type: "typeFind", empty: false }))) return false
+      try lowered
+      return true
+    }
+    case "browser_history": {
+      const page = try pageOf(tabs.selected)
+      if (Tabs.canUncover(tabs)) try tellTabs({ type: "uncover" })
+      const dispatched = operation.action === "back"
+        ? Address.canGoBack(page) && (try tellPage(tabs.selected, { type: "goBack" }))
+        : operation.action === "forward"
+        ? Address.canGoForward(page) && (try tellPage(tabs.selected, { type: "goForward" }))
+        : operation.action === "stop"
+        ? Address.canStop(page) && (try tellPage(tabs.selected, { type: "stop" }))
+        : page.phase !== "Blank" && Address.canReload(page) && (try tellPage(tabs.selected, { type: "reload" }))
+      if (!dispatched) return false
+      try lowered
+      return true
+    }
+  }
+}

@@ -1,0 +1,564 @@
+// spec/kit/read.md, "Story: Read from outside"; spec/app/account/index.md, "Story: Have the agent running"; spec/app/platform/index.md, "Story: Talk to the resident agent"; spec/app/platform/index.md, "A request or stream Heir stops waiting for is withdrawn from the phone, and may still have reached the agent"; spec/app/platform/index.md, "A failed view request is recorded by its step and a fingerprint of its id, never by its path or body"; spec/app/platform/feed.md, "Story: Follow what my agent does on my screen"
+import { type DeviceOperation, type DeviceOperationType, type RuntimeJsonBridge, type RuntimeRequestHeaders, type RuntimeStatus, type RuntimeStreamFrame, type TurnResult, NOT_DISPATCHED, RuntimeRequestError, createRuntimeJsonClient, readResult } from "@elizaos/agent"
+import { BridgeUnavailable } from "@elizaos/os-bridges"
+import type { AgentEvent, AgentMethod, AgentRecoveryArchive, AgentRecoveryReview, AgentRoute, AgentStatus, AgentStreamData, AgentStreamEnd, AgentTopic, ElizaAgentPlugin, ScheduledMessagesReviewOutcome, ScheduledMessagesReviewSelection } from "@elizaos/os-bridges"
+import { type ViewStep, agentStatusOf, chunkTaken, deliveryOf, fingerprintWritten, replied } from "../../gen/app__platform.effect.vibe"
+import { Machine as Feed, type FrameKind, machine as feedMachine } from "../../gen/app__platform__feed.effect.vibe"
+import { fresh } from "../runtime/index.vibe"
+import { type Failure, type Listening, type Opened, type Remote, type Wired, Refused, Unreachable, Unsent, parsed, patience, refusal, remoteAt, sse } from "./remote.vibe"
+
+/** Whether the resident's failed turn carries Cloud's own code for spent allowance and credits. */
+export function isCloudFundsRefusal(result: TurnResult | undefined): boolean {
+  return result?.kind === "AgentFailed" && result.reply?.cloudCode !== undefined
+}
+
+module held {
+  import { agentClient } from "@elizaos/os-bridges"
+
+  let made: ReturnType<typeof agentClient> | undefined
+  /** eliza's client of the plugin, made once: Capacitor registers a plugin a single time for the life of the page. @throws {never} */
+  export function client(): ReturnType<typeof agentClient> {
+    return (made ??= agentClient())
+  }
+}
+import { client } from held
+
+module web {
+  import type { AgentTopic, ElizaAgentPlugin } from "@elizaos/os-bridges"
+
+  /** The first sixteen hex digits of the SHA-256 of `id`. */
+  export async function fingerprint(id: string): Promise<string> {
+    const bytes = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id)))].slice(0, 8)
+    return bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("")
+  }
+  /** The string `body`, as JSON, names under `key`, where it is JSON and names one. @throws {never} */
+  export function keyed(body: string, key: string): string | undefined {
+    let read: unknown
+    try {
+      read = JSON.parse(body)
+    } catch {
+      return undefined
+    }
+    const id = typeof read === "object" && read !== null ? (read as Record<string, unknown>)[key] : undefined
+    return typeof id === "string" ? id : undefined
+  }
+  /** @throws {never} */
+  export function bytes(base64: string): Uint8Array {
+    return Uint8Array.from(atob(base64), (one) => one.charCodeAt(0))
+  }
+  /** Subscribe to native agent events and immediately unsubscribe if the stream closed before subscription settled. */
+  export async function subscribeGuarded(
+    plugin: ElizaAgentPlugin,
+    id: string,
+    topic: AgentTopic,
+    clientId: string | undefined,
+    isClosed: () => boolean,
+  ): Promise<{ readonly id: string }> {
+    const result = await plugin.subscribeEvents({ id, topic, ...(clientId === undefined ? {} : { clientId }) })
+    if (isClosed() && result.id === id) {
+      void plugin.unsubscribeEvents({ id }).catch(() => undefined)
+    }
+    return result
+  }
+}
+import { bytes, fingerprint, keyed, subscribeGuarded } from web
+
+/**
+ * eliza's own client of its agent: `request(path, body?)` and `stream(path, body, signal?)`, which wait for an agent
+ * that is starting. It is what eliza's `TurnController`, `readReplyStream`, `TaskLifecycle` and surface client of
+ * `@elizaos/agent` take as their transport, so an area that talks to the agent in eliza's own protocol passes
+ * it to them and restates none of their wire shapes.
+ */
+export type Runtime = ReturnType<typeof createRuntimeJsonClient>
+
+/**
+ * The resident agent's HTTP and event-stream API: eliza's agent. Areas read its routes with `ask(Agent, …)`,
+ * `listen(Agent, …)` and `attempted(Agent, …)` of remote.vibe, and hand `runtime` to eliza's own clients.
+ */
+export interface Reached extends Remote {
+  readonly runtime: Runtime
+  /**
+   * The agent's live events of `topic` for this page, as eliza's agent sends them: `view` the steps it takes on the
+   * screen whose client id is `clientId`, each step's frame, and `voice` each transcript event, until the reader stops.
+   * Nothing is replayed; a page that is no phone hears no feed.
+   */
+  feed(topic: AgentTopic, clientId?: string): Stream.Stream<unknown, Unsent>
+  /** The agent as the phone's host runs it, which the account area starts, stops and brings back after a failure. */
+  readonly life: Life
+}
+
+/**
+ * The agent the phone runs, as eliza's agent service reports and controls it: its status and each change of it,
+ * starting and stopping it, and the records a start that failed kept for the owner's review, archived on the token
+ * that review gave. A page that is no phone reaches an agent it cannot start or stop: it reads that agent's health,
+ * and refuses the rest unsent.
+ */
+export interface Life {
+  status(): AgentStatus!(Unsent | Unreachable)
+  /** Each status the host reports from now on, until the reader stops. */
+  readonly changes: Stream.Stream<AgentStatus, Unsent>
+  start(): AgentStatus!(Unsent | Unreachable)
+  stop(): AgentStatus!(Unsent | Unreachable)
+  review(): AgentRecoveryReview!(Unsent | Unreachable)
+  archive(reviewToken: string): AgentRecoveryArchive!(Unsent | Unreachable)
+  /** The phone's own review of whether a saved communications recap may read that day's Phone Messages, and what the owner chose there. */
+  reviewMessages(selection: ScheduledMessagesReviewSelection): ScheduledMessagesReviewOutcome!(Unsent | Unreachable)
+}
+
+export service Agent: Reached {}
+
+/**
+ * `schema`, where what it decodes is exactly eliza's exported type `Wire`: a variant or a field eliza adds, removes
+ * or changes stops Heir compiling, at the commit of eliza.lock.json, and not on a phone. Use it for every answer of
+ * the agent or the cloud whose type eliza exports and whose schema it does not.
+ */
+export function wire<Wire>() {
+  return <A extends Wire>(schema: Schema.Decoder<A> & ([Wire] extends [A] ? unknown : never)): Schema.Decoder<A> => schema
+}
+
+/** How long eliza's client waits for a stopped agent to run, between two looks at it, and for one answer. */
+const waits = { startupTimeoutMs: 30_000, pollMs: 250, requestTimeoutMs: 10_000 }
+
+schema Health { readonly ready: boolean }
+
+/** The request path and query; the native agent gate preserves literal plus signs and expects spaces percent-encoded. */
+export function agentGatePath(request: HttpClientRequest.HttpClientRequest): string {
+  const query = UrlParams.toString(request.urlParams).replaceAll("+", "%20")
+  return query === "" ? request.url : `${request.url}?${query}`
+}
+
+/** The JSON `request` carries, or nothing where it carries none; a body that is not JSON cannot be relayed. */
+effect function carried(request: HttpClientRequest.HttpClientRequest): Option.Option<unknown>!Unsent {
+  if (request.body._tag === "Empty") return Option.none()
+  if (request.body._tag !== "Uint8Array") throw new Unsent({ cause: "only a JSON body is relayed" })
+  return Option.some(parsed(new TextDecoder().decode(request.body.body)) catch effect (cause) => { throw new Unsent({ cause }) })
+}
+
+/** The headers `request` names, but those of its body: what eliza's client admits or refuses by its own rule. */
+function named(request: HttpClientRequest.HttpClientRequest): RuntimeRequestHeaders {
+  return Object.fromEntries(Object.entries(request.headers).filter(([name]) => name !== "content-type" && name !== "content-length"))
+}
+
+interface Plain { readonly path: string; readonly body?: unknown; readonly headers: RuntimeRequestHeaders }
+
+/** `request` as eliza's client takes one, a path, a JSON body or none, and the headers it names: it carries only GET, and POST with a body. */
+effect function plain(request: HttpClientRequest.HttpClientRequest): Option.Option<Plain>!! {
+  const headers = named(request)
+  if (request.method === "GET") return request.body._tag === "Empty" ? Option.some({ path: agentGatePath(request), headers }) : Option.none()
+  if (request.method !== "POST") return Option.none()
+  const body = carried(request) catch () => Option.none<unknown>()
+  return Option.map(body, (json) => ({ path: agentGatePath(request), body: json, headers }))
+}
+
+/** What eliza's client refuses before it sends anything: a path or a header it does not admit. */
+const refusedByTheClient = ["InvalidPath", "InvalidHeaders"]
+
+/** Ends once `signal` aborts, removing its listener if the stream finishes first. */
+function withdrawnBy(signal: AbortSignal | undefined): void!! {
+  if (signal === undefined) return Effect.never
+  if (signal.aborted) return Effect.void
+  return Effect.asVoid(Stream.runHead(Stream.callback<void>((queue) => effect {
+    const onAbort = () => {
+      Queue.offerUnsafe(queue, undefined)
+      Queue.endUnsafe(queue)
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    try addFinalizer(() => sync(() => { signal.removeEventListener("abort", onAbort) }))
+    if (signal.aborted) onAbort()
+  })))
+}
+
+/** One answer as eliza's client reads a stream: its head, each chunk, and how it ended, or nothing more once `signal` is aborted. */
+function framed(opened: Opened!(Unsent | Unreachable)!Scope.Scope, signal?: AbortSignal): AsyncIterable<RuntimeStreamFrame> {
+  const frames = Stream.unwrap(effect {
+    const { status, headers, body } = try opened
+    const head: RuntimeStreamFrame = { kind: "head", status, headers }
+    return Stream.succeed(head)
+      |> Stream.concat(%, Stream.map(body, (data): RuntimeStreamFrame => ({ kind: "chunk", data })))
+      |> Stream.concat(%, Stream.succeed<RuntimeStreamFrame>({ kind: "end" }))
+  })
+  return Stream.toAsyncIterable(Stream.interruptWhen(Stream.catch(frames, () => Stream.succeed<RuntimeStreamFrame>({ kind: "error" })), withdrawnBy(signal)))
+}
+
+const posted = (input: { readonly path: string; readonly body?: unknown }) =>
+  input.body === undefined ? HttpClientRequest.post(input.path) : HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post(input.path), input.body)
+
+/** `request` naming `headers`, which eliza's client admitted. */
+const naming = (request: HttpClientRequest.HttpClientRequest, headers: RuntimeRequestHeaders | undefined) =>
+  headers === undefined ? request : HttpClientRequest.setHeaders(request, headers)
+
+/**
+ * eliza's bridge to an agent that `direct` reaches over HTTP: it is running once its health route says it is ready,
+ * and nothing on this side can start it.
+ */
+function httpBridge(direct: Wired): RuntimeJsonBridge {
+  const status = (): Promise<RuntimeStatus> => runPromise(effect {
+    return effect {
+      const health = try Schema.decodeUnknownEffect(Health)(try direct.call(HttpClientRequest.get("/api/health")))
+      return { available: true, state: health.ready ? "running" as const : "starting" as const }
+    } catch () => ({ available: true, state: "starting" as const })
+  })
+  return {
+    status,
+    start: status,
+    restart: status,
+    request: (input) => runPromise(effect {
+      const { status: answered, text: whole } = try direct.open(naming(input.method === "GET" ? HttpClientRequest.get(input.path) : posted(input), input.headers))
+      const text = try timeout(whole, patience)
+      return { status: answered, data: parsed(text) catch () => null }
+    }),
+    requestStream: (input, signal) => framed(direct.open(naming(posted(input), input.headers)), signal),
+  }
+}
+
+/**
+ * The agent through eliza's own runtime client over `bridge`, which waits for an agent that is starting and tells a
+ * refusal from a failure. Every request that client cannot carry (a method other than GET and POST, a header, a
+ * stream that is not a POST) goes to `direct`. A refusal carries the reason eliza's client read from its body, the
+ * `error` it names, as the wallet's sentence for the owner is.
+ */
+function over(bridge: RuntimeJsonBridge, direct: Remote, feed: Reached["feed"], life: Life): Reached {
+  const runtime = createRuntimeJsonClient({ bridge: () => bridge, ...waits })
+  return {
+    runtime,
+    feed,
+    life,
+    call(request: HttpClientRequest.HttpClientRequest): unknown!Failure {
+      const sent = effect {
+        const sent = try plain(request)
+        if (Option.isNone(sent)) return try direct.call(request)
+        return try tryPromise({
+          try: () => runtime.request(sent.value.path, sent.value.body, sent.value.headers),
+          catch: (cause): Failure => cause instanceof RuntimeRequestError ? refusal(cause.status, cause.retryAfter, cause.message)
+            : cause instanceof Error && refusedByTheClient.includes(cause.message) ? new Unsent({ cause })
+            : new Unreachable({ cause }),
+        })
+      }
+      return Effect.tapError(sent, (failure) => noted(request, failure))
+    },
+    events: (request: HttpClientRequest.HttpClientRequest, listening?: Listening) => direct.events(request, listening),
+  }
+}
+
+const generatedId = /^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/
+const phases: Readonly<Record<ViewStep, string>> = { NotAView: "", ClaimStep: "claim", ResultStep: "result", PrepareStep: "prepare" }
+
+/** Which step on a screen a `POST` to `path` is: claiming one, reporting its result, or preparing a view's navigation. */
+export function viewStepOf(method: string, path: string): ViewStep {
+  const bare = path.split("?")[0] ?? ""
+  if (method !== "POST") return "NotAView"
+  if (bare === "/api/views/interact-claim") return "ClaimStep"
+  if (bare === "/api/views/interact-result") return "ResultStep"
+  return /^\/api\/views\/[A-Za-z0-9_-]+\/navigate$/.test(bare) ? "PrepareStep" : "NotAView"
+}
+
+/**
+ * What Heir's log says of a view request the agent refused: its step, and where its body (of at most 4096
+ * characters) names a generated id, the fingerprint of that id; nothing for any other request.
+ */
+export effect function viewDiagnostic(method: string, path: string, body: string | undefined): string!! {
+  const step = viewStepOf(method, path)
+  if (step === "NotAView") return ""
+  const said = ` navigation=${phases[step]}`
+  const small = body !== undefined && body.length <= 4096
+  const id = small && body !== undefined ? keyed(body, step === "PrepareStep" ? "completedActionHandoffId" : "requestId") : undefined
+  if (id === undefined || !fingerprintWritten(step, generatedId.test(id), small)) return said
+  return `${said} navigation_ref=${try promise(() => fingerprint(id))}`
+}
+
+/** Log a refusal of `request` that is a view request, by `viewDiagnostic`. */
+effect function noted(request: HttpClientRequest.HttpClientRequest, failure: Failure): void!! {
+  if (!(failure instanceof Refused)) return
+  const body = request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : undefined
+  const said = try viewDiagnostic(request.method, request.url, body)
+  if (said !== "") try logWarning(`the agent refused a view request with ${failure.status}:${said}`)
+}
+
+/** A page that is no phone: the agent's feeds reach only the phone's own page. */
+const unfed = (topic: AgentTopic) => Stream.fail(new Unsent({ cause: `no ${topic} feed reaches a page that is no phone` }))
+
+/** The agent a page that is no phone reaches: running once its health route says it is ready, and started or stopped by nothing on this side. */
+function reachedOnly(direct: Wired): Life {
+  const refused = (what: string) => Effect.fail(new Unsent({ cause: `a page that is no phone cannot ${what} the agent` }))
+  effect function status(): AgentStatus!(Unsent | Unreachable) {
+    const ready = effect {
+      return (try Schema.decodeUnknownEffect(Health)(try direct.call(HttpClientRequest.get("/api/health")))).ready
+    } catch () => false
+    return { available: true, state: ready ? "running" : "starting", epoch: 0, requestBodyLimit: 0 }
+  }
+  return {
+    status,
+    changes: Stream.empty,
+    start: () => refused("start"),
+    stop: () => refused("stop"),
+    review: () => succeed<AgentRecoveryReview>({ kind: "unavailable" }),
+    archive: () => succeed<AgentRecoveryArchive>({ kind: "unavailable" }),
+    reviewMessages: () => succeed<ScheduledMessagesReviewOutcome>({ kind: "unavailable" }),
+  }
+}
+
+/** The agent over HTTP at `base`: in a browser the page's own `/agent`, which the dev server answers, adding the token the page never holds. */
+export function agentAt(base: string) {
+  return Layer.effect(Agent, effect {
+    const direct = try remoteAt(base)
+    return over(httpBridge(direct), direct, unfed, reachedOnly(direct))
+  })
+}
+
+/** The codes `ElizaAgent` rejects a call with before it reaches the agent (`AgentPlugin.java`, `ChannelPolicy.FailCode`): the rest may have reached it. */
+const unsent = ["RouteRefused", "TooLarge", "IdInUse", "TopicInUse", "Busy", "NotReady"]
+
+/** The phone's answer to `route` as the agent gives it: a route its gate refused, since the pack does not list it, is the agent's own 404. */
+function asAgentAnswers(plugin: ElizaAgentPlugin, route: AgentRoute & { readonly id: string }): Promise<{ readonly status: number; readonly data: unknown }> {
+  return plugin.request(route).catch((cause: unknown) => typeof cause === "object" && cause !== null && "code" in cause && cause.code === "RouteRefused"
+    ? { status: agentStatusOf(true, 0), data: { error: "This phone's agent does not carry that route.", code: "RouteRefused" } }
+    : Promise.reject(cause))
+}
+
+function undelivered(cause: unknown): Unsent | Unreachable {
+  const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined
+  return cause instanceof BridgeUnavailable || (typeof code === "string" && unsent.includes(code)) ? new Unsent({ cause }) : new Unreachable({ cause })
+}
+
+const methods: ReadonlyArray<string> = ["GET", "POST", "PUT", "PATCH", "DELETE"] satisfies ReadonlyArray<AgentMethod>
+
+/** `request` as the plugin reads one: a method, a path with its query, the headers it names, which the plugin's channel admits or refuses, and a JSON object or no body. */
+effect function relayed(request: HttpClientRequest.HttpClientRequest): AgentRoute!Unsent {
+  if (!methods.includes(request.method)) throw new Unsent({ cause: `the phone relays no ${request.method}` })
+  const body = try carried(request)
+  const headers = named(request)
+  const route: AgentRoute = { method: request.method as AgentMethod, path: agentGatePath(request), ...(Object.keys(headers).length === 0 ? {} : { headers }) }
+  if (Option.isNone(body)) return route
+  if (typeof body.value !== "object" || body.value === null || Array.isArray(body.value)) throw new Unsent({ cause: "only a JSON object is relayed" })
+  return { ...route, body: body.value as Record<string, unknown> }
+}
+
+/**
+ * One stream of the plugin as it arrives: `requestStream` under an id made here, heard as `streamData` and
+ * `streamEnd`. The plugin keeps no event for a listener that comes late, so this hears first and asks second, and
+ * aborts the stream when no one reads it any more.
+ */
+function streamed(plugin: ElizaAgentPlugin, route: AgentRoute): Stream.Stream<AgentStreamData | AgentStreamEnd, Unsent | Unreachable> {
+  return Stream.callback<AgentStreamData | AgentStreamEnd, Unsent | Unreachable>((queue) => effect {
+    const id = fresh()
+    const heard: Array<{ remove(): Promise<void> }> = []
+    uninterruptible {
+      const register = (attach: () => Promise<{ remove(): Promise<void> }>) => tryPromise({
+        try: attach,
+        catch: undelivered,
+      })
+      const removeAll = () => ignore(tryPromise(() => Promise.allSettled(heard.map((handle) => handle.remove()))))
+      const first = register(() => plugin.addListener("streamData", (data) => { if (data.id === id) Queue.offerUnsafe(queue, data) }))
+      const second = register(() => plugin.addListener("streamEnd", (end) => {
+        if (end.id !== id) return
+        Queue.offerUnsafe(queue, end)
+        Queue.endUnsafe(queue)
+      }))
+      const dataHandle = try first
+      heard.push(dataHandle)
+      const endHandle = second catch effect (failure) => {
+        try removeAll()
+        throw failure
+      }
+      heard.push(endHandle)
+      try addFinalizer(() => ignore(tryPromise(() => Promise.allSettled([
+        plugin.abort({ id }),
+        ...heard.map((handle) => handle.remove()),
+      ]))))
+    }
+    try tryPromise({ try: () => plugin.requestStream({ ...route, id }), catch: undelivered })
+  })
+}
+
+/**
+ * The plugin's stream as one answer: its head, which comes first, and its chunks until it ends, two mebibytes at
+ * most. A stream the plugin ended as `failed` before its head never reached the agent.
+ */
+effect function opened(plugin: ElizaAgentPlugin, route: AgentRoute): Opened!(Unsent | Unreachable)!Scope.Scope {
+  const [first, rest] = try Stream.peel(streamed(plugin, route), Sink.head())
+  const head = Option.getOrUndefined(first)
+  if (head === undefined || !("status" in head)) {
+    const ending = head?.kind === "failed" ? "RefusedByThePhone" : head?.kind === "aborted" ? "Withdrawn" : "Errored"
+    if (deliveryOf(false, ending) === "NeverSent") throw new Unsent({ cause: head })
+    throw new Unreachable({ cause: head ?? "the stream ended before its head" })
+  }
+  let held = 0
+  const chunks = Stream.mapEffect(Stream.filter(rest, (frame) => frame.kind !== "end"), effect (frame): Uint8Array!Unreachable => {
+    if (frame.kind !== "chunk") throw new Unreachable({ cause: frame })
+    const chunk = try Effect.try({ try: () => bytes(frame.dataBase64), catch: (cause) => new Unreachable({ cause }) })
+    if (!chunkTaken(held, chunk.byteLength)) throw new Unreachable({ cause: "the answer grew past its limit" })
+    held += chunk.byteLength
+    return chunk
+  })
+  const body = Stream.mapError(chunks, (cause) => cause instanceof Unreachable ? cause : new Unreachable({ cause }))
+  return { status: head.status, headers: head.headers, body, text: Stream.mkString(Stream.decodeText(body)) }
+}
+
+/** The plugin as a `Remote`, for what eliza's client does not carry. */
+function plugged(plugin: ElizaAgentPlugin): Remote {
+  return {
+    effect call(request: HttpClientRequest.HttpClientRequest): unknown!Failure {
+      const route = try relayed(request)
+      const id = fresh()
+      const asked = onInterrupt(tryPromise({ try: () => asAgentAnswers(plugin, { ...route, id }), catch: undelivered }), () => ignore(tryPromise(() => plugin.abort({ id }))))
+      const answered = timeout(asked, patience) catch effect (cause) => match (cause) {
+        when Unsent: throw cause;
+        default: throw new Unreachable({ cause });
+      }
+      if (!replied(answered.status)) throw refusal(answered.status, undefined, undefined, answered.data === undefined || answered.data === null ? undefined : JSON.stringify(answered.data))
+      return answered.data
+    },
+    events(request: HttpClientRequest.HttpClientRequest, listening?: Listening) {
+      return Stream.unwrap(effect {
+        const { status, headers, body } = timeout(opened(plugin, try relayed(request)), patience) catch effect (cause) => match (cause) {
+          when Unsent: throw cause;
+          default: throw new Unreachable({ cause });
+        }
+        if (!replied(status)) throw refusal(status, headers["retry-after"])
+        return sse(body, listening)
+      })
+    },
+  }
+}
+
+/** The phone's agent as eliza's client knows one: stopped until it runs, and gone where it failed or the build has none. */
+function statusOf(status: AgentStatus): RuntimeStatus {
+  const state = status.state === "running" || status.state === "starting" ? status.state : "stopped"
+  return { available: status.available && status.state !== "failed" && status.state !== "unavailable", state, requestBodyLimit: status.requestBodyLimit }
+}
+
+/**
+ * A start the phone took, as eliza's client waits on one. The phone answers a start with the status it had before
+ * taking it, so an agent that was stopped, or failed in a way a start can fix, is now starting.
+ */
+function taken(before: AgentStatus): RuntimeStatus {
+  const startable = before.state === "stopped" || (before.state === "failed" && before.failure !== "storage")
+  return startable ? { available: before.available, state: "starting", requestBodyLimit: before.requestBodyLimit } : statusOf(before)
+}
+
+/** What eliza's client asks of a bridge, as the plugin reads it: the headers it admitted go with it. */
+function routed(input: { readonly path: string; readonly method: "GET" | "POST"; readonly body?: unknown; readonly headers?: RuntimeRequestHeaders }): AgentRoute {
+  return {
+    method: input.method, path: input.path,
+    ...(input.body === undefined ? {} : { body: input.body as Record<string, unknown> }),
+    ...(input.headers === undefined || Object.keys(input.headers).length === 0 ? {} : { headers: input.headers }),
+  }
+}
+
+/** eliza's bridge to the agent the phone runs, over eliza's own client of the `ElizaAgent` plugin, which decodes each answer. */
+function pluginBridge(plugin: ElizaAgentPlugin): RuntimeJsonBridge {
+  return {
+    status: async () => statusOf(await plugin.getStatus()),
+    start: async () => taken(await plugin.start()),
+    restart: async () => statusOf(await plugin.restart()),
+    request: (input) => {
+      const id = fresh()
+      return runPromise(timeout(
+        onInterrupt(
+          tryPromise({ try: () => asAgentAnswers(plugin, { ...routed(input), id }), catch: undelivered }),
+          () => ignore(tryPromise(() => plugin.abort({ id }))),
+        ),
+        patience,
+      ))
+    },
+    requestStream: (input, signal) => framed(opened(plugin, routed(input)), signal),
+  }
+}
+
+/** The agent the phone's host runs, through eliza's client of the `ElizaAgent` plugin. */
+function hosted(plugin: ElizaAgentPlugin): Life {
+  const asked = <A>(call: () => Promise<A>) => tryPromise({ try: call, catch: undelivered })
+  return {
+    status: () => asked(() => plugin.getStatus()),
+    changes: Stream.callback<AgentStatus, Unsent>((queue) => effect {
+      uninterruptible {
+        const listener = try tryPromise({ try: () => plugin.addListener("status", (status) => { Queue.offerUnsafe(queue, status) }), catch: (cause) => new Unsent({ cause }) })
+        try addFinalizer(() => ignore(tryPromise(() => listener.remove())))
+      }
+    }),
+    start: () => asked(() => plugin.start()),
+    stop: () => asked(() => plugin.stop()),
+    review: () => asked(() => plugin.reviewRecovery()),
+    archive: (reviewToken: string) => asked(() => plugin.archiveRecovery({ reviewToken })),
+    reviewMessages: (selection: ScheduledMessagesReviewSelection) => asked(() => plugin.reviewScheduledMessages(selection)),
+  }
+}
+
+schema ViewPayload { readonly clientId: string; readonly frame: Schema.Unknown }
+/** A step the agent took on a screen, as eliza's agent publishes it on its `view` topic. */
+schema ViewFeedStep { readonly stream: "view-interact"; readonly payload: ViewPayload }
+/** A transcript, as eliza's agent publishes it on its `voice` topic. */
+schema Transcript { readonly stream: "voice-transcript" }
+
+/** What one event of a feed of `topic` is for the screen `clientId` names: its kind, whether it is that screen's, and what the screen is given. */
+function stepOf(topic: AgentTopic, clientId: string | undefined, event: Record<string, unknown>): { readonly kind: FrameKind; readonly forClient: boolean; readonly given: ReadonlyArray<unknown> } {
+  if (topic === "view") {
+    const step = Schema.decodeUnknownOption(ViewFeedStep)(event)
+    if (Option.isNone(step)) return { kind: "OtherFrame", forClient: false, given: [] }
+    return { kind: "Step", forClient: step.value.payload.clientId === clientId, given: [step.value.payload.frame] }
+  }
+  return Option.isSome(Schema.decodeUnknownOption(Transcript)(event)) ? { kind: "Step", forClient: true, given: [event] } : { kind: "OtherFrame", forClient: false, given: [] }
+}
+
+type Heard = { readonly kind: "event"; readonly event: Record<string, unknown> } | { readonly kind: "end" }
+
+/**
+ * One live feed of the plugin under an id made here: the listener is registered first, the subscription asked for
+ * once it is, and both are withdrawn when no one reads the feed any more. It ends where the phone ends it or refuses it.
+ */
+function fed(plugin: ElizaAgentPlugin, topic: AgentTopic, clientId: string | undefined): Stream.Stream<unknown, Unsent> {
+  return Stream.unwrap(effect {
+    provide feedMachine() {
+      const feed = try Feed
+      const id = fresh()
+      const heard = Stream.callback<Heard>((queue) => effect {
+        let closed = false
+        uninterruptible {
+          const listener = tryPromise(() => plugin.addListener("agentEvent", (said: AgentEvent) => {
+            if (said.id !== id) return
+            Queue.offerUnsafe(queue, said.kind === "event" ? { kind: "event", event: said.event } : { kind: "end" })
+          })) catch () => undefined
+          feed.send({ type: "listenerResult", success: listener !== undefined }) catch () => undefined
+          if (listener !== undefined) {
+            try addFinalizer(() => effect {
+              closed = true
+              feed.send({ type: "close" }) catch () => undefined
+              tryPromise(() => listener.remove()) catch () => undefined
+              if ((try feed.get()).asked) tryPromise(() => plugin.unsubscribeEvents({ id })) catch () => undefined
+            })
+          }
+        }
+        if ((try feed.get()).phase !== "Subscribing") return Queue.endUnsafe(queue)
+        const admitted = tryPromise(() => subscribeGuarded(plugin, id, topic, clientId, () => closed)) catch () => undefined
+        const after = feed.send({ type: "subscribeResult", success: admitted !== undefined, matching: admitted?.id === id }) catch () => undefined
+        if (after?.phase !== "Ready") Queue.endUnsafe(queue)
+      })
+      effect function given(one: Heard): ReadonlyArray<unknown>!! {
+        if (one.kind !== "event") return []
+        const step = stepOf(topic, clientId, one.event)
+        const after = feed.send({ type: "frame", ours: true, forClient: step.forClient, kind: step.kind }) catch () => undefined
+        return after !== undefined && after.phase !== "Ended" && step.forClient ? step.given : []
+      }
+      return heard
+        |> Stream.takeWhile(%, (one) => one.kind === "event")
+        |> Stream.mapEffect(%, given)
+        |> Stream.flatMap(%, (each) => Stream.fromIterable(each))
+    }
+  })
+}
+
+/**
+ * The agent on the phone, through the `ElizaAgent` plugin of eliza's Android package, which holds the launch token
+ * and checks each route against the host's list: eliza's `agentClient()` of `@elizaos/os-bridges`.
+ */
+export const relayedAgent = Layer.sync(Agent, () => {
+  const plugin = client()
+  return over(pluginBridge(plugin), plugged(plugin), (topic: AgentTopic, clientId?: string) => fed(plugin, topic, clientId), hosted(plugin))
+})
+
+/** What a form the agent asked to open with the owner's draft came to: applied when it opened or when another unsaved draft held it, refused as not dispatched when it could not open, and nothing when the operation takes no such result. */
+export function draftOpened<T extends DeviceOperationType>(operation: Extract<DeviceOperation, { type: T }>, kind: string, status: "opened" | "draft-open" | "unavailable") {
+  const result = readResult(operation, { kind, status })
+  if (result === undefined) return undefined
+  return status === "unavailable" ? { kind: "refused", code: NOT_DISPATCHED, result } as const : { kind: "applied", result } as const
+}

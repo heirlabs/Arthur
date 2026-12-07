@@ -1,0 +1,5 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <bool name="config_heir_home_back_only">false</bool>
+    <bool name="config_heir_hide_taskbar_handle">true</bool>
+</resources>

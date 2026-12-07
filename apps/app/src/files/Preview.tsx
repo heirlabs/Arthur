@@ -1,0 +1,357 @@
+// spec/app/files/preview.md, "Story: Look at a file"; spec/app/files/preview.md, "Story: Act on the file I am looking at"; spec/app/files/preview.md, "Story: Get a file back when access was lost"; spec/app/files/recent.md, "Story: Find what I opened lately"; spec/app/files/preview.md, "The caption and Details show facts for the exact document held"; spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant's own chat or a review card"
+import { Alert, Button, cn, dockClearance, FilesCard, filesCardCancel, FilesRow, Input, LogoMark, Menu, MenuContent, MenuItem, MenuTrigger, Spinner } from "@repo/ui";
+import { Effect, Option, type ManagedRuntime } from "effect";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Ellipsis, ExternalLink, FileText, FolderInput, Info, Mail, MessageCircle, Pause, Pencil, Play, Share2, Trash2, X } from "lucide-react";
+import type { Machine as Browser } from "../../gen/app__files.effect.vibe";
+import { previewActionReady, type Files } from "../../gen/app__files.ts";
+import { useMachine as useFiles } from "../../gen/app__files.react.ts";
+import { Machine } from "../../gen/app__files__preview.effect.vibe";
+import { loaded, showing, showsFileFacts, turnTo, usable, type Preview as PreviewState } from "../../gen/app__files__preview.ts";
+import { useMachine } from "../../gen/app__files__preview.react.ts";
+import { Machine as RecentMachine } from "../../gen/app__files__recent.effect.vibe";
+import { useMachine as useRecent } from "../../gen/app__files__recent.react.ts";
+import type { Machine as Inbox } from "../../gen/app__inbox.effect.vibe";
+import { useMachine as useInbox } from "../../gen/app__inbox.react.ts";
+import type { Machine as Drafts } from "../../gen/app__inbox__drafts.effect.vibe";
+import { useMachine as useDrafts } from "../../gen/app__inbox__drafts.react.ts";
+import { changedOn, folderLocation, parentPath, sized, validFileName } from "./entries.vibe";
+import { Handles } from "./handles.vibe";
+import { Opened, emailAccount, pictureFits } from "./preview.vibe";
+import { reportScreenPress, seeScreen } from "../assistant/screen-dom.ts";
+import { thinScreenDestination } from "../assistant/thin-web-screen.ts";
+import { isAndroidNative } from "../platform/index.vibe";
+import { launcherInnerHeader, launcherTop } from "../shell/ui.tsx";
+import { shallow, useStore } from "../runtime/ui.tsx";
+import { From } from "../runtime/index.vibe";
+
+/** Develop's File actions: a 220px panel under the header, ringed, with 44px rows and 20px icons. */
+const actionsPanel = "w-55 min-w-0 rounded-tile p-1.5 ring-1 ring-border shadow-popup dark:shadow-popup-dark";
+const actionRow = "min-h-11 rounded-lg px-3.5 py-2 [&_svg]:size-5";
+const fully = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const linesPerCard = 8;
+
+type DetailsVisit = Pick<PreviewState, "viewer" | "item" | "revision"> & { readonly grant: number };
+
+export interface PreviewProps {
+  /** Provides the preview and Recent machines, and what the viewer read, of preview.vibe. */
+  runtime: ManagedRuntime.ManagedRuntime<Machine | Browser | RecentMachine | Opened | Handles | Inbox | Drafts, unknown>;
+  /** The start of Files' today, used to show the same short date as its list. */
+  day: number;
+}
+
+/** What the viewer reads of Files: whether a Files sheet or dialog covers it, and whether Files can act on the file now. */
+function filesOver(files: Files | undefined) {
+  return files === undefined ? undefined : { covered: files.sheet.open || files.deleting.showing || files.change.clash.showing, ready: previewActionReady(files) };
+}
+
+/** What the owner calls the document a grant names. */
+function nameOf(runtime: PreviewProps["runtime"], grant: number): string | undefined {
+  return Option.getOrUndefined(Option.map(runtime.runSync(Effect.flatMap(Opened, (opened) => opened.grant(grant))), (given) => given.name));
+}
+
+function pdfPageMark({ page, drawing }: Pick<PreviewState, "page" | "drawing">): string {
+  return JSON.stringify([page, drawing.ticket]);
+}
+
+function pdfPageDrawn(preview: Element, mark: string): boolean {
+  const image = preview.querySelector<HTMLImageElement>("img[data-heir-files-pdf-page]");
+  return image?.dataset.heirFilesPdfPage === mark && image.complete && image.naturalWidth > 0 && image.getClientRects().length > 0;
+}
+
+/**
+ * The viewer: one file full screen, its text, picture, recording or PDF page, while it loads or why it cannot be
+ * shown, and what the owner can do with it, each offered exactly when the rules take it.
+ * @model spec/app/files/preview.md
+ */
+export const Preview = memo(function Preview({ runtime, day }: PreviewProps) {
+  const { state, can, send } = useMachine(runtime);
+  const recent = useRecent(runtime);
+  const inbox = useInbox(runtime);
+  const drafts = useDrafts(runtime);
+  const files = useFiles(runtime, filesOver, shallow).state;
+  const contentShelf = useMemo(() => runtime.runSync(Effect.flatMap(Opened, (opened) => opened.contentShelf())), [runtime]);
+  const content = useStore(contentShelf);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const nameButtonRef = useRef<HTMLButtonElement>(null);
+  const previewRef = useRef<HTMLElement>(null);
+  const detailsRef = useRef<HTMLDivElement>(null);
+  const [details, setDetails] = useState<DetailsVisit>();
+  const [rename, setRename] = useState<{ readonly viewer: number; readonly revision: number; readonly name: string }>();
+  const mediaRef = useRef<HTMLMediaElement | null>(null);
+  const playing = state?.playing ?? false;
+  const syncMedia = useCallback((node: HTMLMediaElement | null) => {
+    mediaRef.current = node;
+    if (!node) return;
+    if (playing && node.paused) {
+      void node.play().catch(() => { if (can({ type: "play" }, "Owner")) void send({ type: "play" }, From.owner); });
+    } else if (!playing && !node.paused) {
+      node.pause();
+    }
+  }, [playing, can, send]);
+  const focusOnOpen = useCallback((node: HTMLElement | null) => {
+    previewRef.current = node;
+    node?.focus({ preventScroll: true });
+  }, []);
+  if (!state || !recent.state || !showing(state) || files?.covered) return null;
+  const owner = <E extends Parameters<typeof can>[0]>(event: E) => can(event, "Owner");
+  const tell = <E extends Parameters<typeof send>[0]>(event: E) => void send(event, From.owner);
+  const mine = content.viewer === state.viewer && loaded(state);
+  const privateFile = state.secret || (state.kind === "Text" && !mine);
+  const grant = recent.state.shown.key === state.item ? recent.state.shown.grant : 0;
+  const file = Option.getOrUndefined(runtime.runSync(Effect.flatMap(Opened, (opened) => opened.grant(grant))));
+  const lapsedName = !usable(state) ? runtime.runSync(Effect.flatMap(Opened, (opened) => opened.nameAt(state.item))) : undefined;
+  const name = file?.name ?? lapsedName ?? Option.getOrUndefined(runtime.runSync(Effect.flatMap(Handles, (handles) => handles.label(state.item)))) ?? "File";
+  const mediaProps = {
+    "aria-label": name,
+    controls: true,
+    preload: "metadata",
+    onEnded: () => { if (state.playing && owner({ type: "play" })) tell({ type: "play" }); },
+    onError: () => { if (state.playing && owner({ type: "play" })) tell({ type: "play" }); },
+    ref: syncMedia,
+  } as const;
+  const askHeir = owner({ type: "askHeir" });
+  const openElsewhere = owner({ type: "openElsewhere" });
+  const forget = owner({ type: "forget" });
+  const share = file !== undefined && owner({ type: "shareFile" });
+  const picture = { type: "useInMessages", fitsPicture: pictureFits(file) } as const;
+  const facts = file !== undefined && showsFileFacts(state, file.key, file.revision) ? file : undefined;
+  const showDetails = facts !== undefined;
+  const detailsOpen = showDetails && details?.viewer === state.viewer && details.item === state.item
+    && details.revision === state.revision && details.grant === grant;
+  const thinDetails = !privateFile && showDetails ? "files-preview-details" : undefined;
+  const previewVisit = !privateFile && (showDetails || state.kind === "Pdf") ? JSON.stringify([state.viewer, state.revision]) : undefined;
+  const closeDetails = () => setDetails((visit) => visit === details ? undefined : visit);
+  const readDetailsClose = (button: HTMLButtonElement) => {
+    const portal = detailsRef.current;
+    const preview = previewRef.current;
+    if (!detailsOpen || thinDetails === undefined || details === undefined || facts === undefined || !portal?.contains(button)
+      || !preview?.isConnected || seeScreen(button.ownerDocument)?.root !== portal) return undefined;
+    const sameFile = () => runtime.runSync(Effect.gen(function* () {
+      const current = yield* Effect.flatMap(Machine, (machine) => machine.get());
+      const recent = yield* Effect.flatMap(RecentMachine, (machine) => machine.get());
+      const granted = yield* Effect.flatMap(Opened, (opened) => opened.grant(details.grant));
+      return current.viewer === details.viewer && current.item === details.item && current.revision === details.revision
+        && !current.secret && (current.kind !== "Text" || (loaded(current) && contentShelf.get().viewer === current.viewer))
+        && recent.shown.key === details.item && recent.shown.grant === details.grant
+        && Option.getOrUndefined(granted) === facts && showsFileFacts(current, facts.key, facts.revision);
+    }));
+    if (!sameFile()) return undefined;
+    return () => !portal.isConnected && previewRef.current === preview && preview.isConnected
+      && seeScreen(button.ownerDocument)?.root?.contains(preview) === true && sameFile();
+  };
+  const bindDetailsClose = (button: HTMLButtonElement | null) => {
+    if (!button || !detailsOpen || thinDetails === undefined) return;
+    return thinScreenDestination(button, () => {
+      const confirmed = readDetailsClose(button);
+      return confirmed === undefined ? undefined : (anchor) => anchor === previewRef.current && confirmed();
+    }, details, "local-draft");
+  };
+  const pdfDrawing = mine && state.kind === "Pdf" && state.drawing.status === "Loaded" && content.page !== undefined
+    ? { image: content.page, mark: pdfPageMark(state) } : undefined;
+  const offeredPdf = privateFile ? undefined : pdfDrawing;
+  const pageButton = (direction: "Previous" | "Next") => {
+    const previous = direction === "Previous";
+    const event = { type: "turnTo", page: state.page + (previous ? -1 : 1) } as const;
+    if (!owner(event)) return null;
+    const bind = (element: HTMLButtonElement | null) => {
+      if (!element || !offeredPdf) return undefined;
+      return thinScreenDestination(element, () => {
+        const preview = element.closest("[data-heir-thin-layer='files-preview']");
+        if (!preview || preview.getAttribute("data-heir-thin-ready") !== previewVisit || !pdfPageDrawn(preview, offeredPdf.mark)) return undefined;
+        const target = pdfPageMark(turnTo(state, event.page, "Owner").state);
+        return (anchor) => anchor === preview && pdfPageDrawn(anchor, target);
+      });
+    };
+    const Icon = previous ? ChevronLeft : ChevronRight;
+    return <Button ref={bind} variant="ghost" size="icon" aria-label={`${direction} page`}
+      data-heir-thin-control={offeredPdf ? "files-preview" : undefined} data-heir-thin-ready={offeredPdf ? previewVisit : undefined}
+      onClick={() => tell(event)}><Icon /></Button>;
+  };
+  const ownFile = file !== undefined && recent.state.shown.origin === "InFolder" && files?.ready === true;
+  const move = { type: "actOnStoredFile", operation: "MoveFile", name: "", stored: ownFile } as const;
+  const trash = { type: "actOnStoredFile", operation: "TrashFile", name: "", stored: ownFile } as const;
+  const pickedRename = !ownFile && recent.state.shown.origin === "Picked" && file?.canRename === true;
+  const nextName = rename?.name.trim() ?? "";
+  const editName = pickedRename
+    ? { type: "renamePicked", name: nextName, renameable: true } as const
+    : { type: "actOnStoredFile", operation: "RenameFile", name: nextName, stored: ownFile } as const;
+  const renaming = (ownFile || pickedRename) && rename?.viewer === state.viewer && rename.revision === state.revision;
+  const showRename = owner({ ...editName, name: "/" });
+  const renameTitle = ownFile && showRename;
+  const startRename = () => setRename({ viewer: state.viewer, revision: state.revision, name });
+  const place = facts?.storage;
+  const location = place === undefined ? undefined : folderLocation(place.label, parentPath(place.path));
+  const revision = facts?.revision ?? 0;
+  const changed = changedOn(revision, new Date(day));
+  const modified = changed === "" ? undefined : new Date(revision);
+  const bytes = facts?.bytes;
+  const kind = { Media: "Media", Photo: "Image", Text: "Text", Archive: "Archive", Pdf: "PDF", Receipt: "Receipt" }[state.kind];
+  const caption = [facts?.mimeType, location].filter(Boolean).join(" · ");
+  const destination = inbox.state && drafts.state ? emailAccount(inbox.state, drafts.state) : undefined;
+  const offer = { type: "useInEmail", account: destination?.account ?? 0 } as const;
+  const email = file !== undefined && destination !== undefined && owner(offer);
+  const submitRename = () => {
+    if (!(owner(editName) && validFileName(editName.name) !== undefined && editName.name !== name)) return;
+    tell(editName);
+    setRename(undefined);
+  };
+  return (
+    <section ref={focusOnOpen} role="dialog" aria-label="Preview" tabIndex={-1} data-heir-subview="files-preview"
+      data-heir-thin-layer={privateFile ? undefined : "files-preview"}
+      data-heir-thin-ready={previewVisit}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !event.currentTarget.contains(event.target as Node) || !owner({ type: "close" })) return;
+        event.stopPropagation();
+        tell({ type: "close" });
+      }}
+      className={cn("absolute inset-0 z-20 flex flex-col overflow-hidden bg-background text-foreground focus-visible:outline-none motion-safe:animate-rise", launcherTop)}>
+        <div className={cn("flex min-h-13 shrink-0 items-center gap-0.5 px-2 [&_button]:size-13", launcherInnerHeader)}>
+          {owner({ type: "close" }) && <Button variant="ghost" size="icon" aria-label="Close" data-heir-thin-control="files-library" onClick={() => tell({ type: "close" })}><ChevronLeft /></Button>}
+          <div className="flex-1" />
+          {(askHeir || openElsewhere || forget || email || owner(picture) || share || showDetails || (showRename && !renameTitle) || owner(move) || owner(trash)) && (
+            <Menu withheld={privateFile}>
+              <MenuTrigger asChild><Button variant="ghost" size="icon" aria-label="File actions" data-heir-thin-control="files-preview-options"><Ellipsis /></Button></MenuTrigger>
+              <MenuContent sideOffset={44} alignOffset={4} className={actionsPanel} data-heir-thin-layer="files-preview-options" data-heir-thin-describe="">
+                {share && <MenuItem className={actionRow} onSelect={() => tell({ type: "shareFile" })}><Share2 />Share</MenuItem>}
+                {owner(move) && <MenuItem className={actionRow} onSelect={() => tell(move)}><FolderInput />Add to folder</MenuItem>}
+                {email && <MenuItem aria-label="Use in email" className={actionRow} onSelect={() => tell(offer)}><Mail />Email</MenuItem>}
+                {askHeir && <MenuItem className={actionRow} onSelect={() => tell({ type: "askHeir" })}><LogoMark className="size-5" />Ask Arthur</MenuItem>}
+                {owner(picture) && <MenuItem className={actionRow} onSelect={() => tell(picture)}><MessageCircle />Use in Messages</MenuItem>}
+                {openElsewhere && <MenuItem className={actionRow} onSelect={() => tell({ type: "openElsewhere" })}><ExternalLink />{isAndroidNative() ? "Open in Android" : "Open elsewhere"}</MenuItem>}
+                {showRename && !renameTitle && <MenuItem className={actionRow} data-heir-thin-control="files-rename" onSelect={startRename}><Pencil />Rename</MenuItem>}
+                {forget && <MenuItem className={actionRow} onSelect={() => tell({ type: "forget" })}><X />Forget</MenuItem>}
+                {showDetails && <MenuItem className={actionRow} data-heir-thin-control={thinDetails}
+                  onSelect={() => setDetails({ viewer: state.viewer, item: state.item, revision: state.revision, grant })}><Info />Details</MenuItem>}
+                {owner(trash) && <MenuItem className={actionRow} onSelect={() => tell(trash)}><Trash2 />Delete</MenuItem>}
+              </MenuContent>
+            </Menu>
+          )}
+        </div>
+        <div data-screen-withheld={privateFile ? "" : undefined} className={cn("min-h-0 flex-1 touch-pan-y overflow-y-auto px-6 pt-1", dockClearance)}>
+          <h2 aria-label={renameTitle ? name : undefined} className="font-display text-title font-light break-words">
+            {renameTitle ? <button ref={nameButtonRef} type="button" aria-label={`Rename ${name}`} data-heir-thin-control="files-rename" className="block w-full text-left" onClick={startRename}>{name}</button> : name}
+          </h2>
+          {facts !== undefined && <p className="mt-2.5 mb-5 flex items-start gap-2.5 text-sm wrap-anywhere text-muted-foreground"><span aria-hidden data-facts-slot className="size-4.5 shrink-0" />{caption}</p>}
+          {state.attempt.outcome === "Unknown" && state.offered.item === state.item && state.offered.revision === state.revision && <Alert variant="warn">Offer unconfirmed</Alert>}
+          {!usable(state) && <Alert variant="warn">File unavailable</Alert>}
+          {state.content.status === "Loading" && <Spinner label="Opening the file" />}
+          {state.content.status === "Failed" && <Alert variant="warn">{state.why === "Locked" ? "Locked PDF" : state.why === "TooLarge" ? "File too large" : state.why === "TooSlow" ? "PDF timed out" : state.why === "Unsealed" ? "PDF blocked" : "Can't preview file"}</Alert>}
+          {state.drawing.status === "Failed" && <Alert variant="warn">{state.why === "Unsealed" ? "Page blocked" : "Can't preview page"}</Alert>}
+          {mine && content.text !== undefined && <TextCards name={name} text={content.text} />}
+          {mine && state.kind === "Photo" && content.uri !== undefined && <img alt={name} src={content.uri} decoding="async" className="mx-auto w-full max-h-[55dvh] object-contain" />}
+          {mine && state.kind === "Media" && content.uri !== undefined && (file?.mimeType.startsWith("audio/") ? <audio {...mediaProps} src={content.uri} className="w-full" /> : <video {...mediaProps} src={content.uri} className="mx-auto w-full max-h-[55dvh]" />)}
+          {owner({ type: "play" }) && <Button variant="ghost" size="icon" aria-label={state.playing ? "Pause" : "Play"} className="mx-auto mt-2 flex" onClick={() => tell({ type: "play" })}>{state.playing ? <Pause /> : <Play />}</Button>}
+          {pdfDrawing && <div className="overflow-hidden rounded-lg bg-heir-foreground shadow-md ring-1 ring-border"><img alt={`Page ${state.page} of ${state.pages}`} src={pdfDrawing.image} decoding="async" data-heir-files-pdf-page={offeredPdf?.mark} className="block h-auto w-full" /></div>}
+          {state.kind === "Pdf" && state.pages > 1 && (
+            <div className="mt-3 flex items-center justify-between gap-2 text-muted-foreground">
+              {pageButton("Previous")}
+              <span className="text-base">{`Page ${state.page} of ${state.pages}`}</span>
+              {pageButton("Next")}
+            </div>
+          )}
+          {owner({ type: "selectAgain" }) && <Button size="sm" className="mt-3" onClick={() => tell({ type: "selectAgain" })}>Select again</Button>}
+        </div>
+        <FilesCard
+          screen={privateFile ? "withheld" : "draft"}
+          thinDraft={{ layer: "files-rename", back: "files-preview" }}
+          open={renaming}
+          onOpenChange={(open) => { if (!open) setRename(undefined); }}
+          title="Rename"
+          cancelLabel="Cancel"
+          confirmLabel="Rename"
+          confirmDisabled={!(owner(editName) && validFileName(editName.name) !== undefined && editName.name !== name)}
+          onConfirm={submitRename}
+          onOpenAutoFocus={(event) => {
+            const input = renameInputRef.current;
+            if (input === null) return;
+            event.preventDefault();
+            input.focus({ preventScroll: true });
+            const dot = input.value.lastIndexOf(".");
+            input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
+          }}
+          onCloseAutoFocus={(event) => {
+            const trigger = nameButtonRef.current;
+            if (trigger === null || trigger.ownerDocument.activeElement !== trigger.ownerDocument.body) return;
+            event.preventDefault();
+            trigger.focus({ preventScroll: true });
+          }}
+        >
+          <form onSubmit={(event) => { event.preventDefault(); submitRename(); }}>
+            <Input
+              ref={renameInputRef}
+              aria-label="Name"
+              data-heir-thin-control=""
+              value={rename?.name ?? ""}
+              onChange={(event) => setRename(rename && { ...rename, name: event.target.value })}
+              className="rounded-md"
+            />
+          </form>
+        </FilesCard>
+        <FilesCard screen={privateFile ? "withheld" : "reviewed"} open={detailsOpen} thinReadOnlyLayer={thinDetails}
+          readOnlyScreen={thinDetails === undefined ? undefined : { label: "File details", ref: detailsRef }}
+          onOpenChange={(open) => { if (!open) closeDetails(); }} title={name}>
+          <dl aria-label="File details" data-screen-withheld="" className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2.5 text-base">
+            <dt className="text-muted-foreground">Type</dt><dd className="wrap-anywhere">{kind}</dd>
+            {bytes !== undefined && <><dt className="text-muted-foreground">Size</dt><dd className="wrap-anywhere">{bytes >= 1024 ? `${sized(bytes)} (${bytes.toLocaleString()} bytes)` : sized(bytes)}</dd></>}
+            {modified !== undefined && <><dt className="text-muted-foreground">Modified</dt><dd className="wrap-anywhere"><time dateTime={modified.toISOString()}>{fully.format(modified)}</time></dd></>}
+            {location !== undefined && <><dt className="text-muted-foreground">Location</dt><dd className="wrap-anywhere">{location}</dd></>}
+          </dl>
+          <div className="mt-4.5 flex justify-end"><button ref={bindDetailsClose} type="button" aria-label="Close details"
+            data-heir-thin-control={thinDetails === undefined ? undefined : "files-preview"} data-screen-press-receipt={thinDetails === undefined ? undefined : ""}
+            className={filesCardCancel} onClick={(event) => {
+              const button = event.currentTarget;
+              reportScreenPress(button, Promise.resolve(readDetailsClose(button) ?? false));
+              closeDetails();
+            }}>Close</button></div>
+        </FilesCard>
+    </section>
+  );
+});
+
+/**
+ * A text file as v119's live preview drew it (selection-adapter.ts:272-283, template.html:3259-3270 at 45f6bed30): white
+ * paper cards of eight numbered lines, each headed with the file's name and, after the first, "(continued)".
+ */
+const TextCards = memo(function TextCards({ name, text }: { readonly name: string; readonly text: string }) {
+  const lines = text.split("\n").map((words, index) => ({ number: index + 1, words }));
+  const cards = Array.from({ length: Math.ceil(lines.length / linesPerCard) }, (_, card) => lines.slice(card * linesPerCard, (card + 1) * linesPerCard));
+  return cards.map((rows) => (
+    <div key={rows[0]?.number} data-screen-withheld=""
+      // eslint-disable-next-line better-tailwindcss/no-unknown-classes -- design.md, "Dark": v119's paper stays white with dark text in either app theme
+      className="light mt-5 aspect-[0.77] rounded-frame bg-background px-6.5 py-7.5 text-foreground shadow-md ring-1 ring-border [contain-intrinsic-size:auto_32rem] [content-visibility:auto]">
+      <p className="mb-4.5 font-display text-quote font-normal">{rows[0]?.number === 1 ? name : `${name} (continued)`}</p>
+      <ol className="mb-4">
+        {rows.map(({ number, words }) => (
+          <li key={number} className="flex gap-2.5 border-b py-1.5 text-badge">
+            <span className="w-21 shrink-0 text-muted-foreground">{number}</span>
+            <span className="min-w-0 font-medium wrap-anywhere">{words}</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  ));
+});
+
+/**
+ * Recent: the files opened lately, newest first, each opened again when the phone still lets Heir read it, and
+ * otherwise named as one to select again.
+ * @model spec/app/files/recent.md
+ */
+export function RecentFiles({ runtime }: Pick<PreviewProps, "runtime">) {
+  const { state, can, send } = useRecent(runtime);
+  if (!state || state.rows.length === 0) return null;
+  return (
+    <div role="group" aria-labelledby="files-recent">
+      <h2 id="files-recent" className="mx-2 mt-3.5 mb-1 text-meta font-semibold text-muted-foreground">Recent</h2>
+      {state.rows.map((row) => {
+        const reopen = { type: "reopen", row } as const;
+        const remembered = row.origin === "Picked" ? runtime.runSync(Effect.flatMap(Opened, (opened) => opened.nameAt(row.key))) : undefined;
+        const name = nameOf(runtime, row.grant) ?? remembered ?? Option.getOrElse(runtime.runSync(Effect.flatMap(Handles, (handles) => handles.label(row.key))), () => "A file to select again");
+        const reselect = { type: "openPicker", replacing: row.key } as const;
+        const action = row.grant === 0 ? reselect : reopen;
+        return <FilesRow key={`${row.origin} ${row.key}`} size="place" name={name} aria-label={row.grant === 0 ? `Select again: ${name}` : name} icon={<FileText />} detail={row.grant === 0 ? "Select again" : undefined} disabled={!can(action, "Owner")} onClick={() => void send(action, From.owner)} />;
+      })}
+    </div>
+  );
+}

@@ -1,0 +1,188 @@
+// spec/app/shell/index.md, "Story: Move between Home and the apps"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import * as Shell from "../../gen/app__shell.effect.vibe"
+import * as Layers from "../../gen/app__shell__layers.effect.vibe"
+import { AgentNoticeTaps, Device, type NoticeLink, type NoticeLinkFor } from "../platform/index.vibe"
+import { contained, following, reacting } from "../runtime/index.vibe"
+
+/** The screens that take Back before the shell does: a screen with a step of its own, such as a thread over its list. */
+export service Backs {
+  register(place: string, took: boolean!!): void!!
+  take(place: string): boolean!!
+}
+
+const backs = Layer.sync(Backs, () => {
+  const held = new Map<string, boolean!!>()
+  return {
+    register: (place: string, took: boolean!!) => sync(() => { held.set(place, took) }),
+    take: (place: string) => held.get(place) ?? succeed(false),
+  }
+})
+
+/** While the screen at `place` shows, `took` is asked for each Back. */
+export effect function taking(place: string, took: () => Promise<boolean>): void!!Backs {
+  try (try Backs).register(place, Effect.orElseSucceed(tryPromise(took), () => false))
+}
+
+module previous {
+  /** Older shell state with the navigation fields initialized, still untrusted. @throws {never} */
+  export function withTextAsk(raw: string, needsDrawer: boolean, needsRoute: boolean, needsSpokenRoute: boolean): unknown {
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? { ...parsed, ...(needsDrawer ? { drawer: false } : {}), ...(needsRoute ? { route: 0 } : {}), ...(needsSpokenRoute ? { spokenRoute: 0 } : {}), textAsk: { tag: "NoTextAsk" }, textAskThrough: 0, front: { tag: "HomeFront" } }
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+}
+import { withTextAsk } from previous
+
+// spec/app/shell/index.md, "When Heir opens again the trail is kept, and Ask Heir is closed"
+function stored(key: string, start?: Shell.Shell) {
+  return Layer.unwrap(effect {
+    const store = try KeyValueStore.KeyValueStore
+    const current = store.get(key) catch () => undefined
+    if (current !== undefined) return Shell.stored(key, start)
+    const withFront = store.get("heir/app/shell/index@5") catch () => undefined
+    const withSpokenRoute = withFront ?? (store.get("heir/app/shell/index@4") catch () => undefined)
+    const withRoute = withSpokenRoute ?? (store.get("heir/app/shell/index@3") catch () => undefined)
+    const withDrawer = withRoute ?? (store.get("heir/app/shell/index@2") catch () => undefined)
+    const raw = withDrawer ?? (store.get("heir/app/shell/index@1") catch () => undefined)
+    const recovered = raw === undefined ? undefined : (Shell.decodeState(withTextAsk(raw, withDrawer === undefined, withRoute === undefined, withSpokenRoute === undefined)) catch () => undefined)
+    return Shell.stored(key, recovered ?? start)
+  })
+}
+
+const kept = reacting({ ...Shell, stored }, { keep: 6, open: [{ type: "reopen" }] })
+
+// spec/app/shell/layers.md, "Story: Keep a sheet or a dialog above the phone"
+const layered = reacting(Layers, {})
+
+// spec/app/shell/index.md, "Back closes one layer: Ask Heir by a step, then the app on top"; spec/app/shell/layers.md, "Back goes first to the layer on top; with no layer, a held phone takes Back and Home and closes nothing; then a screen with a step of its own takes Back; otherwise the shell takes them"
+/**
+ * Back, from the phone as from the header: the layer on top first, which its area may take as a step of its own;
+ * nothing while the phone is held; then the screen showing may take a step of its own, Home's Add to Home and
+ * editing included, under Ask Arthur at rest; then Ask Arthur by a step and the app on top.
+ */
+export effect function back(): void!!(Shell.Machine | Layers.Machine | Backs | Device) {
+  const shell = try Shell.Machine
+  const layers = try Layers.Machine
+  const screens = try Backs
+  const over = try layers.get()
+  const taker = Layers.backTaker(over)
+  if (taker === "ByLayer") {
+    const id = Layers.top(over).id
+    if (!(try screens.take(`layer:${id}`))) {
+      try contained(layers.send({ type: "back" }, (current) => Layers.top(current).id === id), "back")
+    }
+    return
+  }
+  if (taker === "ByHold" || (try screens.take("startup/sign-in"))) return
+  if (try screens.take("ui-layer")) return
+  const state = try shell.get()
+  const view = state.trail.at(-1)
+  if (try screens.take("assistant")) return
+  if (state.textAsk.tag === "TextAskVisit") {
+    const device = try Device
+    const ticket = state.textAsk.ticket
+    if (!(try device.showing()) || !Shell.canCloseTextAsk(state, ticket) || !(try contained(shell.send({ type: "closeTextAsk", ticket }), "close text Ask Arthur"))) return
+    const closed = try device.closeTextAsk(ticket)
+    try contained(shell.send({ type: "textAskClosed", ticket, closed }), "return from text Ask Arthur")
+    return
+  }
+  if (state.assistant === "Bar" && (try screens.take(view === undefined ? "home" : `view:${view}`))) return
+  if (view !== undefined && Shell.layers(state) === 1 && (try screens.take(`standalone:${view}`))) return
+  try contained(shell.send({ type: "goBack" }), "back")
+}
+
+// spec/app/shell/index.md, "Home leaves every app and the drawer at once, and keeps Ask Heir's sheet or typing over Home"; spec/app/shell/layers.md, "Home closes every layer, unless the phone is held"
+/** Home, from the phone: nothing while the phone is held; otherwise every layer closes and the shell goes Home. */
+export effect function home(): void!!(Shell.Machine | Layers.Machine | Backs) {
+  const layers = try Layers.Machine
+  const over = try layers.get()
+  if (Layers.homeTaker(over) === "ByHold") return
+  if (Layers.canHome(over)) try contained(layers.send({ type: "home" }), "home")
+  try (try Backs).take("home/finished")
+  try contained((try Shell.Machine).send({ type: "goHome" }), "home")
+}
+
+// spec/app/platform/index.md, "A tap opens what its notice is about only when the phone showed that notice for the account signed in now"; spec/app/shell/index.md, "Opening an app shows it on top, with Ask Heir where it was unless the full screen would hide the app"
+/** Open the newest tap for this app when the shell can show it. */
+export effect function followAgentNotices<App extends Exclude<NoticeLink["app"], "Ask">>(
+  app: App,
+  open: (link: NoticeLinkFor<App>) => void!!,
+): void!!(Shell.Machine | AgentNoticeTaps) {
+  const taps = try AgentNoticeTaps
+  const shell = try Shell.Machine
+  const ready = (state: Shell.Shell) => state.textAsk.tag === "NoTextAsk" && (Shell.canOpenView(state, app) || Shell.showing(state, app))
+  const available = Stream.filter(Stream.changes(Stream.map(shell.changes, ready)), (shows) => shows)
+  const admit = effect {
+    const before = try shell.get()
+    if (!ready(before)) return false
+    if (Shell.canOpenView(before, app)) shell.send({ type: "openView", view: app }) catch () => undefined
+    const shown = try shell.get()
+    return shown.textAsk.tag === "NoTextAsk" && Shell.showing(shown, app)
+  }
+  try Stream.runForEach(Stream.merge(taps.changed, Stream.as(available, undefined)), effect () => {
+    const tap = try taps.pending(app)
+    if (tap !== undefined && (try tap.takeIf(admit))) try open(tap.link)
+  })
+}
+
+// spec/app/shell/index.md, "The phone says what it admits, and an app it no longer admits leaves the trail"
+effect function admitted(): void!!(Shell.Machine | Device) {
+  const facts = try (try Device).capabilities()
+  try contained((try Shell.Machine).send({ type: "admit", image: facts.image, contacts: facts.contacts }), "admitting")
+}
+
+/** What the phone admits, read at start and each time Heir comes back to the front, and the buttons it hands over. */
+const told = Layer.effectDiscard(effect {
+  const device = try Device
+  const shell = try Shell.Machine
+  const layers = try Layers.Machine
+  const pressed = try Backs
+  const provided = <A>(work: A!!(Shell.Machine | Layers.Machine | Backs | Device)) =>
+    Effect.provideService(Effect.provideService(Effect.provideService(Effect.provideService(work, Shell.Machine, shell), Layers.Machine, layers), Backs, pressed), Device, device)
+  try provided(admitted())
+  try fork.scoped Stream.runForEach(Stream.filter(device.visible, (shown) => shown), () => provided(admitted()))
+  const uncovered = Stream.filter(Stream.changes(Stream.map(layers.changes, (state) => !Layers.assistantInert(state))), (open) => open)
+  const ready = Stream.filter(Stream.changes(Stream.map(shell.changes, (state) => state.image && state.textAsk.tag === "NoTextAsk")), (ready) => ready)
+  const fromAndroid = Stream.merge(device.textAskVisits, Stream.merge(uncovered, ready))
+  try fork.scoped Stream.runForEach(fromAndroid, () => provided(effect {
+    const before = try shell.get()
+    if (!before.image || before.textAsk.tag !== "NoTextAsk" || !(try device.showing()) || Layers.assistantInert(try layers.get())) return
+    const ticket = try device.textAsk()
+    const state = try shell.get()
+    if (Shell.canOpenTextAsk(state, ticket) && (try device.showing()) && !Layers.assistantInert(try layers.get())) {
+      try contained(shell.send({ type: "openTextAsk", ticket }), "open text Ask Arthur")
+    }
+  }))
+  try fork.scoped Stream.runForEach(device.buttons, (button) => contained(provided(button === "back" ? back() : home()), `the ${button} button`))
+})
+
+// spec/app/shell/layers.md, "A screen says when it has a step of its own to take Back, and when it has none left; its page stays usable"
+/** Tell the layers whether the screen at `place` has a step of its own, each time `fact` reads it from the machine `source` names. */
+export function stepping<IA, A>(place: string, source: Context.Key<IA, { readonly changes: Stream.Stream<A> }>, fact: (a: A) => boolean) {
+  return following(source, fact, Layers.Machine, (has) => ({ type: has ? "offerStep" : "withdrawStep", place } as const))
+}
+
+/** Open a layer in the shell's layer stack if not already listed. */
+export effect function openLayer(id: string, kind: Layers.Kind, covers: boolean): void!!Layers.Machine {
+  const layers = try Layers.Machine
+  const state = try layers.get()
+  if (Layers.listed(state, id)) return
+  try contained(layers.send({ type: "openLayer", id, kind, covers }), `opening ${id}`)
+}
+
+/** Close a layer in the shell's layer stack if currently listed. */
+export effect function closeLayer(id: string): void!!Layers.Machine {
+  const layers = try Layers.Machine
+  const state = try layers.get()
+  if (!Layers.listed(state, id)) return
+  try contained(layers.send({ type: "closeLayer", id }), `closing ${id}`)
+}
+
+/** The shell, kept across restarts, with the layers over it, told what the phone admits and which buttons it hands over. */
+export const shell = Layer.provideMerge(told, Layer.mergeAll(kept, layered, backs))

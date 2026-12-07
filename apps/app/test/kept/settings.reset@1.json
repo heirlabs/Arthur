@@ -1,0 +1,115 @@
+{
+  "key": "heir/app/settings/reset@1",
+  "spec": "spec/app/settings/reset.md",
+  "shape": "20d8441b8ca4442f",
+  "sealed": {
+    "shape": "20d8441b8ca4442f",
+    "state": "8c1c5960b00e263c"
+  },
+  "state": {
+    "review": {
+      "read": {
+        "status": "Idle",
+        "ticket": 0
+      },
+      "due": 0
+    },
+    "said": "Quiet"
+  },
+  "earlier": [
+    {
+      "from": "8e28feb686",
+      "until": "c2bc8c0dde",
+      "state": {
+        "review": {
+          "read": {
+            "status": "Idle",
+            "ticket": 0
+          },
+          "due": 0
+        },
+        "recording": {
+          "status": "Idle",
+          "ticket": 0
+        },
+        "pending": false,
+        "mayBeRecorded": false,
+        "tries": 0,
+        "made": 0,
+        "launchTry": false,
+        "stopping": {
+          "read": {
+            "status": "Idle",
+            "ticket": 0
+          },
+          "due": 0
+        },
+        "revoking": {
+          "read": {
+            "status": "Idle",
+            "ticket": 0
+          },
+          "due": 0
+        },
+        "revokedIn": 0,
+        "clear": {
+          "id": 0,
+          "outcome": "Planned"
+        },
+        "clearDue": 0,
+        "checking": {
+          "status": "Idle",
+          "ticket": 0
+        },
+        "said": "Quiet"
+      }
+    },
+    {
+      "from": "8e28feb686",
+      "until": "c2bc8c0dde",
+      "state": {
+        "review": {
+          "read": {
+            "status": "Idle",
+            "ticket": 0
+          },
+          "due": 0
+        },
+        "recording": {
+          "status": "Idle",
+          "ticket": 0
+        },
+        "pending": false,
+        "mayBeRecorded": false,
+        "tries": 0,
+        "made": 0,
+        "launchTry": false,
+        "stopping": {
+          "read": {
+            "status": "Idle",
+            "ticket": 0
+          },
+          "due": 0
+        },
+        "revoking": {
+          "read": {
+            "status": "Idle",
+            "ticket": 0
+          },
+          "due": 0
+        },
+        "revokedIn": 0,
+        "clear": {
+          "id": 0,
+          "outcome": "Planned"
+        },
+        "clearDue": 0,
+        "checking": {
+          "status": "Idle",
+          "ticket": 0
+        },
+        "said": "NotErased"
+      }
+    }
+  ]
+}

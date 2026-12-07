@@ -1,0 +1,643 @@
+// @vitest-environment happy-dom
+import { Effect } from "effect";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { Machine as Library } from "../gen/app__photos.effect.vibe";
+import { Machine as Viewer } from "../gen/app__photos__viewer.effect.vibe";
+import { Machine as Trash } from "../gen/app__photos__trash.effect.vibe";
+import { Machine as Messages } from "../gen/app__messages.effect.vibe";
+import { Machine as Adding } from "../gen/app__inbox__adding.effect.vibe";
+import inbox from "../src/inbox/index.tsx";
+import { Incoming } from "../src/inbox/adding.vibe";
+import { Machine as MessageComposer } from "../gen/app__messages__composer.effect.vibe";
+import { Machine as Conversation } from "../gen/app__assistant.effect.vibe";
+import { Machine as Shell } from "../gen/app__shell.effect.vibe";
+import assistant from "../src/assistant/index.tsx";
+import { Drafts as MessageDrafts } from "../src/messages/composer.vibe";
+import { Catalog } from "../src/photos/catalog.vibe";
+import photosArea from "../src/photos/index.tsx";
+import { photoAction as agentAsks } from "../src/photos/agent.vibe";
+import { seeScreen } from "../src/assistant/screen-dom.ts";
+import { headingOf } from "../src/runtime/dateHeading.ts";
+import * as From from "../src/runtime/senders.auth.vibe";
+import { button, closeAll, drawn, fill, hardware, later, only, open, openOver, press, readInboxFirst, underAct, until } from "./heir.tsx";
+import { scene } from "./fakes/scene.ts";
+import { alsoPending, textReview } from "./fakes/text-review.ts";
+import type { FixturePicture, PhotosScene } from "./fakes/photos.ts";
+import { fakeWorld } from "./fakes/world.vibe";
+
+underAct();
+afterEach(closeAll);
+
+const photoAction = async (label: string, menuLabel = "Photo actions") => {
+  await drawn(() => {
+    const menu = button(menuLabel);
+    if (!menu) throw new Error(`No ${menuLabel} menu`);
+    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  });
+  await drawn(() => {
+    const item = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((option) => option.textContent === label);
+    if (!item) throw new Error(`No ${label} photo action`);
+    item.click();
+  });
+};
+
+type Phone = ReturnType<typeof scene>;
+
+/** Heir on a phone that allows Photos every image, with `ready` done to its world first, and Photos open on the library: all three of its items listed when `whole`. */
+async function photosOpen(ready: (world: Phone) => void, whole = false) {
+  const world = { ...scene(), phone: true };
+  world.photos.access = { scope: "full", images: "full", videos: "denied" };
+  ready(world);
+  const { heir } = await open(world, only("home", "view:Photos", "notice"));
+  await press("Photos");
+  const runtime = photosArea.runtime(heir);
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded");
+  if (whole) {
+    await press("Show more");
+    await until(heir, runtime, Library, (state) => state.library.status === "Loaded" && state.rows.length === 3);
+  }
+  return { world, heir, runtime };
+}
+
+/** The phone carrying out `operation` on each item still at the revision asked and `changes` takes, as `status`, and answering any other as stale. */
+function answering(world: Phone, operation: string, status: "favorited" | "restored", changes: (item: PhotosScene["rows"][number]) => boolean) {
+  world.photos.changeMany = ({ operation: asked, items }) => {
+    const outcomes = items.map(({ id, revision }) => {
+      const item = world.photos.rows.find((row) => row.id === id && (row.mutationRevision ?? row.revision) === revision);
+      if (item === undefined || asked !== operation || !changes(item)) return { id, status: "stale" as const };
+      item.mutationRevision = `${operation}-${id}`;
+      return { id, status, item };
+    });
+    return Promise.resolve({ status: outcomes.every((outcome) => outcome.status === status) ? "complete" : "partial", outcomes });
+  };
+}
+
+it("Allow Photos and browse the library (spec/app/photos/index.md, \"Story: Give Photos access\"; spec/app/photos/index.md, \"Story: Browse the library\"; spec/app/photos/index.md, \"Story: Select photos\"; spec/app/photos/viewer.md, \"Story: Look at a photo or video\"; spec/app/photos/viewer.md, \"Story: Edit a photo or trim a video\")", async () => {
+  const world = { ...scene(), phone: true, now: 1795400000000 + 86_400_000 + 240_000 };
+  const { heir } = await open(world, only("home", "view:Photos", "notice"));
+  await press("Photos");
+  const runtime = photosArea.runtime(heir);
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded" && state.rows.length === 1);
+  expect([Boolean(button("Camera.jpg")), Boolean(button("Park.jpg"))]).toEqual([true, false]);
+
+  await press("Allow access");
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded" && state.access.grant === "Granted");
+  await press("Show more");
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded" && state.rows.length === 3);
+  // spec/app/photos/index.md, "The owner, or the agent, narrows the Library to favourites, videos, or a search, without changing it": Android shows the Library when its host has no Photo Graph.
+  expect(await runtime.runPromise(agentAsks({ type: "photos_filter" }))).toEqual({ kind: "photos_filter", shown: 3, more: false });
+  // spec/app/photos/index.md, "Story: Browse the library": the Library is headed by day as v121 headed it, counted back from Heir's time
+  expect([...document.querySelectorAll("[data-heir-app-scroll=photos] section h2")].map((heading) => heading.textContent)).toEqual(["Yesterday"]);
+  // spec/app/photos/index.md, "Story: Browse the library": each heading with the number of items under it beside it, as v119's live camera adapter drew it
+  expect([...document.querySelectorAll("[data-heir-app-scroll=photos] section header")].map((header) => [header.querySelector("h2")?.textContent, header.querySelector("span")?.textContent]))
+    .toEqual([["Yesterday", "3"]]);
+  // spec/app/photos/index.md, "Story: Browse the library": v119's live camera adapter drew images.svg on the Library tab and folder.svg on Albums
+  expect([...document.querySelectorAll('[aria-label="Photos sections"] button')].map((tab) => [tab.textContent, tab.querySelector("svg")?.classList.contains("lucide-images"), tab.querySelector("svg")?.classList.contains("lucide-folder")]))
+    .toEqual([["Library", true, false], ["Albums", false, true]]);
+  const localNoon = new Date(2026, 10, 24, 12).getTime();
+  const captureDaysBack = (days: number) => new Date(2026, 10, 24 - days, 9).getTime();
+  expect([0, 1, 3, 29, 30].map((days) => headingOf(captureDaysBack(days), localNoon))).toEqual(["Today", "Yesterday", "Sat, Nov 21", "Mon, Oct 26", "October 2026"]);
+  expect(headingOf(new Date(2026, 11, 28, 9).getTime(), new Date(2027, 0, 10, 12).getTime())).toBe("Mon, Dec 28, 2026");
+  expect(headingOf(new Date(2025, 9, 20, 9).getTime(), localNoon)).toBe("October 2025");
+  expect(headingOf(new Date(2026, 9, 15, 9).getTime(), localNoon, true)).toBe("Thu, Oct 15, 2026");
+
+  await photoAction("Select", "Photos tools");
+  await press("Select all");
+  await until(heir, runtime, Library, (state) => state.selecting && state.selected.length === 3);
+  await press("Deselect all");
+  await until(heir, runtime, Library, (state) => state.selecting && state.selected.length === 0);
+  await drawn(() => expect(button("Delete")?.disabled).toBe(true));
+  await press("Cancel selection");
+
+  await press("Park.jpg");
+  await until(heir, runtime, Viewer, (state) => state.read.status === "Loaded");
+  await press("Next photo");
+  await until(heir, runtime, Viewer, (state) => state.read.status === "Loaded" && state.read.ticket === 2);
+  expect(world.photos.readCount).toBe(2);
+
+  await press("Edit photo");
+  await until(heir, runtime, Viewer, (state) => state.editing && state.preview.showing);
+  await press("Noir");
+  await until(heir, runtime, Viewer, (state) => state.edit.look === "Noir" && state.preview.showing);
+  await press("Save copy");
+  await until(heir, runtime, Viewer, (state) => state.save.outcome === "Confirmed");
+  expect([world.photos.saves, world.photos.rows.some((item) => item.name === "Camera.jpg")]).toEqual([["noir"], true]);
+
+  await drawn(() => {
+    world.photos.access = { scope: "denied", images: "denied", videos: "denied" };
+    world.photos.changed();
+  });
+  await until(heir, runtime, Library, (state) => state.access.grant === "Denied" && state.library.status === "Loaded" && state.rows.length === 2);
+  await until(heir, runtime, Viewer, (state) => state.open === 0);
+  expect([Boolean(button("Camera.jpg")), Boolean(button("Park.jpg")), world.photos.promptCount]).toEqual([true, false, 1]);
+  await hardware("back");
+  await until(heir, runtime, Library, (state) => !state.visible);
+  // spec/app/photos/index.md, "The owner, or the agent, narrows the Library to favourites, videos, or a search, without changing it": with access granted again and asked from Home for the newest photo, Photos comes in front on its Library and opens the first item its grid lists
+  world.photos.access = { scope: "full", images: "full", videos: "full" };
+  expect(await runtime.runPromise(agentAsks({ type: "photos_open", newest: true, kind: "image" }))).toEqual({ kind: "photos_open", opened: true });
+  const [library, viewer] = await Promise.all([runtime.runPromise(Effect.flatMap(Library, (machine) => machine.get())), runtime.runPromise(Effect.flatMap(Viewer, (machine) => machine.get()))]);
+  expect([library.visible, library.tab, viewer.open === library.rows[0], viewer.read.status]).toEqual([true, "Library", true, "Loaded"]);
+});
+
+it('Make an album beside the phone\'s own albums (spec/app/photos/albums.md, "Story: Keep albums")', async () => {
+  const { heir, runtime } = await photosOpen((world) => {
+    world.photos.albums.push(...Array.from({ length: 23 }, (_, at) => ({ id: `album-${at + 1}`, name: `Trip ${at + 1}`, revision: "1", count: 0, memberIds: [] })));
+  });
+  await press("Albums");
+  // spec/app/photos/index.md, "The albums the owner made are among the albums listed"
+  await until(heir, runtime, Library, (state) => state.tab === "Albums" && state.library.status === "Loaded" && state.made.length === 23 && state.albums.length > 23);
+  // spec/app/photos/albums.md, "Each change comes from its own dialog, or from the agent's album the owner confirmed: a new album or a new name has 1 to 80 characters, a new album is made only while fewer than 24 are kept, Delete and Rename change the album named, and Add and Remove carry photos"
+  await photoAction("New album", "Photos tools");
+  await fill("Album name", "Trip 1");
+  await press("Save");
+  // spec/app/photos/albums.md, "An album change ends as the phone answers it; a refused one leaves its dialog open as it was, and any other closes it": the phone refuses a name it has, and the dialog says nothing changed
+  await until(heir, runtime, Library, (state) => state.shelf.write.outcome === "Refused" && state.shelf.dialog === "NewAlbum");
+  await drawn(() => expect(document.body.textContent).toContain("Couldn’t change the album. Nothing was changed."));
+  await fill("Album name", "Summer");
+  await press("Save");
+  await until(heir, runtime, Library, (state) => state.shelf.write.outcome === "Confirmed" && state.shelf.dialog === "NoDialog" && state.library.status === "Loaded" && state.made.length === 24);
+  expect(document.body.textContent).not.toContain("Couldn’t change the album");
+  await photoAction("New album", "Photos tools");
+  await fill("Album name", "Autumn");
+  await drawn(() => expect(button("Save")?.disabled).toBe(true));
+});
+
+it('Favourite photos at once and hear of the one that changed since (spec/app/photos/changes.md, "Story: Change many photos at once")', async () => {
+  const { heir, runtime } = await photosOpen((world) => {
+    const [changedSince] = world.photos.rows;
+    answering(world, "favorite", "favorited", (item) => {
+      if (item === changedSince) return false;
+      item.favorite = true;
+      return true;
+    });
+  }, true);
+  await photoAction("Select", "Photos tools");
+  await press("Select all");
+  await press("Favorite");
+  // spec/app/photos/changes.md, "A request ends as the phone answers it, item by item": the owner is told of the item left as it was
+  await until(heir, runtime, Library, (state) => !state.selecting && state.job.done.length === 2 && state.job.stale.length === 1);
+  await drawn(() => expect(document.body.textContent).toContain("1 not changed: it changed since you chose it."));
+});
+
+it('Recover a photo, let a deletion expire, then delete forever (spec/app/photos/trash.md, "Story: See what I deleted"; spec/app/photos/trash.md, "Story: Recover photos"; spec/app/photos/trash.md, "Story: Delete photos forever")', async () => {
+  const { world, heir, runtime } = await photosOpen((world) => {
+    for (const item of world.photos.rows) item.trashed = item.name !== "Camera.jpg";
+    answering(world, "restore", "restored", (item) => {
+      item.trashed = false;
+      return true;
+    });
+  });
+  await press("Albums");
+  // spec/app/photos/trash.md, "Opening Recently deleted reads it, only while Photos has access and never from the lock screen; closing it keeps nothing on screen"
+  await press("Recently deleted");
+  await until(heir, runtime, Trash, (bin) => bin.open && bin.read.status === "Loaded" && bin.rows.length === 2);
+
+  // spec/app/photos/trash.md, "Recovering starts a run of exactly the selection, at the revision listed, while nothing else is changing and the list is the phone's last answer"
+  await photoAction("Select", "Photos tools");
+  await press("Park.jpg");
+  await press("Recover");
+  // spec/app/photos/trash.md, "The phone sends the recovery's requests one at a time; when the run is over Recently deleted is read again"
+  await until(heir, runtime, Trash, (bin) => bin.job.done.length === 1 && bin.read.status === "Loaded" && bin.rows.length === 1);
+  expect(world.photos.rows.filter((item) => item.trashed === true).map((item) => item.name)).toEqual(["Original.jpg"]);
+
+  const deletingAll = async () => {
+    await photoAction("Select", "Photos tools");
+    await press("Select all");
+    await press("Delete");
+    await until(heir, runtime, Trash, (bin) => bin.confirm.showing && bin.prepared.length === 1);
+  };
+  // spec/app/photos/trash.md, "Once prepared, \"Delete photos forever\" shows the owner what will go"
+  await deletingAll();
+  await drawn(() => expect(document.body.textContent).toContain("1 item"));
+  // spec/app/photos/trash.md, "A confirmation not given in time expires, and says to review the trash again": the phone's prepared deletion is cancelled with it
+  await later(heir, 5 * 60_000 + 1);
+  await until(heir, runtime, Trash, (bin) => bin.expired && bin.prepared.length === 0 && !bin.confirm.showing);
+  await drawn(() => expect([document.body.textContent?.includes("Confirmation expired"), world.photos.preparedTrash.size]).toEqual([true, 0]));
+
+  // spec/app/photos/trash.md, "The deletion is carried out once, only when the owner confirms it while nothing changed since it was shown"
+  await deletingAll();
+  await press("Delete forever");
+  await until(heir, runtime, Trash, (bin) => bin.forever.outcome === "Confirmed" && bin.read.status === "Loaded" && bin.rows.length === 0);
+  expect([world.photos.rows.map((item) => item.name), world.photos.preparedTrash.size]).toEqual([["Park.jpg", "Camera.jpg"], 0]);
+  await drawn(() => expect(document.body.textContent).toContain("Trash empty"));
+});
+
+it('Let Heir read my favourites, then favourite the photo it proposed once I confirm (spec/app/photos/agent.md, "Story: Let Heir read my library"; spec/app/photos/agent.md, "Story: Let Heir change my photos")', async () => {
+  const { world, heir, runtime } = await photosOpen((world) => {
+    const [park] = world.photos.rows;
+    if (park !== undefined) park.favorite = true;
+    answering(world, "favorite", "favorited", (item) => {
+      item.favorite = true;
+      return true;
+    });
+  }, true);
+  const [park, , original] = world.photos.rows;
+  if (park === undefined || original === undefined) throw new Error("The scene has no Park.jpg or Original.jpg");
+
+  // spec/app/photos/agent.md, "The agent asks for a search by kind, favourites, dates or the Camera and Screenshots albums, or for one item, reading only identities, revisions, kinds, dates and sizes in pixels, never from the lock screen or without access": the favourite is read without its favourite flag
+  const found = await runtime.runPromise(agentAsks({ type: "photo_library_search", favorites: true, limit: 5 }));
+  expect(found).toEqual({ kind: "photo_library_search", scope: "full", items: [{ id: park.id, revision: park.revision, kind: "image", takenAt: park.date, width: 1, height: 1 }], more: false });
+
+  // spec/app/photos/agent.md, "The agent proposes a favourite, an unfavourite, a move to Recently deleted, a share of at most a hundred, or a new album, of items the owner is looking at, while no change runs; a proposal from an older read opens no review"
+  const proposed = await runtime.runPromise(agentAsks({ type: "photo_library_review", action: "favorite", items: [{ id: original.id, revision: original.revision }] }));
+  expect(proposed).toEqual({ kind: "photo_library_review", status: "review_opened", action: "favorite", count: 1 });
+  await drawn(() => expect(document.body.textContent).toContain("Favorite photos?"));
+  expect(original.favorite).toBeUndefined();
+  // spec/app/photos/agent.md, "The owner confirms the request shown, once; a change goes to Photos only while the library is at the revision proposed, and otherwise is stale"
+  await press("Confirm");
+  await until(heir, runtime, Library, (state) => state.job.done.length === 1 && state.job.request.outcome === "Confirmed");
+  expect(original.favorite).toBe(true);
+});
+
+it('Use a photo in Messages from its still-open viewer (spec/app/photos/viewer.md, "Use in Messages offers the exact readable original of a permitted photo"; spec/app/messages/index.md, "A picture from Files is offered in a new recipient picker and can join only its chosen empty draft")', async () => {
+  const world = { ...scene(), phone: true, image: true };
+  world.photos.access = { scope: "full", images: "full", videos: "denied" };
+  const source = world.photos.rows[0];
+  if (!source) throw new Error("No fixture picture");
+  const dataBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=";
+  const binary = atob(dataBase64);
+  source.name = "Original fixture.png";
+  source.size = binary.length;
+  source.mutationRevision = source.revision;
+  const received: FixturePicture = { name: source.name, mimeType: "image/png", size: binary.length, dataBase64 };
+  const started = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<FixturePicture>();
+  world.photos.selectedPicture = () => { started.resolve(); return late.promise; };
+  const { heir } = await open(world, only("home", "view:Photos", "view:Messages", "notice"));
+  const runtime = photosArea.runtime(heir);
+  await press("Photos");
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded");
+  const openPicture = async () => {
+    await press(source.name);
+    await until(heir, runtime, Viewer, (state) => state.read.status === "Loaded");
+  };
+  await openPicture();
+  await photoAction("Use in Messages");
+  await started.promise;
+  await press("Back from photo");
+  await until(heir, runtime, Viewer, (state) => state.open === 0);
+  await openPicture();
+  await drawn(async () => { late.resolve(received); await late.promise; });
+  expect(heir.runtime.runSync(Messages.use((messages) => messages.get())).offeredPicture).toBe(0);
+
+  world.photos.selectedPicture = () => Promise.resolve(received);
+  await photoAction("Use in Messages");
+  await until(heir, heir.runtime, Messages, (state) => state.pane === "Picker" && state.offeredPicture > 0);
+  expect(document.querySelector("[aria-label='Picture for this message']")?.textContent).toContain(source.name);
+  await fill("To", "+15550123456");
+  await press("Text +15550123456");
+  await until(heir, heir.runtime, MessageComposer, (state) => state.pictures === 1);
+  const { thread } = heir.runtime.runSync(MessageComposer.use((composer) => composer.get()));
+  expect(heir.runtime.runSync(MessageDrafts.use((drafts) => drafts.pictures(thread)))).toEqual([
+    { name: source.name, wireName: "picture-1.png", contentType: "image/png", bytes: Uint8Array.from(binary, (byte) => byte.charCodeAt(0)) },
+  ]);
+  expect(world.telephony.sent).toEqual([]);
+});
+
+it('Offer the original photo for Inbox to review (spec/app/photos/viewer.md, "Story: Share what I am looking at"; spec/app/inbox/adding.md, "A file handed over from Files or Photos is shown to the owner before it joins the draft open, or starts a new message from the account given, and only where it fits")', async () => {
+  const world = { ...scene(), phone: true };
+  world.photos.access = { scope: "full", images: "full", videos: "denied" };
+  const source = world.photos.rows[0];
+  if (!source) throw new Error("No fixture photo");
+  const dataBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=";
+  source.name = "Owner original.png";
+  source.size = atob(dataBase64).length;
+  source.mutationRevision = source.revision;
+  world.photos.selectedPicture = () => Promise.resolve({ name: source.name, mimeType: "image/png", size: source.size, dataBase64 });
+  const { heir } = await open(world, only("home", "view:Photos", "view:Inbox", "notice"));
+  const letters = inbox.runtime(heir);
+  await readInboxFirst(heir, letters);
+  await press("Photos");
+  const runtime = photosArea.runtime(heir);
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded");
+  await press(source.name);
+  await until(heir, runtime, Viewer, (state) => state.read.status === "Loaded");
+  await photoAction("Email");
+  await until(heir, letters, Adding, (state) => state.thing !== 0);
+  expect(letters.runSync(Incoming.use((incoming) => Effect.sync(() => incoming.file())))).toEqual({
+    source: "Photos", attached: { name: source.name, mimeType: "image/png", size: source.size, data: dataBase64 },
+  });
+  expect([world.inbox.changes, world.inbox.attached, world.inbox.drafts.size]).toEqual([[], [], 0]);
+});
+
+it('Resume an already-sent photo edit from an older viewer record (spec/app/photos/viewer.md, "A restart forgets the viewer but keeps the save; a save still on its way is no longer trusted, and is looked up")', async () => {
+  const kept = "heir/app/photos/viewer@1";
+  const operationId = "heir-test-photo-edit";
+  localStorage.setItem(kept, JSON.stringify({
+    visible: true, secure: false, scope: [], open: 1, openedBy: "Owner", listed: true,
+    read: { status: "Loaded", ticket: 1 }, kind: "Still", duration: 0, revision: 1, favourite: false, gone: false,
+    zoom: 1, playing: false, position: 0, info: false, editing: true,
+    edit: { turns: 1, cropped: false, look: "Original", start: 0, end: 0 },
+    preview: { showing: false, revision: 2, shown: 2 }, unavailable: false, refusal: "NoRefusal", replace: false,
+    save: { id: 4, outcome: "Sent" }, attempts: 4, lookup: { status: "Idle", ticket: 0 }, found: false, restored: false,
+  }));
+  localStorage.setItem(kept + ".epoch", "earlier-viewer");
+  localStorage.setItem("heir/photos/edit/4", operationId);
+
+  const world = { ...scene(), phone: true };
+  const { heir } = await open(world, only("home", "view:Photos", "notice"));
+  await press("Photos");
+  await until(heir, photosArea.runtime(heir), Viewer, (state) => state.lookup.status === "Loaded" && state.found &&
+    state.attempts === 4 && state.open === 0 && state.origin === "LibraryItem");
+  expect(world.photos.editLookups).toEqual([operationId]);
+  expect(world.photos.saves).toEqual([]);
+  expect(localStorage.getItem(kept + ".epoch")).toBe("earlier-viewer");
+  expect(localStorage.getItem("heir/photos/edit/4")).toBe(operationId);
+  expect(localStorage.getItem(kept + ".unreadable")).toBeNull();
+});
+
+it('Keep Viewer open on Limited-to-Limited library updates and offer both Limited permission actions (spec/app/photos/index.md, "Story: Give Photos access"; spec/app/photos/viewer.md, "Story: Look at a photo or video")', async () => {
+  const world = { ...scene(), phone: true };
+  const { heir } = await open(world, only("home", "view:Photos", "notice"));
+  await press("Photos");
+  const runtime = photosArea.runtime(heir);
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded" && state.access.grant === "Denied");
+  await press("Allow access");
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded" && state.access.asked);
+  world.photos.access = { scope: "selected", images: "selected", videos: "denied" };
+  await drawn(() => {
+    world.photos.changed();
+  });
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded" && state.access.grant === "Limited");
+  expect([Boolean(button("Choose items or allow all")), Boolean(button("Allow all photos"))]).toEqual([true, true]);
+
+  await press("Park.jpg");
+  await until(heir, runtime, Viewer, (state) => state.read.status === "Loaded" && state.open > 0);
+  const opened = runtime.runSync(Viewer.use((viewer) => viewer.get())).open;
+  await drawn(() => {
+    world.photos.changed();
+  });
+  await until(heir, runtime, Library, (state) => state.access.grant === "Limited" && state.library.status === "Loaded");
+  expect(runtime.runSync(Viewer.use((viewer) => viewer.get())).open).toBe(opened);
+
+  const viewport = document.querySelector<HTMLElement>("[role=group][tabindex='0']");
+  expect(viewport).not.toBeNull();
+  if (viewport) {
+    viewport.setPointerCapture = () => { throw new DOMException("Not active", "InvalidStateError"); };
+    await drawn(() => {
+      viewport.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, pointerType: "touch", clientX: 50, clientY: 50 }));
+      viewport.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1, pointerType: "touch", clientX: 50, clientY: 50 }));
+    });
+  }
+  expect(runtime.runSync(Viewer.use((viewer) => viewer.get())).open).toBe(opened);
+});
+
+it('Stops playing when a video ends even if currentTime rounds slightly short of duration (spec/app/photos/viewer.md, "Story: Look at a photo or video")', async () => {
+  const world = { ...scene(), phone: true };
+  world.photos.access = { scope: "full", images: "full", videos: "full" };
+  world.photos.rows.unshift({
+    id: "m:external_primary:v:9", name: "Clip.mp4", owned: true, kind: "video",
+    image: "", width: 1280, height: 720, size: 10_000,
+    date: 1795400500000, revision: "rev-video-9", duration: 5, path: "https://localhost/_heir_video_/clip.mp4",
+  });
+  const { heir } = await open(world, only("home", "view:Photos", "notice"));
+  await press("Photos");
+  const runtime = photosArea.runtime(heir);
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded");
+  await press("Clip.mp4");
+  await until(heir, runtime, Viewer, (state) => state.read.status === "Loaded" && state.kind === "Clip" && state.duration === 50);
+  const clip = document.querySelector("video");
+  if (!clip) throw new Error("No video element");
+  expect(clip.getAttribute("poster")?.startsWith("data:image/png;base64,")).toBe(true);
+  clip.play = () => Promise.resolve();
+  clip.pause = () => {};
+  await press("Play video");
+  await until(heir, runtime, Viewer, (state) => state.playing);
+  await drawn(() => {
+    clip.currentTime = 4.92;
+    clip.dispatchEvent(new Event("ended"));
+  });
+  await until(heir, runtime, Viewer, (state) => !state.playing && state.position === 50);
+});
+
+it('Check a saved copy the earlier Heir left pending instead of forgetting it (spec/app/photos/index.md, "A saved copy the earlier Heir left pending is checked once instead of forgotten")', async () => {
+  const previous = "heir.photos.pending-copy.v1";
+  localStorage.setItem(previous, "not an operation id!");
+  const invalidWorld = { ...scene(), phone: true };
+  const invalid = await open(invalidWorld, only("home", "view:Photos", "notice"));
+  await press("Photos");
+  await until(invalid.heir, photosArea.runtime(invalid.heir), Library, (state) => state.library.status === "Loaded");
+  expect([invalidWorld.photos.editLookups, invalidWorld.photos.saves, localStorage.getItem(previous)]).toEqual([[], [], "not an operation id!"]);
+  await invalid.close();
+
+  localStorage.clear();
+  localStorage.setItem(previous, "heir-test-photo-edit");
+  const world = { ...scene(), phone: true };
+  const first = await open(world, only("home", "view:Photos", "notice"));
+  await press("Photos");
+  await until(first.heir, photosArea.runtime(first.heir), Library, (state) => state.library.status === "Loaded");
+  await vi.waitFor(() => expect([world.photos.editLookups, world.photos.saves, localStorage.getItem(previous)]).toEqual([["heir-test-photo-edit"], [], null]));
+});
+
+it('Shows and executes Ask Arthur review cards for selected-photo share and album creation, while the viewer\'s own Cancel edit closes its editor under Ask Arthur\'s sheet (spec/app/photos/agent.md, "Story: Let Heir read my library"; spec/app/photos/viewer.md, "Story: Edit a photo or trim a video")', async () => {
+  const world = { ...scene(), phone: true, image: true };
+  world.photos.access = { scope: "full", images: "full", videos: "full" };
+  const review = textReview(world.notes.owner, "photos-share-selected", { type: "photos_share", selected: true });
+  alsoPending(review, "photos-album-selected", { type: "photos_album_create", name: "Weekend", selected: true });
+  world.telephony.textReview = review;
+  const { heir } = await open(world, only("home", "assistant", "view:Photos", "notice"));
+  await press("Photos");
+  const runtime = photosArea.runtime(heir);
+  await until(heir, runtime, Library, (state) => state.library.status === "Loaded");
+  await press("Park.jpg");
+  await until(heir, runtime, Viewer, (state) => state.read.status === "Loaded" && state.open > 0);
+
+  const askRuntime = assistant.runtime(heir);
+  await until(heir, askRuntime, Conversation, (c) => c.ready);
+  await press("Open conversation");
+  await until(heir, heir.runtime, Shell, (s) => s.assistant === "Sheet");
+  await press("Edit photo");
+  await until(heir, runtime, Viewer, (state) => state.editing);
+  await press("Cancel edit");
+  await until(heir, runtime, Viewer, (state) => !state.editing && state.open > 0);
+  expect((await heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.get()))).assistant).toBe("Sheet");
+  world.ask.nextReplyChunks = ["Ready to share this photo."];
+  world.ask.nextActions = () => [
+    { action: "PROPOSE_DEVICE_ACTION", data: { proposalId: review.proposal.id, state: "pending", executed: false, approvalRequired: true, awaitingUserInput: true } },
+    { action: "PROPOSE_DEVICE_ACTION", data: { proposalId: "photos-album-selected", state: "pending", executed: false, approvalRequired: true, awaitingUserInput: true } },
+  ];
+  await fill("Message Arthur", "Share this photo");
+  await vi.waitFor(() => expect(button("Send")?.disabled).toBe(false));
+  await press("Send");
+  await until(heir, askRuntime, Conversation, (c) => c.turn.reply === "Complete");
+  await drawn(() => vi.waitFor(() => {
+    expect(document.body.textContent).toContain("Review photos to share");
+    expect(document.body.textContent).toContain("Review a new album");
+    expect(document.body.textContent).toContain("Weekend");
+  }));
+  await press("Approve");
+  await vi.waitFor(() => expect(review.receipts.length).toBe(1));
+  expect(review.receipts[0]).toMatchObject({
+    outcome: "applied",
+    operationId: "photos-share-selected",
+    result: { kind: "photos_share", status: "review_opened", count: 1, missing: 0 },
+  });
+});
+
+it('Show the Photos section requested from the Android assistant (spec/app/photos/index.md, "Switching between Library and Albums lists the new tab afresh and ends the selection")', async () => {
+  const world = { ...scene(), phone: true };
+  world.photos.access = { scope: "full", images: "full", videos: "full" };
+  world.photos.albums.push({ id: "family", name: "Family", revision: "1", count: 0, memberIds: [] });
+  const handoff = (photoTab: string, claimId: string, view = "Photos") =>
+    ({ uri: "heir://photos/", claimId, payload: JSON.stringify({ view, photoTab }) });
+  const phone = window as Window & { __heirPendingAppIntent?: ReturnType<typeof handoff> };
+  phone.__heirPendingAppIntent = handoff("albums", "first-albums");
+  onTestFinished(() => { delete phone.__heirPendingAppIntent; });
+
+  const { heir } = await openOver(fakeWorld(world), only("view:Photos", "notice"), { world, surface: { mode: "app", view: "Photos" } });
+  const runtime = photosArea.runtime(heir);
+  const show = (photoTab: string, claimId: string, view = "Photos") => drawn(() => {
+    const detail = handoff(photoTab, claimId, view);
+    phone.__heirPendingAppIntent = detail;
+    window.dispatchEvent(new CustomEvent("heir-intent", { detail }));
+  });
+  await until(heir, runtime, Library, (state) => state.tab === "Albums" && state.library.status === "Loaded");
+  expect(phone.__heirPendingAppIntent).toBeUndefined();
+  await show("photo-library", "");
+  await show("photo-library", "wrong-app", "Settings");
+  expect(runtime.runSync(Library.use((library) => library.get())).tab).toBe("Albums");
+  await press("Family");
+  await until(heir, runtime, Library, (state) => state.album !== 0 && state.library.status === "Loaded");
+  await show("albums", "return-to-albums");
+  await until(heir, runtime, Library, (state) => state.tab === "Albums" && state.album === 0 && state.library.status === "Loaded");
+  await show("photo-library", "return-to-library");
+  await until(heir, runtime, Library, (state) => state.tab === "Library" && state.library.status === "Loaded");
+  await drawn(() => expect(button("Park.jpg")).toBeDefined());
+  expect(phone.__heirPendingAppIntent).toBeUndefined();
+  expect(world.photos.promptCount).toBe(0);
+});
+
+it('Only reports an agent filter or selection for the foreground Photos grid (spec/app/photos/index.md, "The owner, or the agent, narrows the Library to favourites, videos, or a search, without changing it"; spec/app/photos/index.md, "The agent can select items the owner is looking at, while no change runs"; spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner\'s own tap and typing reach, and a consequential one only after its review")', async () => {
+  const host = globalThis as { Capacitor?: { __heirIOS?: boolean } };
+  const capacitor = host.Capacitor ??= {};
+  const previous = capacitor.__heirIOS;
+  capacitor.__heirIOS = true;
+  onTestFinished(() => {
+    if (previous === undefined) delete capacitor.__heirIOS;
+    else capacitor.__heirIOS = previous;
+  });
+  const world = { ...scene(), phone: true };
+  world.photos.access = { scope: "full", images: "full", videos: "full" };
+  const park = world.photos.rows.find(({ name }) => name === "Park.jpg");
+  if (park === undefined) throw new Error("The scene has no Park.jpg");
+  const { heir } = await openOver(fakeWorld(world, {
+    nativePlugins: {
+      ElizaPhotoGraph: () => ({
+        getStatus: () => ({ totalCount: 0, screenshotCount: 0, safariCount: 0, totalInLibrary: 0, remainingUnindexed: 0, isScanning: false, engine: "Fixture" }),
+        searchMemory: () => ({ records: [] }),
+        getSavedPlaces: () => ({ places: [] }),
+        getUpcomingDeadlines: () => ({ deadlines: [] }),
+      }),
+    },
+  }), only("home", "view:Photos", "notice"), world);
+  await press("Photos");
+  const runtime = photosArea.runtime(heir);
+  const loaded = () => until(heir, runtime, Library, (state) => state.visible && state.library.status === "Loaded");
+  const memory = () => document.querySelector('[aria-label="Search Photo Graph memories"]');
+  const filter = () => runtime.runPromise(agentAsks({ type: "photos_filter", text: "Park" }));
+  const select = () => runtime.runPromise(agentAsks({ type: "photo_library_select", ids: [park.id] }));
+  await loaded();
+  await drawn(() => vi.waitFor(() => expect(memory()).not.toBeNull()));
+  expect([await filter(), await select(), button("Park.jpg")]).toEqual([undefined, undefined, undefined]);
+
+  await press("Library");
+  await loaded();
+  const held = Promise.withResolvers<void>();
+  world.photos.listPermittedGate = (query) => query === "Park" ? held.promise : undefined;
+  const pending = filter();
+  try {
+    await until(heir, runtime, Library, (state) => state.filter === "Matching" && state.library.status === "Loading");
+    await press("Memory");
+    await drawn(() => vi.waitFor(() => expect(memory()).not.toBeNull()));
+  } finally {
+    delete world.photos.listPermittedGate;
+    held.resolve();
+  }
+  expect(await pending).toBeUndefined();
+
+  await press("Library");
+  await loaded();
+  expect(await filter()).toEqual({ kind: "photos_filter", shown: 1, more: false });
+  await drawn(() => vi.waitFor(() => expect(Boolean(button("Park.jpg"))).toBe(true)));
+  const clear = seeScreen(document)?.controls.find(({ control }) => control.label === "Clear filter")?.control;
+  expect([clear?.role, clear?.consequence]).toEqual(["button", undefined]);
+  expect(await select()).toEqual({ kind: "photo_library_select", selected: 1, missing: 0 });
+  await drawn(() => vi.waitFor(() => expect(document.body.textContent).toContain("1 selected")));
+});
+
+it('Rejects unsupported browser image types and closes the browser chooser on Back (spec/app/photos/index.md, "Story: Choose an image in the browser")', async () => {
+  const browserWorld = { ...scene(), phone: false };
+  const browser = await open(browserWorld, only("home", "view:Photos", "notice"));
+  await press("Photos");
+  const browserRuntime = photosArea.runtime(browser.heir);
+  await until(browser.heir, browserRuntime, Library, (state) => state.visible && state.library.status !== "Loading");
+
+  await photoAction("Choose image", "Photos tools");
+  await until(browser.heir, browserRuntime, Library, (state) => state.choosingImage);
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Choose image");
+  expect([button("Save to Photos")?.disabled, button("Scan text")?.disabled]).toEqual([true, true]);
+
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Image file"]');
+  if (input === null) throw new Error("Browser image input missing");
+  const gif = new File([new Uint8Array([71, 73, 70])], "anim.gif", { type: "image/gif" });
+  Object.defineProperty(input, "files", { configurable: true, value: [gif] });
+  await drawn(() => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Image import status"]')?.textContent).toContain("JPEG, PNG, or WebP"));
+  expect(browserWorld.photos.saves).toEqual([]);
+
+  await hardware("back");
+  await until(browser.heir, browserRuntime, Library, (state) => !state.choosingImage);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it('Cancels a new album dialog on Back and adds a selected photo to an existing album (spec/app/photos/index.md, "Story: Change albums from what I am looking at")', async () => {
+  const { heir, runtime, world } = await photosOpen((w) => {
+    w.photos.albums.push({ id: "album-1", name: "Trips", revision: "1", count: 0, memberIds: [] });
+    w.photos.changeAlbum = (change) => {
+      if (change.operation !== "add") return Promise.reject(new Error("Unsupported album operation"));
+      const album = w.photos.albums.find((entry) => entry.id === change.id);
+      if (album === undefined) return Promise.reject(new Error("Album not found"));
+      album.memberIds.push(change.mediaId);
+      album.count = album.memberIds.length;
+      album.revision = String(Number(album.revision) + 1);
+      return Promise.resolve({ status: "saved", id: album.id, revision: album.revision });
+    };
+  });
+
+  await press("Albums");
+  await until(heir, runtime, Library, (state) => state.tab === "Albums" && state.library.status === "Loaded" && state.albums.length > 0);
+  await photoAction("New album", "Photos tools");
+  await until(heir, runtime, Library, (state) => state.shelf.dialog === "NewAlbum");
+  await hardware("back");
+  await until(heir, runtime, Library, (state) => state.shelf.dialog === "NoDialog");
+  expect(world.photos.albums).toHaveLength(1);
+
+  await press("Library");
+  await until(heir, runtime, Library, (state) => state.tab === "Library" && state.library.status === "Loaded" && state.rows.length > 0);
+  await photoAction("Select", "Photos tools");
+  await press("Park.jpg");
+  await press("Add to album");
+  await until(heir, runtime, Library, (state) => state.shelf.dialog === "ChooseAlbum");
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Trips");
+
+  await press("Trips");
+  await until(heir, runtime, Library, (state) => state.shelf.dialog === "NoDialog" && state.shelf.write.outcome === "Confirmed");
+  expect(world.photos.albums[0]?.memberIds).toHaveLength(1);
+});
+
+it('Restricts lock-screen secure viewing strictly to photos captured in that session (spec/app/photos/index.md, "Story: Look at what I just took on the lock screen"; spec/app/photos/index.md, "Story: See what Heir took without library access")', async () => {
+  const { heir, runtime } = await photosOpen(() => {});
+  await drawn(() => runtime.runPromise(Effect.gen(function* () {
+    const cache = yield* Catalog;
+    const [cameraRow] = yield* cache.lookup(["m:external_primary:i:2"]);
+    if (cameraRow === undefined) throw new Error("Camera.jpg missing from catalog");
+    const library = yield* Library;
+    yield* library.send({ type: "hideView" }, From.phone);
+    yield* library.send({ type: "showView", secure: true, only: [cameraRow] }, From.phone);
+  })));
+  await until(heir, runtime, Library, (state) => state.secure && state.library.status === "Loaded");
+  await drawn(() => {
+    expect(document.body.textContent).toContain("Unlock to continue");
+    expect([Boolean(button("Camera.jpg")), Boolean(button("Park.jpg"))]).toEqual([true, false]);
+  });
+});

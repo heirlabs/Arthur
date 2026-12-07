@@ -1,0 +1,135 @@
+// spec/app/clock/timers.md, "Story: Run multiple countdown timers"
+import type * as KeyValueStore from "effect/persistence/KeyValueStore"
+import * as Alarms from "../../gen/app__clock__alarms.effect.vibe"
+import * as Timers from "../../gen/app__clock__timers.effect.vibe"
+import type { Event, Timer } from "../../gen/app__clock__timers.effect.vibe"
+import type { ClockNote } from "../../gen/app__home__cards.effect.vibe"
+import { fromAreas } from "../home/cards.vibe"
+import { clockRecordId } from "../platform/index.vibe"
+import { contained, due, reacting, started, untimed, Time } from "../runtime/index.vibe"
+import { nextUpcomingAlarm, persistClockMeta } from "./alarms.vibe"
+import { activeClockRecords } from "./shelf.vibe"
+
+function timerDeadlines(state: Timers.Timers) {
+  return state.items
+    .filter((item) => item.status === "Running" && item.endAt > 0)
+    .map((item) => due<Event, []>(`timer ${item.id}`, item.endAt, { type: "finish", id: item.id, now: untimed }))
+}
+
+/** Create a countdown timer, optionally starting it immediately, and persist its label. */
+export effect function createTimer(durationMs: number, label: string, autoStart = true): number!!(Timers.Machine | Time | KeyValueStore.KeyValueStore) {
+  const machine = try Timers.Machine
+  const records = try activeClockRecords()
+  const now = try (try Time).now()
+  const nextId = (try machine.get()).issued + 1
+  const hadPrior = records.snapshot().timers.has(nextId)
+  const prior = records.timer(nextId)
+  const unique = clockRecordId()
+  if (unique === undefined) return 0
+  records.setTimer(nextId, { label: label.trim(), remoteId: `timer-${unique}`, updatedAtMs: now })
+  const sent = try contained(machine.send({ type: "create", durationMs, autoStart, at: untimed }), "creating a timer")
+  if (!sent) {
+    if (hadPrior) records.setTimer(nextId, prior)
+    else records.deleteTimer(nextId)
+    return 0
+  }
+  records.markDirty()
+  try persistClockMeta()
+  return nextId
+}
+
+effect function sendTimerUpdate(id: number, event: Event, label: string): boolean!!(Timers.Machine | Time | KeyValueStore.KeyValueStore) {
+  const records = try activeClockRecords()
+  const now = try (try Time).now()
+  const hadPrior = records.snapshot().timers.has(id)
+  const prior = records.timer(id)
+  records.setTimer(id, { updatedAtMs: now })
+  const sent = try contained((try Timers.Machine).send(event), label)
+  if (!sent) {
+    if (hadPrior) records.setTimer(id, prior)
+    else records.deleteTimer(id)
+    return false
+  }
+  records.markDirty()
+  try persistClockMeta()
+  return true
+}
+
+/** Start a ready timer. */
+export effect function startTimer(id: number): boolean!!(Timers.Machine | Time | KeyValueStore.KeyValueStore) {
+  return try sendTimerUpdate(id, { type: "start", id, at: untimed }, "starting a timer")
+}
+
+/** Pause a running timer. */
+export effect function pauseTimer(id: number): boolean!!(Timers.Machine | Time | KeyValueStore.KeyValueStore) {
+  return try sendTimerUpdate(id, { type: "pause", id, now: untimed }, "pausing a timer")
+}
+
+/** Resume a paused timer. */
+export effect function resumeTimer(id: number): boolean!!(Timers.Machine | Time | KeyValueStore.KeyValueStore) {
+  return try sendTimerUpdate(id, { type: "resume", id, at: untimed }, "resuming a timer")
+}
+
+/** Add time (default +1:00) to a running, paused, or ringing timer. */
+export effect function addTimerMinute(id: number, deltaMs = 60_000): boolean!!(Timers.Machine | Time | KeyValueStore.KeyValueStore) {
+  return try sendTimerUpdate(id, { type: "addTime", id, deltaMs, at: untimed }, "adding time to a timer")
+}
+
+/** Reset a timer back to its initial duration. */
+export effect function resetTimer(id: number): boolean!!(Timers.Machine | Time | KeyValueStore.KeyValueStore) {
+  return try sendTimerUpdate(id, { type: "reset", id }, "resetting a timer")
+}
+
+/** Dismiss a ringing timer back to ready. */
+export effect function dismissTimer(id: number): boolean!!(Timers.Machine | Time | KeyValueStore.KeyValueStore) {
+  return try sendTimerUpdate(id, { type: "dismiss", id }, "dismissing a timer")
+}
+
+/** Delete a timer and record its deletion tombstone for agent sync. */
+export effect function removeTimer(id: number): boolean!!(Timers.Machine | Time | KeyValueStore.KeyValueStore) {
+  const records = try activeClockRecords()
+  const hadPrior = records.snapshot().timers.has(id)
+  const prior = records.timer(id)
+  records.markTimerDeleted(id)
+  const sent = try contained((try Timers.Machine).send({ type: "remove", id }), "removing a timer")
+  if (!sent) {
+    records.unmarkTimerDeleted(id)
+    if (hadPrior) records.setTimer(id, prior)
+    return false
+  }
+  records.markDirty()
+  try persistClockMeta()
+  return true
+}
+
+/** Compute live remaining milliseconds for a timer at `nowMs`, clamping backward clock steps. */
+export function liveRemainingMs(item: Timer, nowMs: number): number {
+  if (item.status === "Running") {
+    if (nowMs < item.startedAt) return Math.max(0, item.endAt - item.startedAt)
+    return Math.max(0, item.endAt - nowMs)
+  }
+  if (item.status === "Ringing") return 0
+  return item.remainingMs
+}
+
+/** Resident concurrent timers machine with persistent state and per-timer completion deadlines. */
+/** The timer Home's card shows: the first that rings or runs. */
+export function activeTimer(items: readonly Timer[]): Timer | undefined {
+  return items.find((item) => item.status === "Ringing" || item.status === "Running")
+}
+
+// spec/app/home/cards.md, "Clock tells Home whether a timer is running or ringing, or else whether an alarm is set ahead; a timer that runs or rings is shown as the timer card, otherwise the next alarm as the alarm card, and neither is drawn when Clock has neither"
+/** Tell Home's cards, each time it changes, whether a timer runs or rings, or else whether an alarm is set ahead. */
+export const toldHome = started(effect {
+  const timers = try Timers.Machine
+  const alarms = try Alarms.Machine
+  const notes = Stream.map(Stream.zipLatest(timers.changes, alarms.changes), ([t, a]): ClockNote =>
+    activeTimer(t.items) !== undefined ? "ActiveTimer" : nextUpcomingAlarm(a.items) !== undefined ? "NextAlarm" : "NoClockNote")
+  try Stream.runForEach(Stream.changes(notes), (note) => sync(() => fromAreas.clock(note)))
+}, "telling Home's cards of a timer or an alarm")
+
+export const timers = reacting(Timers, {
+  keep: 1,
+  open: [{ type: "reopen", now: untimed }],
+  timers: timerDeadlines,
+})

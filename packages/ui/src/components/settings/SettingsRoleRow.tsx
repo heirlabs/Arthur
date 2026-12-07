@@ -1,0 +1,31 @@
+import { Home, Sparkles } from "lucide-react";
+import { SettingsFactRow } from "./SettingsFactRow.tsx";
+import type { Reading } from "./vocabulary.ts";
+
+export type SettingsRoleRowProps = {
+  /** The role: the Home app or the Assistant. */
+  role: "home" | "assistant";
+  /** Who holds it, as the phone last said; the phone does not always say who else holds it, so Heir never claims none does. */
+  word: "waiting" | "unavailable" | "not-on-this-phone" | "heir" | "another" | "not-heir";
+};
+
+const titles = { home: "Home app", assistant: "Assistant app" };
+const icons = { home: Home, assistant: Sparkles } as const;
+
+const readings: Record<SettingsRoleRowProps["word"], Reading> = {
+  waiting: { word: "waiting" },
+  unavailable: { word: "unavailable" },
+  "not-on-this-phone": { word: "reported", value: "Not on this phone" },
+  heir: { word: "reported", value: "Heir", status: "ok" },
+  another: { word: "reported", value: "Another app", status: "off" },
+  "not-heir": { word: "reported", value: "Not Heir", status: "off" },
+};
+
+/**
+ * Who holds the Home or the Assistant role, as the phone reports it.
+ * @model spec/app/settings/facts.md
+ */
+export function SettingsRoleRow({ role, word }: SettingsRoleRowProps) {
+  const Icon = icons[role];
+  return <SettingsFactRow title={titles[role]} icon={<Icon />} reading={readings[word]} />;
+}

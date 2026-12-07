@@ -1,0 +1,60 @@
+// spec/kit/read.md, "Story: Read from outside"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import { type Install, install, type Time, timeOver } from "../runtime/index.vibe"
+import { type Agent, agentAt, relayedAgent } from "./agent.vibe"
+import { type Cloud, cloudAt, relayedCloud } from "./cloud.vibe"
+import { Device, browserDevice, isIOS, phoneDevice } from "./device.vibe"
+import { type Plugins, browserPlugins, phonePlugins } from "./plugins.vibe"
+import { sharedStore } from "./sharedStore.vibe"
+import { type Vault, browserVault, relayedVault } from "./vault.vibe"
+
+module web {
+  /** Probe `localStorage` without throwing in restricted or sandboxed browser contexts. @throws {never} */
+  export function probeStorage(): Storage | undefined {
+    try {
+      const candidate = globalThis.localStorage
+      if (candidate === undefined) return undefined
+      void candidate.length
+      return candidate
+    } catch {
+      return undefined
+    }
+  }
+}
+import { probeStorage } from web
+
+/** Every service of the world outside Heir. Areas reach the world only through these. */
+export type Platform = KeyValueStore.KeyValueStore | Time | Install | Agent | Cloud | Device | Vault | Plugins
+
+/** Heir's time and its installation's name, which every platform has: over the store, and over the phone that says when the page woke. */
+export const grounded = Layer.merge(install, Layer.unwrap(effect { return timeOver((try Device).visible) }))
+
+const store = Layer.unwrap(sync(() => {
+  const available = probeStorage()
+  return available === undefined ? KeyValueStore.layerMemory : KeyValueStore.layerStorage(() => available)
+}))
+
+/** The resident agent on iOS: the in-process `@elizaos/core` runtime and its remote host proxy, loaded only on iOS so other phones and pages never fetch it. */
+const iosAgentLoaded = Layer.unwrap(effect {
+  const loaded = try Effect.promise(() => import("./iosAgent.vibe"))
+  return loaded.iosAgent
+})
+
+/** The phone: each service through eliza's client of its Capacitor plugin, with iOS routing through the unified `@elizaos/core` runtime + remote host proxy. */
+export function phonePlatform(): Layer.Layer<Platform> {
+  const activeAgent = isIOS() ? iosAgentLoaded : relayedAgent
+  return Layer.provideMerge(phonePlugins, Layer.provideMerge(grounded, Layer.provideMerge(Layer.mergeAll(phoneDevice, relayedVault, activeAgent, relayedCloud), sharedStore(store))))
+}
+
+/** A page that is no phone: `agent` and `cloud` as they are reached from it, and no image, plugins or secrets. */
+export function pagePlatform(agent: Layer.Layer<Agent>, cloud: Layer.Layer<Cloud>): Layer.Layer<Platform> {
+  return Layer.provideMerge(grounded, Layer.provideMerge(Layer.mergeAll(browserDevice, browserVault, agent, cloud, browserPlugins), store))
+}
+
+/** A browser page: the agent and cloud at the page's own `/agent` and `/cloud`, which the dev server answers. */
+export function browserPlatform(origin: string): Layer.Layer<Platform> {
+  return pagePlatform(
+    Layer.provide(agentAt(`${origin}/agent`), FetchHttpClient.layer),
+    Layer.provide(cloudAt(`${origin}/cloud`), FetchHttpClient.layer),
+  )
+}

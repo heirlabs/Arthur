@@ -1,0 +1,644 @@
+// @vitest-environment happy-dom
+import { DeviceExecution } from "@elizaos/agent";
+import { Effect, Layer } from "effect";
+import { TestClock } from "effect/testing";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Machine as Conversation } from "../gen/app__assistant.effect.vibe";
+import { Machine as Composer } from "../gen/app__assistant__composer.effect.vibe";
+import { Machine } from "../gen/app__camera.effect.vibe";
+import { waitMs } from "../gen/app__camera__agent.ts";
+import { initial as initialFilm, maxBytes, nearLimit } from "../gen/app__camera__recording.ts";
+import * as CameraModel from "../gen/app__camera.ts";
+import { Machine as Library } from "../gen/app__photos.effect.vibe";
+import { Machine as Viewer } from "../gen/app__photos__viewer.effect.vibe";
+import { Machine as Preferences } from "../gen/app__settings__preferences.effect.vibe";
+import assistant from "../src/assistant/index.tsx";
+import { MediaReview } from "../src/assistant/media-review.vibe";
+import type { Place } from "../src/areas.ts";
+import { CameraAssets, requestCapture, type CaptureAnswer } from "../src/camera/camera.vibe";
+import { seeScreen } from "../src/assistant/screen-dom.ts";
+import camera from "../src/camera/index.tsx";
+import photosArea from "../src/photos/index.tsx";
+import { button, closeAll, drawn, fill, hardware, later, only, open, openOver, press, seen, underAct, until } from "./heir.tsx";
+import { prepared } from "./fakes/notes.ts";
+import { scene } from "./fakes/scene.ts";
+import { fakeWorld } from "./fakes/world.vibe";
+import { textReview } from "./fakes/text-review.ts";
+import * as From from "../src/runtime/senders.auth.vibe";
+
+underAct();
+afterEach(closeAll);
+
+/** The recording timer as the owner reads it: the elapsed time, then the time left once a limit is a minute away. */
+const timerText = () => document.querySelector("[role='timer']")?.textContent;
+
+async function onCamera(world = { ...scene(), phone: true }, ...places: Place[]) {
+  const { heir } = await open(world, only("home", "view:Camera", "notice", ...places));
+  const runtime = camera.runtime(heir);
+  await press("Camera");
+  await until(heir, runtime, Machine, (state) => state.phase === "Ready");
+  return { heir, runtime, world };
+}
+
+type CameraSession = Awaited<ReturnType<typeof onCamera>>;
+
+async function startVideoRecording({ heir, runtime }: CameraSession) {
+  await press("Video mode");
+  await until(heir, runtime, Machine, (state) => state.mode === "Video");
+  await press("Start recording");
+  await until(heir, runtime, Machine, (state) => state.film.stage === "Running");
+}
+
+async function takeCapture(session: CameraSession, kind: "photo" | "video") {
+  const { heir, runtime, world } = session;
+  if (kind === "photo") {
+    await press("Take photo");
+    await until(heir, runtime, Machine, (state) => state.last > 0 && state.shot === 0 && world.camera.photos.length === 1);
+    return;
+  }
+  await startVideoRecording(session);
+  await press("Stop recording");
+  await until(heir, runtime, Machine, (state) => state.film.stage === "Saved");
+}
+
+async function expectSavedVideo({ heir, runtime, world }: CameraSession) {
+  await until(heir, runtime, Machine, (state) => state.film.stage === "Saved");
+  expect(button("Start recording")).toBeDefined();
+  expect(world.camera.savedVideos).toHaveLength(1);
+}
+
+function cameraWithFullPhotosAccess() {
+  const world = { ...scene(), phone: true };
+  world.photos.access = { scope: "full", images: "full", videos: "full" };
+  return world;
+}
+
+function directDeviceAction(proposalId: string) {
+  return {
+    action: "PROPOSE_DEVICE_ACTION",
+    data: {
+      proposalId,
+      state: "pending",
+      executed: false,
+      approvalRequired: false,
+      awaitingDeviceExecution: true,
+      directRequest: true,
+    },
+  };
+}
+
+describe("Camera on a phone", () => {
+  it('Waits for Camera to carry out each named setting (spec/app/camera/index.md, "Heir confirms a Camera setting on the viewfinder that accepted its press"; spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls")', async () => {
+    const world = { ...scene(), phone: true, image: true };
+    world.telephony.textReview = textReview(world.notes.owner, "press-camera-initial", { type: "screen_press", label: "Flash on" });
+    const { heir } = await open(world, only("home", "assistant", "view:Camera", "notice"));
+    const asking = assistant.runtime(heir);
+    const runtime = camera.runtime(heir);
+    await until(heir, asking, Composer, (s) => s.slot === "Open");
+    await until(heir, asking, Conversation, (s) => s.ready && s.observing);
+    await until(heir, heir.runtime, Preferences, (s) => s.document.read.status === "Loaded");
+    await press("Open conversation");
+
+    const send = async (text: string) => {
+      const composer = () => document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message Arthur']");
+      await drawn(() => vi.waitFor(() => expect(composer()).not.toBeNull()));
+      if (composer()?.hidden) await press("Type");
+      await fill("Message Arthur", text);
+      await until(heir, asking, Composer, (s) => s.draft.sync === "Kept");
+      await press("Send");
+    };
+    world.ask.nextActions = (metadata) => typeof metadata === "object" && metadata !== null &&
+      "viewClientId" in metadata && typeof metadata.viewClientId === "string" ? [prepared(metadata.viewClientId, "camera", false)] : [];
+    world.ask.nextReplyChunks = ["Opening Camera."];
+    await send("Open camera");
+    await until(heir, runtime, Machine, (s) => CameraModel.ready(s));
+    await until(heir, asking, Conversation, (s) => s.context.showing.tag === "App" && s.context.showing.view === "Camera");
+
+    let command = 0;
+    const begin = async (text: string, label: string) => {
+      const review = textReview(world.notes.owner, `camera-press-${++command}`, { type: "screen_press", label });
+      const proposal = directDeviceAction(review.proposal.id);
+      world.telephony.textReview = review;
+      world.ask.nextReplyChunks = ["I'll try that."];
+      world.ask.nextActions = () => {
+        review.proposal.payload.requestMessageId = `m${world.ask.said.length}u`;
+        return [proposal];
+      };
+      await send(text);
+      return review;
+    };
+    const outcome = async (review: Awaited<ReturnType<typeof begin>>, applied = true) => {
+      await vi.waitFor(() => expect(review.receipts).toHaveLength(1), { timeout: 10_000 });
+      const expected = { outcome: "applied", operationId: review.proposal.id };
+      if (applied) expect(review.receipts[0]).toMatchObject(expected);
+      else expect(review.receipts[0]).not.toMatchObject(expected);
+      await until(heir, asking, Conversation, (s) => s.turn.reply === "Complete");
+    };
+
+    const flash = Promise.withResolvers<void>();
+    world.camera.flashGate = () => flash.promise;
+    try {
+      const waiting = await begin("Turn on the flash", "Flash on");
+      await until(heir, runtime, Machine, (s) => s.flash);
+      expect(waiting.receipts).toEqual([]);
+      await drawn(() => flash.resolve());
+      await outcome(waiting);
+      expect(world.camera.flashes.at(-1)).toBe("on");
+    } finally {
+      flash.resolve();
+      delete world.camera.flashGate;
+    }
+    await outcome(await begin("Turn off the flash", "Flash off"));
+    expect(world.camera.flashes.at(-1)).toBe("off");
+    await outcome(await begin("Press Zoom 2x", "Zoom 2x"));
+    expect(world.camera.zooms).toEqual([{ direction: "back", zoom: 2 }]);
+    await outcome(await begin("Swap the camera to front view", "Switch to front camera"));
+    expect(world.camera.preview?.direction).toBe("front");
+    expect(world.camera.zooms).toEqual([{ direction: "back", zoom: 2 }, { direction: "back", zoom: 1 }]);
+    // spec/app/camera/index.md, "The owner chooses the photo flash off, auto or on, each by its own control; the back lens lights video with a torch": the front lens says it has no flash, beside the switch to the back camera, and offers no flash control to press.
+    world.ask.metadata = [];
+    world.ask.nextReplyChunks = ["The front camera has no flash. Want me to switch to the back camera?"];
+    await send("Turn on the flash");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("The front camera has no flash."), { timeout: 10_000 });
+    await until(heir, asking, Conversation, (s) => s.turn.reply === "Complete");
+    const seen = world.ask.metadata.at(-1) as { readonly screen?: { readonly text: string; readonly controls: ReadonlyArray<{ readonly label: string }> } } | undefined;
+    expect({
+      noFlash: seen?.screen?.text.includes("Front camera has no flash"),
+      controls: seen?.screen?.controls.map(({ label }) => label).filter((label) => label.startsWith("Flash") || label.startsWith("Switch to")),
+    }).toEqual({ noFlash: true, controls: ["Switch to back camera"] });
+    delete world.ask.metadata;
+    await outcome(await begin("Swap the camera to back view", "Switch to back camera"));
+    expect(world.camera.preview?.direction).toBe("back");
+    await outcome(await begin("Switch to video mode", "Video mode"));
+    expect(world.camera.modes.at(-1)).toBe("video");
+    await outcome(await begin("Switch to photo mode", "Photo mode"));
+    expect(world.camera.modes.at(-1)).toBe("photo");
+    world.camera.refuseMode = true;
+    await outcome(await begin("Switch to video mode", "Video mode"), false);
+    expect(world.camera.modes.at(-1)).toBe("photo");
+    expect([world.camera.photos, world.camera.savedVideos]).toEqual([[], []]);
+  });
+
+  it("Frame the shot and take photos and videos (spec/app/camera/index.md, \"Story: Frame the shot\")", async () => {
+    const cameraSession = await onCamera();
+    const { heir, runtime, world } = cameraSession;
+
+    // spec/app/camera/index.md, "Story: Frame the shot": v119's Camera header holds only back, flip and flash, and landscape controls clear the Ask Arthur dock.
+    expect(button("Framing grid")).toBeUndefined();
+    expect(button("Aspect ratio 4:3")).toBeUndefined();
+    expect(button("Timer off")).toBeUndefined();
+    expect(document.querySelector('[data-heir-camera="modes"]')?.className).toContain("landscape:bottom-[calc(var(--heir-dock-clearance,0px)+--spacing(2))]");
+    expect(document.querySelector('[data-heir-camera="capture"]')?.className).toContain("landscape:bottom-(--heir-dock-clearance,0px)");
+    // spec/app/camera/index.md, "The owner chooses the photo flash off, auto or on, each by its own control; the back lens lights video with a torch": one press reaches on, never by way of auto.
+    await press("Flash on");
+    await until(heir, runtime, Machine, (state) => state.flash && !state.flashAuto);
+    await press("Flash off");
+    await until(heir, runtime, Machine, (state) => !state.flash && !state.flashAuto);
+    expect([...new Set(world.camera.flashes)]).toEqual(["on", "off"]);
+    await press("Take photo");
+    await until(heir, runtime, Machine, (state) => state.last > 0 && state.shot === 0);
+    expect(world.camera.photos).toMatchObject([{ saveToGallery: true, thumbnailOnly: true }]);
+
+    // spec/app/camera/index.md, "Story: Take photos and videos"
+    await startVideoRecording(cameraSession);
+    // spec/app/camera/recording.md, "Story: Read the clock"
+    expect(timerText()).toBe("0:00");
+    await later(heir, 1000);
+    await until(heir, runtime, Machine, (state) => state.film.elapsed === 1);
+    expect(timerText()).toBe("0:01");
+    await later(heir, 240_000);
+    await until(heir, runtime, Machine, (state) => state.film.elapsed === 241 && nearLimit(state.film));
+    expect(timerText()).toBe("4:01 · 0:59 left");
+    expect([
+      nearLimit({ ...initialFilm, stage: "Running", elapsed: 1, bytes: Math.floor(maxBytes * 0.9) }),
+      nearLimit({ ...initialFilm, stage: "Running", elapsed: 10, bytes: Math.floor(maxBytes * 0.2) }),
+    ]).toEqual([false, true]);
+    await hardware("back");
+    await expectSavedVideo(cameraSession);
+    expect(button("Open last video")).toBeDefined();
+
+    // spec/app/camera/index.md, "Story: Leave and come back"
+    await seen(false);
+    await until(heir, runtime, Machine, (state) => !state.showing && state.phase === "Off");
+    await seen(true);
+    await until(heir, runtime, Machine, (state) => state.phase === "Ready");
+    await hardware("home");
+    await until(heir, runtime, Machine, (state) => !state.showing && state.phase === "Off");
+  });
+
+  it('Back waits for the recorder to open and keeps the viewfinder (spec/app/camera/index.md, "Back stays in Camera while the recorder settles")', async () => {
+    const world = { ...scene(), phone: true };
+    let recorderOpened = () => {};
+    world.camera.recordingGate = new Promise<void>((resolve) => { recorderOpened = resolve; });
+    const cameraSession = await onCamera(world);
+    const { heir, runtime } = cameraSession;
+    await press("Video mode");
+    await press("Start recording");
+    await until(heir, runtime, Machine, (state) => state.film.stage === "Opening");
+
+    await press("Back to apps");
+    await hardware("back");
+    await until(heir, runtime, Machine, (state) => state.showing && state.film.stage === "StopWhenOpened");
+    expect(button("Viewfinder. Tap to focus or pinch to zoom")).toBeDefined();
+    expect([Boolean(button("Back to apps")), button("Start recording")?.getAttribute("aria-busy")]).toEqual([true, "true"]);
+    expect(world.camera.savedVideos).toHaveLength(0);
+    await drawn(recorderOpened);
+    await expectSavedVideo(cameraSession);
+
+    await hardware("back");
+    await until(heir, runtime, Machine, (state) => !state.showing);
+  });
+
+  it("On the launcher Camera's header holds flip alone and Android's Back still leaves (spec/app/camera/index.md, \"Story: Open the camera\"; spec/app/shell/index.md, \"On the launcher the first page of Settings and of Workflows draws no Back, and Android's Back still leaves it\")", async () => {
+    const world = { ...scene(), phone: true };
+    world.settings.roles = world.settings.roles.map((role) => role.role === "home" ? { ...role, held: true } : role);
+    const { heir, runtime } = await onCamera(world);
+    await vi.waitFor(() => expect(document.querySelector("main")?.hasAttribute("data-heir-launcher")).toBe(true));
+    // spec/app/camera/index.md, "Story: Open the camera": v119's header (template.html at 45f6bed30, lines 1861-1868) drew back only off the launcher and had no Scan document.
+    expect(button("Back to apps")).toBeUndefined();
+    expect(button("Scan document")).toBeUndefined();
+    expect(button("Switch to front camera")).toBeDefined();
+    await hardware("back");
+    await until(heir, runtime, Machine, (state) => !state.showing);
+  });
+
+  it('Camera has no scan of its own, as v119 drew none, and its shutter still takes a photo (spec/app/camera/index.md, "Story: Open the camera")', async () => {
+    expect(Object.keys(CameraModel).filter((name) => /scan/i.test(name))).toEqual([]);
+    const session = await onCamera();
+    expect(button("Scan document")).toBeUndefined();
+    expect(document.querySelector("[role='dialog']")).toBeNull();
+    await takeCapture(session, "photo");
+    expect(button("Switch to front camera")).toBeDefined();
+  });
+
+  it('Volume stays with Android while Camera asks about the microphone (spec/app/camera/index.md, "Volume keys fire the available shutter while Camera is ready for the owner")', async () => {
+    const world = { ...scene(), phone: true };
+    world.camera.microphone = "denied";
+    const { heir, runtime } = await onCamera(world);
+    await expect.poll(() => world.camera.volumeShutter).toBe(true);
+    await press("Video mode");
+    await expect.poll(() => world.camera.volumeShutter).toBe(false);
+
+    await drawn(() => window.dispatchEvent(new Event("heir:volume-shutter")));
+    expect(world.camera.savedVideos).toHaveLength(0);
+    await press("Record without sound");
+    await until(heir, runtime, Machine, (state) => state.film.stage === "Running");
+    await expect.poll(() => world.camera.volumeShutter).toBe(true);
+    await drawn(() => window.dispatchEvent(new Event("heir:volume-shutter")));
+    await until(heir, runtime, Machine, (state) => state.film.stage === "Saved");
+    expect(world.camera.savedVideos).toHaveLength(1);
+    await expect.poll(() => world.camera.volumeShutter).toBe(false);
+  });
+
+  it('The last saved video is ready before its exact thumbnail arrives (spec/app/camera/index.md, "A saved video becomes the last capture")', async () => {
+    const world = { ...scene(), phone: true };
+    let releaseThumbnail = () => {};
+    world.photos.readGate = new Promise<void>((resolve) => { releaseThumbnail = resolve; });
+    const { heir, runtime } = await onCamera(world);
+    await press("Video mode");
+    await press("Start recording");
+    await until(heir, runtime, Machine, (state) => state.film.stage === "Running");
+
+    const image = world.photos.rows[0]?.image ?? "";
+    world.photos.rows.unshift({
+      id: "m:removable:v:1", name: "Other clip", owned: false,
+      kind: "video", image: "", width: 1280, height: 720, size: 10_000,
+      date: 1795401800100, revision: "other-video",
+    }, {
+      id: "m:external_primary:v:1", name: "Camera clip", owned: true,
+      kind: "video", image, width: 1280, height: 720, size: 10_000,
+      date: 1795401800000, revision: "owned-video",
+    });
+    await press("Stop recording");
+    await until(heir, runtime, Machine, (state) => state.film.stage === "Saved");
+    const tile = button("Open last video");
+    expect(tile?.disabled).toBe(false);
+    expect(tile?.querySelector("img")).toBeNull();
+    await expect.poll(() => world.photos.readCount).toBe(1);
+    await drawn(releaseThumbnail);
+    await expect.poll(() => tile?.querySelector("img")?.getAttribute("src")).toBe(image);
+    expect(world.photos.promptCount).toBe(0);
+  });
+
+  it.each(["photo", "video"] as const)('Open the last owned %s without library access (spec/app/camera/index.md, "The last capture opens in Photos")', async (kind) => {
+    const cameraSession = await onCamera(undefined, "view:Photos");
+    const { heir, world } = cameraSession;
+    await takeCapture(cameraSession, kind);
+
+    const playback = "https://localhost/_heir_video_/capture.mp4";
+    world.photos.rows.unshift({
+      id: kind === "video" ? "m:external_primary:v:1" : "m:external_primary:i:1",
+      name: kind === "video" ? "Owned clip.mp4" : "Owned still.jpg", owned: true,
+      kind: kind === "video" ? "video" : "image", image: world.photos.rows[0]?.image ?? "",
+      width: 1280, height: 720, size: 10_000, date: 1795401800000, revision: "owned-capture",
+      ...(kind === "video" ? { path: playback, duration: 1 } : {}),
+    });
+    await press(`Open last ${kind}`);
+    await until(heir, photosArea.runtime(heir), Viewer, (state) => state.read.status === "Loaded");
+    if (kind === "video") expect(document.querySelector("video")?.getAttribute("src")).toBe(playback);
+    else expect(document.querySelector('img[alt="Owned still.jpg"]')).not.toBeNull();
+    expect(world.photos.promptCount).toBe(0);
+  });
+
+  it('An aggregate camera URI cannot choose a permitted row on another volume (spec/app/camera/index.md, "The last capture opens in Photos")', async () => {
+    const cameraSession = await onCamera(cameraWithFullPhotosAccess(), "view:Photos");
+    const { heir, world } = cameraSession;
+    await takeCapture(cameraSession, "photo");
+
+    world.photos.rows.unshift({
+      id: "m:a0b1-c2d3:i:1", name: "Different still.jpg", owned: false, kind: "image", image: "",
+      width: 1280, height: 720, size: 10_000, date: 1795401800000, revision: "different-capture",
+    });
+    await press("Open last photo");
+    await until(heir, photosArea.runtime(heir), Library, (state) => state.visible && state.library.status === "Loaded" && state.access.grant === "Granted");
+    expect([Boolean(button("Different still.jpg")), world.photos.readCount]).toEqual([true, 1]);
+    expect((await photosArea.runtime(heir).runPromise(Effect.flatMap(Viewer, (viewer) => viewer.get()))).open).toBe(0);
+  });
+
+  it.each(["photo", "video"] as const)('Open the exact owned %s with full Photos access (spec/app/camera/index.md, "The last capture opens in Photos")', async (kind) => {
+    const cameraSession = await onCamera(cameraWithFullPhotosAccess(), "view:Photos");
+    const { heir, world } = cameraSession;
+    await takeCapture(cameraSession, kind);
+
+    if (kind === "video") await expect.poll(() => world.photos.readCount).toBe(1);
+    const readsInCamera = world.photos.readCount;
+    const playback = "https://localhost/_heir_video_/owned.mp4";
+    const fixture = {
+      kind: kind === "video" ? "video" : "image", image: world.photos.rows[0]?.image ?? "",
+      width: 1280, height: 720, size: 10_000, date: 1795401800000, revision: "exact-capture",
+      ...(kind === "video" ? { path: playback, duration: 1 } : {}),
+    };
+    world.photos.rows.unshift({
+      ...fixture, id: kind === "video" ? "m:a0b1-c2d3:v:1" : "m:a0b1-c2d3:i:1",
+      name: "Different volume", owned: false, path: "https://localhost/_heir_video_/other.mp4",
+    });
+    const captured = { ...fixture, id: kind === "video" ? "m:external_primary:v:1" : "m:external_primary:i:1", name: "Just captured", owned: true };
+    const saved = world.photos.rows.findIndex(({ id }) => id === captured.id);
+    if (saved === -1) world.photos.rows.push(captured);
+    else world.photos.rows.splice(saved, 1, { ...world.photos.rows[saved], ...captured });
+
+    await press(`Open last ${kind}`);
+    const photos = photosArea.runtime(heir);
+    await until(heir, photos, Viewer, (state) => state.read.status === "Loaded");
+    if (kind === "video") expect(document.querySelector("video")?.getAttribute("src")).toBe(playback);
+    else expect(document.querySelector('img[alt="Just captured"]')).not.toBeNull();
+    expect(world.photos.readCount - readsInCamera).toBe(2);
+  });
+
+  it("Open Camera’s exact capture beyond the first Photos page (spec/app/photos/index.md, \"Only the newest read's answer is shown, only while Photos is showing, and a further page only adds older items\")", async () => {
+    const world = cameraWithFullPhotosAccess();
+    const selected = world.photos.rows.find((item) => item.owned);
+    if (selected === undefined) throw new Error("The Camera album has no capture");
+    selected.date = 1795399000000;
+    selected.mutationRevision = "last-capture";
+    const mutations: string[] = [];
+    world.photos.changeMany = ({ operation, items }) => {
+      if (items.length !== 1 || items[0]?.id !== selected.id || items[0]?.revision !== selected.mutationRevision
+        || (operation !== "favorite" && operation !== "unfavorite")) return Promise.reject(new Error("Wrong photo or revision"));
+      mutations.push(operation);
+      selected.mutationRevision = operation;
+      selected.favorite = operation === "favorite";
+      const status = selected.favorite ? "favorited" : "unfavorited";
+      return Promise.resolve({ status: "complete", outcomes: [{ id: selected.id, status, item: selected }] });
+    };
+    world.photos.rows.splice(world.photos.rows.indexOf(selected), 1);
+    world.photos.rows.push(selected);
+
+    const { heir } = await open(world, only("home", "view:Camera", "view:Photos", "notice"));
+    const runtime = camera.runtime(heir);
+    const library = photosArea.runtime(heir);
+    await press("Camera");
+    await until(heir, runtime, Machine, (state) => state.phase === "Ready" && state.last > 0);
+    await press("Open last photo");
+    await until(heir, library, Viewer, (state) => state.read.status === "Loaded");
+    expect(document.querySelector('img[alt="Camera.jpg"]')).not.toBeNull();
+    expect(world.photos.readCount).toBe(1);
+
+    // spec/app/photos/index.md, "The Viewer's favourite, share or delete of the item open is a change of that one item, at the revision it showed"
+    await press("Favorite");
+    await until(heir, library, Viewer, (state) => state.favourite);
+    await until(heir, library, Library, (state) => state.library.status === "Loaded" && state.job.done.length === 1 && state.cameraItem > 0);
+    // spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner's own tap and typing reach, and a consequential one only after its review": unmarking a favourite is not consequential, as marking it is not
+    const unmark = seeScreen(document)?.controls.find(({ control }) => control.label === "Remove from favorites")?.control;
+    expect([unmark?.role, unmark?.consequence]).toEqual(["button", undefined]);
+    await press("Remove from favorites");
+    await until(heir, library, Viewer, (state) => !state.favourite);
+    expect(mutations).toEqual(["favorite", "unfavorite"]);
+
+    // spec/app/photos/viewer.md, "Back from a Camera capture returns to Camera"
+    await press("Photo info");
+    await until(heir, library, Viewer, (state) => state.info);
+    expect(document.querySelector('[role="dialog"][aria-label="Photo info"]')?.textContent).toContain("Camera.jpg");
+    await hardware("back");
+    await until(heir, library, Viewer, (state) => !state.info && state.open !== 0);
+
+    await press("Back to Camera");
+    await until(heir, runtime, Machine, (state) => state.showing && state.phase === "Ready");
+    await press("Open last photo");
+    await until(heir, library, Viewer, (state) => state.read.status === "Loaded" && state.origin === "CameraCapture");
+    await hardware("back");
+    await until(heir, runtime, Machine, (state) => state.showing && state.phase === "Ready");
+    await hardware("back");
+    await until(heir, runtime, Machine, (state) => !state.showing);
+
+    await press("Photos");
+    await until(heir, library, Library, (state) => state.visible && state.library.status === "Loaded" && state.rows.length === 2);
+    expect(button("Camera.jpg")).toBeUndefined();
+    await press("Show more");
+    await until(heir, library, Library, (state) => state.library.status === "Loaded" && state.rows.length === 3);
+    await press("Camera.jpg");
+    await until(heir, library, Viewer, (state) => state.read.status === "Loaded" && state.origin === "LibraryItem");
+    await press("Back from photo");
+    await until(heir, library, Viewer, (state) => state.open === 0);
+    expect(button("Camera.jpg")).toBeDefined();
+  });
+
+  it(`Close the off-page Camera viewer when the exact content changes (spec/app/photos/index.md, "The Viewer's favourite, share or delete of the item open is a change of that one item, at the revision it showed")`, async () => {
+    const world = cameraWithFullPhotosAccess();
+    const capture = world.photos.rows.find((item) => item.owned);
+    if (capture === undefined) throw new Error("The Camera album has no capture");
+    capture.date = 1795399000000;
+    world.photos.rows.splice(world.photos.rows.indexOf(capture), 1);
+    world.photos.rows.push(capture);
+    const { heir } = await open(world, only("home", "view:Camera", "view:Photos", "notice"));
+    const library = photosArea.runtime(heir);
+    await press("Camera");
+    await until(heir, camera.runtime(heir), Machine, (state) => state.phase === "Ready" && state.last > 0);
+    await press("Open last photo");
+    await until(heir, library, Viewer, (state) => state.read.status === "Loaded");
+    await drawn(() => {
+      capture.size += 1;
+      capture.mutationRevision = "replaced-capture";
+      world.photos.changed();
+    });
+    await until(heir, library, Library, (state) => state.visible && state.library.status === "Loaded" && state.cameraItem === 0);
+    await until(heir, library, Viewer, (state) => state.open === 0);
+    expect(button("Camera.jpg")).toBeUndefined();
+  });
+
+  it('Let Heir take a photo after owner approval (spec/app/camera/index.md, "Story: Let Heir take a photo")', async () => {
+    const world = { ...scene(), phone: true };
+    const saved = Promise.withResolvers<void>();
+    world.camera.photoGate = saved.promise;
+    const { heir } = await openOver(Layer.provideMerge(fakeWorld(world), TestClock.layer()), only("home", "view:Camera", "notice"), world);
+    const runtime = camera.runtime(heir);
+    let outcome: Promise<CaptureAnswer> | undefined;
+    await drawn(() => { outcome = runtime.runPromise(requestCapture("front")); });
+    await until(heir, runtime, Machine, (state) => state.phase === "Ready" && state.agent.stage === "Asked" && state.agent.approval.showing);
+    expect(world.camera.photos).toHaveLength(0);
+    expect(world.camera.preview?.direction).toBe("front");
+    await drawn(() => {
+      const panel = document.querySelector("[aria-label='Camera request']");
+      const approve = [...(panel?.querySelectorAll("button") ?? [])].find((control) => control.textContent === "Take photo");
+      if (!approve) throw new Error("The Camera request did not offer approval");
+      approve.click();
+    });
+    await until(heir, runtime, Machine, (state) => state.agent.stage === "Shooting" && world.camera.photos.length === 1);
+    await drawn(() => heir.runtime.runPromise(TestClock.adjust(waitMs + 1)));
+    saved.resolve();
+    await until(heir, runtime, Machine, (state) => state.agent.stage === "Over");
+    expect(await outcome).toMatchObject({ result: "Taken", media: { libraryId: "image-1" } });
+    expect(world.camera.photos).toHaveLength(1);
+    expect(button("Open last photo")).toBeDefined();
+  });
+
+  it('Replays the saved camera receipt without an unnegotiated library ID (spec/app/camera/agent.md, "A capture is taken only when the phone saved a photo it names; any other answer, or the camera released first, is uncertain")', async () => {
+    const world = { ...scene(), phone: true, image: true };
+    const operation = { type: "camera_capture_photo" } as const;
+    const review = textReview(world.notes.owner, "camera-shot", operation);
+    const libraryId = "m:external_primary:i:17";
+    review.cameraLibraryId = true;
+    world.telephony.textReview = review;
+    const mounts = only("home", "assistant", "view:Camera", "notice");
+
+    const first = await open(world, mounts);
+    const session = await assistant.runtime(first.heir).runPromise(Effect.flatMap(MediaReview, (media) => media.session()));
+    if (session === undefined) throw new Error("Camera review was not enrolled");
+    expect(session.headers["x-eliza-device-capabilities"]).toBe("camera.capture-photo.v1,camera.capture-library-id.v1");
+    const evidence = {
+      version: 1, kind: operation.type, operationId: review.proposal.id,
+      mediaId: "17", libraryId, width: 640, height: 480, mime: "image/jpeg",
+    };
+    const offline = new DeviceExecution({
+      identity: session.identity,
+      journal: {
+        get: (id) => Promise.resolve(review.journal.get(id)),
+        edit: (id, revision, next) => {
+          if ((review.journal.get(id)?.revision ?? 0) !== revision) return Promise.resolve(false);
+          review.journal.set(id, next);
+          return Promise.resolve(true);
+        },
+        list: () => Promise.resolve([...review.journal.values()]),
+      },
+      agent: {
+        decide: () => Promise.resolve(undefined),
+        claim: () => {
+          review.proposal.state = "executing";
+          return Promise.resolve({ attemptId: 1, agentAttemptId: review.attemptId });
+        },
+        receipt: () => Promise.reject(new Error("The receipt connection was lost")),
+        reconcile: () => Promise.resolve(undefined),
+      },
+      validate: () => operation,
+      execute: () => Promise.resolve({ kind: "applied", result: evidence }),
+      readBack: () => Promise.resolve(undefined),
+    });
+    const { id, digest, expiresAt } = review.proposal;
+    expect(await offline.approve({ id, digest, expiresAt: Date.parse(expiresAt), operation }, {
+      live: true, nonsensitive: true, exact: true, forceReview: true, requestEligible: true, reviewed: true,
+    })).toMatchObject({ kind: "settled", synced: false });
+    expect(review.journal.get(id)).toMatchObject({ acknowledged: false, evidence: { result: evidence } });
+    await first.close();
+
+    review.cameraLibraryId = false;
+    const second = await open(world, mounts);
+    const restarted = await assistant.runtime(second.heir).runPromise(Effect.flatMap(MediaReview, (media) => media.session()));
+    expect(restarted?.headers["x-eliza-device-capabilities"]).toBe("camera.capture-photo.v1");
+    const { libraryId: _retainedLocally, ...wireEvidence } = evidence;
+    await expect.poll(() => review.receipts).toStrictEqual([{ outcome: "applied", operationId: id, result: wireEvidence }]);
+    await expect.poll(() => review.journal.get(id)).toMatchObject({ acknowledged: true, evidence: { result: evidence } });
+    expect(world.camera.photos).toHaveLength(0);
+  });
+
+  it('Recovers tap-to-focus after a lost pointer capture during pinch (spec/app/camera/index.md, "Story: Frame the shot")', async () => {
+    const { heir, runtime, world } = await onCamera();
+
+    const viewfinder = button("Viewfinder. Tap to focus or pinch to zoom");
+    if (!viewfinder) throw new Error("viewfinder button is missing");
+    viewfinder.getBoundingClientRect = () => new DOMRect(0, 52, 390, 500);
+
+    await drawn(() => {
+      viewfinder.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, clientX: 100, clientY: 200 }));
+      viewfinder.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 2, clientX: 200, clientY: 200 }));
+      viewfinder.dispatchEvent(new PointerEvent("lostpointercapture", { bubbles: true, pointerId: 1 }));
+      viewfinder.dispatchEvent(new PointerEvent("lostpointercapture", { bubbles: true, pointerId: 2 }));
+      viewfinder.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1, clientX: 180, clientY: 250 }));
+      viewfinder.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1, clientX: 195, clientY: 300 }));
+    });
+    await until(heir, runtime, Machine, (state) => state.focus > 0 && state.confirmed === state.focus);
+    expect(world.camera.focus.length).toBeGreaterThan(0);
+  });
+
+  it('Checks and saves a truncated recording when size exceeds 100 MB (spec/app/camera/recording.md, "Reaching 100 MB stops the recording and keeps what fits: a piece that would not fit is left out, never the whole video")', async () => {
+    const cameraSession = await onCamera();
+    const { heir, runtime, world } = cameraSession;
+    await startVideoRecording(cameraSession);
+
+    await drawn(() => runtime.runPromise(Effect.flatMap(Machine, (m) => m.send({ type: "chunk", piece: 10_000, now: 0 }, From.phone))));
+    await drawn(() => runtime.runPromise(Effect.flatMap(Machine, (m) => m.send({ type: "chunk", piece: 104_857_600, now: 0 }, From.phone))));
+    await until(heir, runtime, Machine, (state) => state.film.stage === "Saved" && state.film.truncated && state.film.checked);
+    expect(world.camera.savedVideos).toHaveLength(1);
+  });
+
+  it('Returns Blocked Denied immediately when agent capture runs with camera permission denied (spec/app/camera/agent.md, "Story: Take a photo for Heir")', async () => {
+    const world = { ...scene(), phone: true };
+    world.camera.permission = "denied";
+    const { heir } = await open(world, only("home", "view:Camera", "notice"));
+    const runtime = camera.runtime(heir);
+    let settled: CaptureAnswer | undefined;
+    await drawn(() => { void runtime.runPromise(requestCapture()).then((answer) => { settled = answer; }); });
+    await until(heir, runtime, Machine, (state) => state.showing && state.permission.grant === "Denied");
+    await later(heir, 1000);
+    expect(settled).toEqual({ result: "Blocked", cause: "Denied" });
+  });
+
+  it('Keeps the camera surface solid dark with no visible empty video element before native preview starts (spec/app/camera/index.md, "Story: Open the camera")', async () => {
+    const world = { ...scene(), phone: true };
+    const gate = Promise.withResolvers<void>();
+    world.camera.startGate = gate.promise;
+    const { heir } = await open(world, only("home", "view:Camera", "notice"));
+    const runtime = camera.runtime(heir);
+    await press("Camera");
+    await until(heir, runtime, Machine, (state) => state.showing && state.phase === "Starting");
+    const root = document.querySelector<HTMLElement>("[data-heir-camera-root]");
+    const viewfinder = document.querySelector<HTMLElement>("[data-heir-camera=viewfinder]");
+    const video = viewfinder?.querySelector<HTMLVideoElement>("video");
+    expect([
+      root?.classList.contains("bg-background"),
+      root?.hasAttribute("data-heir-camera-native"),
+      viewfinder?.classList.contains("bg-background"),
+      video?.classList.contains("invisible"),
+      video?.getAttribute("poster")?.startsWith("data:image/png;base64,"),
+    ]).toEqual([true, false, true, true, true]);
+    await drawn(() => gate.resolve());
+    await until(heir, runtime, Machine, (state) => state.phase === "Ready");
+    expect([
+      root?.hasAttribute("data-heir-camera-native"),
+      video?.classList.contains("invisible"),
+    ]).toEqual([true, true]);
+  });
+
+  it('Forgets a deleted last capture across Camera visits (spec/app/camera/index.md, "An older library read never replaces a photo taken while it was pending")', async () => {
+    const world = { ...scene(), phone: true };
+    const running = await open(world, only("home", "view:Camera", "notice"));
+    const runtime = camera.runtime(running.heir);
+    await press("Camera");
+    await until(running.heir, runtime, Machine, (state) => state.phase === "Ready" && state.last > 0);
+    world.photos.rows.splice(0, world.photos.rows.length, ...world.photos.rows.filter((item) => !item.owned));
+    await hardware("back");
+    await until(running.heir, runtime, Machine, (state) => !state.showing);
+    await press("Camera");
+    await until(running.heir, runtime, Machine, (state) => state.phase === "Ready" && state.last === 0);
+    expect(await runtime.runPromise(Effect.flatMap(CameraAssets, (assets) => assets.newest()))).toBe(0);
+  });
+});

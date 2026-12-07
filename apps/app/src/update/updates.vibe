@@ -1,0 +1,240 @@
+// spec/app/update/index.md, "Story: Read the update channel"; spec/app/update/index.md, "Story: Check for updates"; spec/app/update/index.md, "Story: Install an update"; spec/app/update/index.md, "Story: Start again where Heir left off"
+import { LauncherClock, LauncherUpdateMachine, UpdateNames, followLauncher, scheduleLauncherUpdates, updateNames } from "@elizaos/os-bridges"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import { Machine as Bar } from "../../gen/app__phone__call.effect.vibe"
+import * as Pages from "../../gen/app__settings.effect.vibe"
+import { Machine as Shell } from "../../gen/app__shell.effect.vibe"
+import { Machine as Layers } from "../../gen/app__shell__layers.effect.vibe"
+import * as Updates from "../../gen/app__update.effect.vibe"
+import type { Activity, Effect as Out, Event, Feed, Release } from "../../gen/app__update.effect.vibe"
+import { type Accepted, fileReceipt } from "../../gen/_machine.ts"
+import { Device, LauncherUpdates, SystemSettings } from "../platform/index.vibe"
+import { type Job, type Shelf, Time, answer, contained, createShelf, filledStore, reacting, receipted, run, started, together, untimed } from "../runtime/index.vibe"
+import { type Engagement, Engagements, engagements, notesReported } from "./activity.vibe"
+
+const hex64 = /^[0-9a-f]{64}$/
+const isPlainName = (text: string) => ![...text].some((character) => {
+  const code = character.charCodeAt(0)
+  return code <= 0x1f || code === 0x7f
+})
+/** Where the manifest last answered is kept, so that an install finds the address of the release the machine offers. */
+const kept = "heir/update/manifest@1"
+/** How long a check may take before the shell answers it as unreadable. */
+const patience = 60000
+/** What an update holds the phone under, which is no activity of the owner's. */
+export const holder = "update"
+
+schema Row {
+  readonly schema: "heir-update/v1";
+  readonly versionCode: number;
+  readonly versionName?: string;
+  readonly notes?: string;
+  readonly variant: string;
+  readonly signerSha256: string;
+  readonly apkUrl: string;
+  readonly sha256: string;
+  readonly sizeBytes: number;
+}
+schema Index { readonly schema: "heir-update/index-v1"; readonly releases: Row[] }
+
+module pure {
+  /** @throws {never} */
+  export function parsed(text: string): unknown {
+    try { return JSON.parse(text) as unknown } catch { return undefined }
+  }
+  /** Whether `url` is HTTPS, and whether it carries a user or a password. @throws {never} */
+  export function address(url: string): { https: boolean; credentials: boolean } {
+    const at = URL.canParse(url) ? new URL(url) : undefined
+    return { https: at?.protocol === "https:", credentials: at !== undefined && (at.username !== "" || at.password !== "") }
+  }
+}
+import { address, parsed } from pure
+
+/** The rows of a manifest's text and whether it is an index, or none where it is neither a release nor an index. */
+function rowsOf(text: string): Option.Option<{ readonly index: boolean; readonly rows: ReadonlyArray<Row> }> {
+  const value = parsed(text)
+  const index = Schema.decodeUnknownOption(Index)(value)
+  if (Option.isSome(index)) return Option.some({ index: true, rows: index.value.releases })
+  return Option.map(Schema.decodeUnknownOption(Row)(value), (row) => ({ index: false, rows: [row] }))
+}
+
+const whole = (value: number) => (Number.isSafeInteger(value) && value > 0 ? value : 0)
+
+// spec/app/update/index.md, "A release names its variant, signer, version, download address, digest, size, version name and notes"
+effect function releaseOf(row: Row): Release!!UpdateNames {
+  const named = try UpdateNames
+  const { https, credentials } = address(row.apkUrl)
+  const versionName = row.versionName !== undefined && isPlainName(row.versionName) ? row.versionName : ""
+  const releaseNotes = row.notes ?? ""
+  return {
+    variant: row.variant === "launcher" ? "Launcher" : "OtherVariant",
+    signer: hex64.test(row.signerSha256) ? try named.number(row.signerSha256) : 0,
+    version: whole(row.versionCode),
+    digest: hex64.test(row.sha256) ? try named.number(row.sha256) : 0,
+    bytes: whole(row.sizeBytes),
+    https, credentials, url: row.apkUrl.length,
+    name: [...versionName].length,
+    notes: [...releaseNotes].length,
+    versionName, releaseNotes,
+  }
+}
+
+// spec/app/update/index.md, "Only the answer to the newest check is taken: a complete manifest replaces the offer, a withdrawn one removes it, and anything else keeps it"
+effect function checked(ticket: number): Event!!(LauncherUpdates | KeyValueStore.KeyValueStore | Time | UpdateNames | Updates.Machine) {
+  const store = try KeyValueStore.KeyValueStore
+  const updates = try Updates.Machine
+  const reply = try race(
+    Effect.option((try LauncherUpdates).check()),
+    Effect.as((try Time).until((try (try Time).now()) + patience), Option.none()),
+  )
+  const unreadable: Event = { type: "answer", ticket, reply: { tag: "Unreadable" }, now: untimed }
+  if (Option.isNone(reply)) return unreadable
+  const { manifest, digest } = reply.value
+  if (Option.isNone(manifest)) {
+    if (Option.isSome(digest)) return unreadable
+    if (Updates.canAnswer(try updates.get(), ticket)) try ignore(store.remove(kept))
+    return { type: "answer", ticket, reply: { tag: "Withdrawn" }, now: untimed }
+  }
+  const found = rowsOf(manifest.value)
+  if (Option.isNone(found)) return unreadable
+  const releases: Release[] = []
+  for (const row of found.value.rows) releases.push(try releaseOf(row))
+  const signed = Option.isSome(digest) && hex64.test(digest.value) ? try (try UpdateNames).number(digest.value) : 0
+  const feed: Feed = { index: found.value.index, releases, manifest: signed }
+  if (Updates.complete(feed) && Updates.canAnswer(try updates.get(), ticket)) try ignore(store.set(kept, manifest.value))
+  return { type: "answer", ticket, reply: { tag: "Answered", ...feed }, now: untimed }
+}
+
+// spec/app/update/index.md, "An install is only ever of the offer that applies, never while a check or another install is under way"; spec/app/update/index.md, "Every check and every install ends, so Settings never waits on one for ever"
+effect function installing(fx: { readonly version: number; readonly digest: number; readonly signer: number; readonly manifest: number; readonly automatic: boolean }): Event!!(LauncherUpdates | KeyValueStore.KeyValueStore | UpdateNames) {
+  const store = try KeyValueStore.KeyValueStore
+  const named = try UpdateNames
+  const [signer, digest, manifest] = [Option.getOrUndefined(try named.name(fx.signer)), Option.getOrUndefined(try named.name(fx.digest)), Option.getOrUndefined(try named.name(fx.manifest))]
+  const text = (store.get(kept) catch () => undefined) ?? ""
+  const row = Option.getOrUndefined(Option.flatMap(rowsOf(text), ({ rows }) => Option.fromNullishOr(rows.find((one) =>
+    one.variant === "launcher" && one.signerSha256 === signer && one.versionCode === fx.version && one.sha256 === digest))))
+  if (row === undefined || (fx.automatic && manifest === undefined)) return { type: "endInstall", ending: "OfferChanged", now: untimed }
+  const release = { apkUrl: row.apkUrl, sha256: row.sha256, sizeBytes: row.sizeBytes, versionCode: row.versionCode }
+  const ending = try (try LauncherUpdates).install(release, fx.automatic ? Option.fromNullishOr(manifest) : Option.none())
+  if (ending === "OfferWithdrawn") try ignore(store.remove(kept))
+  return { type: "endInstall", ending, now: untimed }
+}
+
+function carry(fx: Out, proof: Accepted<"app__update", Event>): Job<Event, LauncherUpdates | KeyValueStore.KeyValueStore | Time | UpdateNames | Updates.Machine, []> {
+  const filed = () => fileReceipt("app__update", fx.tag, proof)
+  return match (fx) {
+    when { tag: "CheckFeed", let ticket }: answer("check", receipted(checked(ticket), (said) => said.type === "answer" && said.reply.tag !== "Unreadable", filed), { type: "answer", ticket, reply: { tag: "Unreadable" }, now: untimed });
+    when { tag: "StartInstall", let version, let digest, let signer, let manifest, let automatic }:
+      answer("install", receipted(installing({ version, digest, signer, manifest, automatic }), (said) => said.type === "endInstall" && said.ending === "Finished", filed), { type: "endInstall", ending: "Deferred", now: untimed });
+    when { tag: "OpenInstallSettings" }: run("allow", effect {
+      if (try (try LauncherUpdates).allowAutomatic()) filed()
+    });
+  }
+}
+
+// spec/app/platform/index.md, "A state kept in a shape an earlier build wrote is read in today's shape, with what the owner kept in it"
+// spec/app/update/index.md, "A restart keeps the saved offer, the last check, the failed checks and the deferrals, reads the installed version, the signing root and the permission again, and forgets the owner's activity, a check or install under way, the note and what the channel offered other builds"
+/** Updates kept before the failed checks were counted are read with one if the last check failed, and none otherwise; those kept before other builds' releases were noted are read with none noted. */
+function storedUpdates(key: string, start = Updates.initial) {
+  return Layer.provide(Updates.stored(key, start), filledStore(key, (kept) => ({ misses: kept.checked === "Missed" ? 1 : Updates.initial.misses, others: Updates.initial.others, ...kept }), Updates.parseState))
+}
+
+const machine = reacting({ ...Updates, stored: storedUpdates }, { keep: 1, open: [{ type: "restart" }], carry })
+
+/** Prefix the SDK's durable signing roots and release names with Heir's existing storage key. */
+const names = Layer.provide(updateNames, Layer.effect(KeyValueStore.KeyValueStore, effect {
+  return KeyValueStore.prefix(try KeyValueStore.KeyValueStore, "heir/update/")
+}))
+
+// spec/app/update/index.md, "Between restarts the installed version never goes down, the signing root never changes, and a reported required or supported install permission remains settled"
+const phone = started(effect {
+  const updates = try Updates.Machine
+  const time = try Time
+  const front = Stream.filter((try Device).visible, (shown) => shown)
+  provide LauncherUpdateMachine = updates, LauncherClock = time { try followLauncher(front) }
+}, "reading what the phone reports for updates")
+
+/** Runtime-scoped reactive shelf recording whether Android exposes a system updater screen on this phone. */
+service SystemUpdater {
+  readonly shelf: Shelf<boolean>
+}
+
+/** Read the runtime-scoped shelf indicating whether Android's system updater settings page is available. */
+export const systemUpdaterShelf = effect {
+  return (try SystemUpdater).shelf
+}
+
+const systemUpdater = Layer.effect(SystemUpdater, effect {
+  const shelf = createShelf<boolean>(false, { reset: () => false })
+  try Effect.addFinalizer(() => sync(() => { shelf.reset() }))
+  return { shelf }
+})
+
+const readSystemUpdater = started(effect {
+  const { shelf } = try SystemUpdater
+  const settings = try SystemSettings
+  const refresh = effect {
+    const available = try settings.systemUpdaterAvailable()
+    try sync(() => shelf.set(available))
+  }
+  try refresh
+  const front = Stream.as(Stream.filter((try Device).visible, (shown) => shown), undefined)
+  const general = Stream.as(
+    Stream.filter(Stream.changes(Stream.map((try Pages.Machine).changes, (state) => state.page === "General")), (on) => on),
+    undefined,
+  )
+  try Stream.runForEach(Stream.merge(front, general), () => refresh)
+}, "reading whether Android offers system update settings")
+
+// spec/app/update/index.md, "Heir knows whether it is on screen and what the owner is doing"
+const shown = started(effect {
+  const updates = try Updates.Machine
+  const device = try Device
+  try contained(updates.send({ type: "show", visible: try device.showing() }), "showing updates")
+  try Stream.runForEach(device.visible, (visible) => contained(updates.send({ type: "show", visible }), "showing updates"))
+}, "following whether Heir is on screen for updates")
+
+/** What the owner's activity is read from: the shell, what covers or holds the phone, a call, Heir in front, a field with focus and the other areas' reports. */
+interface Facts {
+  readonly shell: { readonly trail: ReadonlyArray<unknown>; readonly drawer: boolean; readonly assistant: string }
+  readonly layers: { readonly open: ReadonlyArray<{ readonly kind: string }>; readonly holds: ReadonlyArray<string>; readonly steps: ReadonlyArray<string> }
+  readonly call: boolean
+  readonly front: boolean
+  readonly typing: boolean
+  readonly reported: Engagement
+}
+
+/** The owner's activity: what an automatic update waits on. Audio counts as normal while no call is up; Heir's updater reads Android's audio mode itself before it commits. */
+function activityOf({ shell, layers, call, front, typing, reported }: Facts): Activity {
+  const held = layers.holds.some((id) => id !== holder)
+  return Updates.withSignIn({
+    home: shell.trail.length === 0,
+    open: shell.trail.length > 0 || shell.drawer || shell.assistant !== "Bar" || layers.open.length > 0 || layers.steps.length > 0 || held,
+    typing: reported.card !== "Resting" && (typing || shell.assistant === "Typing"), voice: reported.voice, dialog: layers.open.some((layer) => layer.kind === "DialogLayer"),
+    busy: reported.connecting, recording: reported.recording, front, call, audio: !call,
+  }, reported.card)
+}
+
+// spec/app/update/index.md, "The owner is idle only on Home with nothing open, not typing, no voice, no dialog and the connection not busy, and the phone is quiet only with Heir in front, no call and normal audio"; spec/app/update/index.md, "Any one activity keeps an automatic update from starting"; spec/app/update/index.md, "A signed-out phone resting on its untouched sign-in card is idle; a card touched in any way is an open screen"
+const activity = started(effect {
+  const updates = try Updates.Machine
+  const device = try Device
+  const reports = try Engagements
+  const facts = Stream.zipLatestAll(
+    (try Shell).changes, (try Layers).changes, Stream.map((try Bar).changes, (bar) => bar.calls.length > 0),
+    Stream.concat(Stream.fromEffect(device.showing()), device.visible), reports.typing, reports.changes,
+  )
+  const activities = Stream.map(facts, ([shell, layers, call, front, typing, reported]) => activityOf({ shell, layers, call, front, typing, reported }))
+  try Stream.runForEach(Stream.changesWith(activities, (a, b) => JSON.stringify(a) === JSON.stringify(b)),
+    (fact) => contained(updates.send({ type: "observeActivity", activity: fact }), "observing activity for updates"))
+}, "following the owner's activity for updates")
+
+// spec/app/update/index.md, "Heir checks on its own only while on screen, once the phone has reported its signing root, when a check is due, and never during another check or an install"; spec/app/update/index.md, "An automatic update starts only on screen, with the owner idle, the phone quiet, Android's permission, and an offer from a check that succeeded"
+export const scheduleAutomaticUpdates = effect {
+  const updates = try Updates.Machine
+  const time = try Time
+  provide LauncherUpdateMachine = updates, LauncherClock = time { try scheduleLauncherUpdates() }
+}
+
+/** Heir's launcher updates, from launch: checks and automatic updates run whether or not Settings was ever opened. */
+export const updating = together(names, engagements, systemUpdater, machine, phone, shown, activity, started(scheduleAutomaticUpdates, "the update schedule"), notesReported, readSystemUpdater)

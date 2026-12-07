@@ -1,0 +1,687 @@
+// spec/app/inbox/index.md, "Story: See my mail"; spec/app/inbox/index.md, "Story: See my last list when offline"; spec/app/inbox/message.md, "Story: Read a message"
+import { CloudError, type MailCard, type MailMessage, type MailOperation, type MailSearch } from "@elizaos/cloud"
+import { gmailReadable, type GmailAccount, type GmailDraftSummary } from "@elizaos/plugin-inbox-client"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import type { Failure, Folder, Linked, Mailbox, Selection } from "../../gen/app__inbox.ts"
+import type { Fault } from "../../gen/app__inbox__message.ts"
+import { Machine as Operations } from "../../gen/app__inbox__sending.effect.vibe"
+import { Cloud, type CloudClient } from "../platform/index.vibe"
+import { Attempts, type Install } from "../runtime/index.vibe"
+import { keptAttempts } from "../runtime/index.vibe"
+import { provider } from "./provider.vibe"
+import { SavedBodies, type SavedRead } from "./saved-bodies.vibe"
+
+module pure {
+  import type { MailCard } from "@elizaos/cloud"
+  import type { Selection } from "../../gen/app__inbox.ts"
+
+  /** One message of a list as the screen shows it: Heir's number for it, and eliza's card of it. */
+  export interface Letter {
+    readonly message: number
+    readonly card: MailCard
+    readonly draftId?: string
+  }
+
+  /** A list kept for a selection, to show as saved while Gmail cannot be reached. */
+  export interface Kept {
+    readonly selection: Selection
+    readonly letters: ReadonlyArray<Letter>
+    readonly credential?: number
+  }
+
+  /** What Heir keeps of Gmail on the phone: its own numbers for accounts, credentials and messages, and the list last read. */
+  export interface Ledger {
+    readonly accounts: Record<string, number>
+    readonly credentials: Record<string, number>
+    readonly labels?: Record<string, string>
+    readonly messages: Record<string, number>
+    readonly cards: Record<string, MailCard>
+    readonly next: number
+    readonly kept: Kept | undefined
+    readonly incomingKept?: Kept | undefined
+  }
+
+  function record(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+  }
+
+  /** The ledger kept under `text`, or a blank one where nothing readable is kept. @throws {never} */
+  export function readLedger(text: string | undefined): Ledger | undefined {
+    if (text === undefined) return undefined
+    try {
+      const found: unknown = JSON.parse(text)
+      if (!record(found) || typeof found["next"] !== "number" || !Number.isSafeInteger(found["next"]) || found["next"] < 1) return undefined
+      if (![found["accounts"], found["credentials"], found["messages"], found["cards"]].every(record)) return undefined
+      if (found["labels"] !== undefined && !record(found["labels"])) return undefined
+      if (found["kept"] !== undefined && (!record(found["kept"]) || !record(found["kept"]["selection"]) || !Array.isArray(found["kept"]["letters"]))) return undefined
+      if (found["incomingKept"] !== undefined && (!record(found["incomingKept"]) || !record(found["incomingKept"]["selection"]) || !Array.isArray(found["incomingKept"]["letters"]))) return undefined
+      return found as unknown as Ledger
+    } catch { return undefined }
+  }
+}
+import { type Kept, type Ledger, type Letter, readLedger } from pure
+export type { Letter }
+
+const blank = (): Ledger => ({ accounts: {}, credentials: {}, labels: {}, messages: {}, cards: {}, next: 1, kept: undefined, incomingKept: undefined })
+const maxCards = 250
+const key = "heir/inbox/mail"
+
+/** The Gmail search each folder is, before the owner's own words. */
+const folders: Record<Folder, string> = {
+  Incoming: "in:inbox", Starred: "is:starred", Sent: "in:sent", DraftsFolder: "in:drafts", AllMail: "in:all",
+  Archived: "in:all -in:inbox -in:spam -in:trash -in:sent -in:drafts", Spam: "in:spam", Trashed: "in:trash",
+}
+
+/** The search Gmail is asked for `folder` and the owner's `query`. */
+export function searchOf(folder: Folder, query: string): string {
+  return query.trim() === "" ? folders[folder] : `${folders[folder]} ${query.trim()}`
+}
+
+/** How many messages one page of a list holds. */
+const pageSize = 25
+
+/**
+ * Heir's side of Gmail: the numbers the rules know accounts, credentials, messages and page cursors by, each the
+ * same for the same thing of Google's, kept across restarts; the list of the selection on screen and the list kept
+ * for it; and the bodies read, by the ticket of their read. A screen reads it at the state its machine shows.
+ */
+export service Mail {
+  connected(accounts: ReadonlyArray<GmailAccount>): ReadonlyArray<Linked>!!
+  generation(account?: number): number
+  /** The address of `account`, as Google named it. */
+  email(account: number): string
+  /** The grant eliza's client names an account by, as the newest account check gave it. */
+  grant(account: number): string | undefined
+  /** The Google connection selected by the owner, including one that no longer grants reads. */
+  connection(account: number): string | undefined
+  canOperate(account: number, kind: Proposal["kind"]): boolean
+  card(message: number): MailCard | undefined
+  remember(account: number, card: MailCard): number!!
+  gmailId(message: number, account?: number): string | undefined
+  token(cursor: number): string | undefined
+  /** Stage the provider page so only the matching accepted read can show or keep it. */
+  stage(ticket: number, selection: Selection, credential: number, first: boolean, found: SearchPage): ReadPage
+  accept(state: Mailbox): void!!
+  /** A mark Gmail confirmed, on the message as the list shows it. */
+  relabelled(message: number, unread: boolean): void!!
+  /** The list on screen for `state`: none, the one kept, or the one read. */
+  shown(state: Mailbox): ReadonlyArray<Letter>
+  /** The first page of the unsearched Inbox read for the currently authorized credential. */
+  incoming(state: Mailbox): ReadonlyArray<Letter>
+  read(ticket: number, body: MailMessage, authoritative?: boolean): void
+  body(ticket: number): MailMessage | undefined
+  authoritative(ticket: number): boolean
+  ownerConfirmed(): boolean
+  /** Admit live mail, and unlock saved mail only for a complete storage owner. */
+  confirmOwner(savedOwner: string | undefined): void!!
+  concealSaved(): void
+  /** Keep the plain text once the reader accepted an authoritative body. */
+  keepBody(mailbox: Mailbox, body: MailMessage): void!!
+  /** The exact text associated with a row in the owner's saved list. */
+  savedBody(mailbox: Mailbox, message: number): string | undefined
+  /** Notify when saved message bodies load or change. */
+  subscribeSavedBodies(listener: () => void): () => void
+  /** Monotonic version of the saved message body cache. */
+  savedBodiesVersion(): number
+  /** Forget every account, message and list of the session before. */
+  forget(): number!!
+  /** Forget one disconnected Google account's cached mail, bodies and cursors without dropping other accounts. */
+  forgetAccount(grantId: string, email: string): boolean!!
+}
+
+type ReadPage = { readonly found: number; readonly unread: number; readonly following: number; readonly shifted: boolean }
+export type SearchPage = Omit<MailSearch, "messages"> & { readonly messages: ReadonlyArray<MailCard & { readonly draftId?: string }> }
+type Page = Kept & { readonly ticket: number; readonly credential: number; readonly history: string; readonly names: ReadonlyMap<number, string> }
+
+function matchingAccountsFor(
+  ledger: Ledger,
+  grants: ReadonlyMap<number, { readonly id: string; readonly consent: Linked["grant"] }>,
+  grantId: string,
+  email: string,
+): Set<number> {
+  const normalized = email.trim().toLowerCase()
+  const targets = new Set<number>()
+  if (grantId !== "") {
+    const byGrant = ledger.accounts[`grant:${grantId}`]
+    if (byGrant !== undefined) targets.add(byGrant)
+    for (const [account, held] of grants) {
+      if (held.id === grantId) targets.add(account)
+    }
+  }
+  if (normalized !== "") {
+    for (const [key, label] of Object.entries(ledger.labels ?? {})) {
+      if (label.trim().toLowerCase() === normalized) {
+        const num = Number(key)
+        if (Number.isInteger(num) && num > 0) targets.add(num)
+      }
+    }
+  }
+  return targets
+}
+
+const sameSelection = (a: Selection, b: Selection): boolean => a.account === b.account && a.folder === b.folder && a.query === b.query
+
+function restoredLedger(text: string | undefined): Ledger {
+  const restored = readLedger(text) ?? blank()
+  const labels = restored.labels ?? Object.fromEntries(Object.entries(restored.accounts).map(([label, id]) => [id, label]))
+  return { accounts: restored.accounts, credentials: restored.credentials, labels, messages: restored.messages,
+    cards: restored.cards, next: restored.next, kept: restored.kept, incomingKept: restored.incomingKept }
+}
+
+function savedRead(ledger: Ledger, mailbox: Mailbox, number: number): SavedRead | undefined {
+  const kept = ledger.kept
+  if (!mailbox.signedIn || !mailbox.saved || mailbox.failure === "Revoked" ||
+    (mailbox.accounts.status !== "Loading" && mailbox.accounts.status !== "Failed") ||
+    !kept || !kept.credential || kept.credential !== mailbox.keptCredential || !sameSelection(kept.selection, mailbox.selected)) return undefined
+  const account = mailbox.selected.account
+  const card = kept.letters.find((letter) => letter.message === number)?.card
+  const grant = Object.entries(ledger.credentials).find(([id, value]) => value === kept.credential && ledger.accounts[`grant:${id}`] === account)?.[0]
+  if (!card?.id || !card.metadata.historyId || !grant) return undefined
+  return { account, credential: kept.credential, grant, message: card.id, history: card.metadata.historyId }
+}
+
+function pruneLedgerCards(ledger: Ledger, current: Page | undefined): void {
+  const keys = Object.keys(ledger.cards)
+  if (keys.length <= maxCards) return
+  const pinned = new Set<string>([
+    ...(current?.letters ?? []).map((one) => String(one.message)),
+    ...(ledger.kept?.letters ?? []).map((one) => String(one.message)),
+    ...(ledger.incomingKept?.letters ?? []).map((one) => String(one.message)),
+  ])
+  for (const id of keys) {
+    if (Object.keys(ledger.cards).length <= maxCards) break
+    if (!pinned.has(id)) delete ledger.cards[id]
+  }
+}
+
+function relabelLedger(ledger: Ledger, message: number, changed: MailCard): Ledger {
+  const relabel = (letters: ReadonlyArray<Letter>) => letters.map((letter) => (letter.message === message ? { ...letter, card: changed } : letter))
+  const saved = ledger.kept
+  const incomingSaved = ledger.incomingKept
+  ledger.cards[String(message)] = changed
+  return {
+    ...ledger,
+    ...(saved !== undefined ? { kept: { ...saved, letters: relabel(saved.letters) } } : {}),
+    ...(incomingSaved !== undefined ? { incomingKept: { ...incomingSaved, letters: relabel(incomingSaved.letters) } } : {}),
+  }
+}
+
+function dropAccountFromMap(account: number, ledger: Ledger, messages: Map<number, string>, staged: Map<number, Page>): void {
+  for (const [number, name] of messages) {
+    if (!name.startsWith(`${account}/`)) continue
+    messages.delete(number)
+    delete ledger.messages[name]
+    delete ledger.cards[String(number)]
+  }
+  for (const [ticket, page] of staged) {
+    if (page.selection.account === account) staged.delete(ticket)
+  }
+}
+
+function commitAcceptedPage(ledger: Ledger, messages: Map<number, string>, page: Page): Ledger {
+  for (const [message, name] of page.names) {
+    messages.set(message, name)
+    ledger.messages[name] = message
+  }
+  for (const { message, card } of page.letters) {
+    delete ledger.cards[String(message)]
+    ledger.cards[String(message)] = card
+  }
+  const keptPage: Kept = { selection: page.selection, letters: page.letters, credential: page.credential }
+  const incomingKept = page.selection.folder === "Incoming" && page.selection.query === "" ? keptPage : ledger.incomingKept
+  return { ...ledger, kept: keptPage, incomingKept }
+}
+
+function incomingLetters(state: Mailbox, credential: number | undefined, current: Page | undefined, ledger: Ledger): ReadonlyArray<Letter> {
+  if (credential === undefined) return []
+  const found = [current, ledger.kept, ledger.incomingKept].find((page) =>
+    page !== undefined && page.credential === credential && page.selection.account === state.selected.account &&
+    page.selection.folder === "Incoming" && page.selection.query === "")
+  return found === undefined ? [] : found.letters.slice(0, pageSize)
+}
+
+export const mail = Layer.effect(Mail, effect {
+  const store = try KeyValueStore.KeyValueStore
+  const saved = try SavedBodies
+  let ledger = restoredLedger(store.get(key) catch () => undefined)
+  let sequence = 0
+  let ownerGeneration = 0
+  let ownerConfirmed = false
+  let nextId = ledger.next
+  const accountGenerations = new Map<number, number>()
+  let current: Page | undefined
+  const staged = new Map<number, Page>()
+  let grants = new Map<number, { readonly id: string; readonly consent: Linked["grant"] }>()
+  const messages = new Map<number, string>(Object.entries(ledger.messages).map(([name, id]) => [id, name]))
+  const cursors = new Map<string, number>()
+  const tokens = new Map<number, string>()
+  const bodies = new Map<number, { readonly body: MailMessage; readonly authoritative: boolean }>()
+  effect function keep(): void!! {
+    pruneLedgerCards(ledger, current)
+    try ignore(store.set(key, JSON.stringify({ ...ledger, next: nextId })))
+  }
+  function numbered(table: "accounts" | "credentials", name: string): number {
+    if (Object.hasOwn(ledger[table], name)) return ledger[table][name] ?? 0
+    const next = nextId++
+    ledger = { ...ledger, [table]: { ...ledger[table], [name]: next } }
+    return next
+  }
+  function cursor(token: string | null): number {
+    if (token === null) return 0
+    const found = cursors.get(token)
+    if (found !== undefined) return found
+    const next = cursors.size + 1
+    cursors.set(token, next)
+    tokens.set(next, token)
+    return next
+  }
+  function drop(account: number): void {
+    dropAccountFromMap(account, ledger, messages, staged)
+    if (current?.selection.account === account || ledger.kept?.selection.account === account) bodies.clear()
+    if (current?.selection.account === account) current = undefined
+    if (ledger.kept?.selection.account === account) ledger = { ...ledger, kept: undefined }
+  }
+  const credentialOf = (state: Mailbox) => state.connected.find(({ account }) => account === state.selected.account)?.credential
+  const currentPage = (state: Mailbox) => state.list.status === "Loaded" ? staged.get(state.list.ticket) ?? current : current
+  return {
+    effect connected(accounts: ReadonlyArray<GmailAccount>) {
+      const next = new Map<number, { readonly id: string; readonly consent: Linked["grant"] }>()
+      const links: Linked[] = []
+      const seen = new Set<string>()
+      const labels = { ...ledger.labels }
+      for (const row of accounts) {
+        const connection = row.connectionId
+        if (connection === null || connection === "" || seen.has(connection)) continue
+        seen.add(connection)
+        const name = `grant:${connection}`
+        const label = row.label.toLowerCase()
+        const legacy = ledger.accounts[label]
+        if (ledger.accounts[name] === undefined && Object.hasOwn(ledger.accounts, label) &&
+          legacy !== undefined && Object.hasOwn(ledger.credentials, connection)) {
+          ledger.accounts[name] = legacy
+          delete ledger.accounts[label]
+        }
+        const account = numbered("accounts", name)
+        const credential = numbered("credentials", connection)
+        const consent = consentOf(row)
+        if (consent.read) next.set(account, { id: connection, consent })
+        labels[String(account)] = row.label
+        links.push({ account, credential, grant: consent })
+      }
+      for (const [account, grant] of grants) {
+        if (next.get(account)?.id === grant.id) continue
+        accountGenerations.set(account, ++sequence)
+        drop(account)
+      }
+      for (const [account, grant] of next) {
+        if (grants.get(account)?.id !== grant.id) accountGenerations.set(account, ++sequence)
+      }
+      grants = next
+      ledger = { ...ledger, labels }
+      try saved.retain(links.flatMap(({ account, credential, grant }) => {
+        const candidate = next.get(account)?.id
+        return grant.read && candidate !== undefined ? [{ account, credential, grant: candidate }] : []
+      }))
+      try keep()
+      return links
+    },
+    generation: (account?: number) => account === undefined ? ownerGeneration : accountGenerations.get(account) ?? ownerGeneration,
+    email: (account: number) => ledger.labels?.[String(account)] ?? "",
+    grant: (account: number) => grants.get(account)?.id,
+    connection: (account: number) => Object.keys(ledger.credentials).find((id) => ledger.accounts[`grant:${id}`] === account),
+    canOperate(account: number, kind: Proposal["kind"]) {
+      const grant = grants.get(account)?.consent
+      return grant !== undefined && (kind === "send" ? grant.send : grant.modify)
+    },
+    card: (message: number) => ledger.cards[String(message)] ?? Array.from(staged.values()).find((page) => page.names.has(message))?.letters.find((letter) => letter.message === message)?.card,
+    effect remember(account: number, card: MailCard) {
+      const name = `${account}/${card.id}`
+      const message = ledger.messages[name] ?? nextId++
+      const canonical = ledger.cards[String(message)]
+      if (canonical === undefined || canonical.metadata.historyId !== card.metadata.historyId) {
+        ledger.cards[String(message)] = card
+        messages.set(message, name)
+        ledger.messages[name] = message
+        try keep()
+      }
+      return message
+    },
+    gmailId(message: number, account?: number) {
+      const named = messages.get(message) ?? Array.from(staged.values()).find((page) => page.names.has(message))?.names.get(message)
+      return named === undefined || (account !== undefined && !named.startsWith(`${account}/`)) ? undefined : named.replace(/^\d+\//u, "")
+    },
+    token: (number: number) => tokens.get(number),
+    stage(ticket: number, selection: Selection, credential: number, first: boolean, found: SearchPage) {
+      const previous = first ? undefined : current
+      const unique = new Map(previous?.letters.map((letter) => [letter.card.id, letter]))
+      const names = new Map<number, string>()
+      const seen = unique.size
+      for (const card of found.messages) {
+        const name = `${selection.account}/${card.id}`
+        const message = unique.get(card.id)?.message ?? ledger.messages[name] ?? nextId++
+        if (!messages.has(message)) names.set(message, name)
+        unique.set(card.id, { message, card, ...(card.draftId === undefined ? {} : { draftId: card.draftId }) })
+      }
+      const history = previous?.history ?? found.mailboxHistoryId
+      const letters = Array.from(unique.values())
+      staged.set(ticket, { ticket, selection, credential, history, letters, names })
+      return {
+        found: unique.size - seen, unread: first ? letters.filter(({ card }) => card.isUnread).length : 0,
+        following: cursor(found.nextPageToken), shifted: previous !== undefined && history !== found.mailboxHistoryId,
+      }
+    },
+    effect accept(state: Mailbox) {
+      const page = state.list.status === "Loaded" ? staged.get(state.list.ticket) : undefined
+      if (page !== undefined) {
+        staged.delete(page.ticket)
+        if (sameSelection(page.selection, state.selected) && page.credential === credentialOf(state)) {
+          current = page
+          ledger = commitAcceptedPage(ledger, messages, page)
+          try keep()
+          return
+        }
+      }
+      for (const ticket of staged.keys()) {
+        if (ticket < state.list.ticket || (ticket === state.list.ticket && state.list.status !== "Loading")) staged.delete(ticket)
+      }
+      if (state.failure === "Revoked" && grants.delete(state.selected.account)) {
+        accountGenerations.set(state.selected.account, ++sequence)
+        drop(state.selected.account)
+        if (ledger.incomingKept?.selection.account === state.selected.account) ledger = { ...ledger, incomingKept: undefined }
+        try saved.revoke(state.selected.account)
+        try keep()
+        return
+      }
+      const kept = ledger.kept
+      if (kept !== undefined && (state.keptPages === 0 || !sameSelection(kept.selection, state.kept))) {
+        const account = state.connected.find((linked) => linked.account === kept.selection.account)
+        if (state.failure === "Revoked" || (state.accounts.status === "Loaded" &&
+          (account === undefined || !account.grant.read || (kept.credential !== undefined && kept.credential !== account.credential)))) {
+          drop(kept.selection.account)
+          if (ledger.incomingKept?.selection.account === kept.selection.account) ledger = { ...ledger, incomingKept: undefined }
+          try saved.revoke(kept.selection.account)
+        } else ledger = { ...ledger, kept: undefined }
+        try keep()
+      }
+    },
+    effect relabelled(message: number, unread: boolean) {
+      const card = ledger.cards[String(message)]
+      if (card === undefined) return
+      const changed = { ...card, isUnread: unread }
+      if (current !== undefined) current = { ...current, letters: current.letters.map((letter) => (letter.message === message ? { ...letter, card: changed } : letter)) }
+      ledger = relabelLedger(ledger, message, changed)
+      try keep()
+    },
+    shown(state: Mailbox) {
+      if (state.pages === 0) return []
+      if (state.saved) {
+        if (!ownerConfirmed) return []
+        const kept = ledger.kept
+        return kept !== undefined && sameSelection(kept.selection, state.selected) &&
+          (kept.credential === undefined || kept.credential === state.keptCredential) ? kept.letters : []
+      }
+      const live = currentPage(state)
+      return live !== undefined && sameSelection(live.selection, state.selected) && live.credential === credentialOf(state) ? live.letters : []
+    },
+    incoming: (state: Mailbox) => incomingLetters(state, credentialOf(state), currentPage(state), ledger),
+    read(ticket: number, body: MailMessage, authoritative = true) {
+      bodies.set(ticket, { body, authoritative })
+      if (bodies.size > 8) {
+        const oldest = bodies.keys().next().value
+        if (oldest !== undefined) bodies.delete(oldest)
+      }
+    },
+    body: (ticket: number) => bodies.get(ticket)?.body,
+    authoritative: (ticket: number) => bodies.get(ticket)?.authoritative === true,
+    ownerConfirmed: () => ownerConfirmed,
+    effect confirmOwner(owner: string | undefined) {
+      if (owner === undefined) saved.conceal()
+      else try saved.confirm(owner)
+      ownerConfirmed = true
+    },
+    concealSaved: () => saved.conceal(),
+    effect keepBody(mailbox: Mailbox, body: MailMessage) {
+      const account = mailbox.selected.account
+      const credential = credentialOf(mailbox)
+      const grant = grants.get(account)?.id
+      const { id: message, metadata: { historyId: history } } = body.message
+      if (!mailbox.signedIn || mailbox.accounts.status !== "Loaded" || mailbox.failure === "Revoked" ||
+        !credential || !grant || !history || !Object.hasOwn(ledger.messages, `${account}/${message}`)) return
+      try saved.remember({ account, credential, grant, message, history }, body.bodyText)
+    },
+    savedBody(mailbox: Mailbox, message: number) {
+      const read = ownerConfirmed ? savedRead(ledger, mailbox, message) : undefined
+      return read === undefined ? undefined : saved.read(read)
+    },
+    subscribeSavedBodies: (listener: () => void) => saved.subscribe(listener),
+    savedBodiesVersion: () => saved.version(),
+    effect forget() {
+      const retired = ++sequence
+      ownerGeneration = retired
+      ownerConfirmed = false
+      current = undefined
+      for (const records of [accountGenerations, staged, grants, messages, cursors, tokens, bodies]) records.clear()
+      ledger = blank()
+      try saved.clear()
+      try keep()
+      return retired
+    },
+    effect forgetAccount(grantId: string, email: string) {
+      const targets = matchingAccountsFor(ledger, grants, grantId, email)
+      if (targets.size === 0) return false
+      const nextLabels = { ...ledger.labels }
+      for (const account of targets) {
+        accountGenerations.set(account, ++sequence)
+        grants.delete(account)
+        drop(account)
+        if (ledger.incomingKept?.selection.account === account) ledger = { ...ledger, incomingKept: undefined }
+        delete nextLabels[String(account)]
+        try saved.revoke(account)
+      }
+      ledger = { ...ledger, labels: nextLabels }
+      try keep()
+      return true
+    },
+  }
+})
+
+/** What Google consented to, as the grant the rules read: reading, sending, and changing the mailbox. */
+function consentOf(account: GmailAccount) {
+  const has = (capability: string) => account.grantedCapabilities.includes(capability)
+  const read = gmailReadable(account)
+  return { read, send: read && has("google.gmail.send"), modify: read && (has("google.gmail.manage") || has("google.gmail.mailbox")) }
+}
+
+/** Whether Android explicitly refused the request as offline before it left the phone. */
+export function confirmedOffline(failed: unknown): boolean {
+  const cause = failed instanceof Asked ? failed.cause : failed
+  return cause instanceof CloudError && cause.failure.tag === "CloudNetwork"
+    && cause.cause instanceof TypeError && cause.cause.message === "the phone has no network"
+}
+
+/** The failure of a read, as the list tells it: offline, access withdrawn, a phone that needs one more sign-in for its mail lease, or Gmail not reached for another reason. */
+export function failureOf(failed: unknown): Failure {
+  const cause = failed instanceof Asked ? failed.cause : failed
+  if (!(cause instanceof CloudError)) return "Unreachable"
+  const failure = cause.failure
+  if (failure.tag === "CloudNetwork") return "Offline"
+  if (failure.tag === "CloudCredentialInvalid") return "Revoked"
+  if (failure.tag === "CloudRefused" && failure.reason === "DeviceKeyNotAllowed") return "LeaseNeeded"
+  if (failure.tag === "CloudRefused" && (failure.code === "GoogleReauthRequired" || failure.reason === "CredentialRevoked" || failure.reason === "GrantRequired" || failure.reason === "CapabilityMissing")) return "Revoked"
+  return "Unreachable"
+}
+
+/** Why a message could not be read, as the message view tells it. */
+export function faultOf(failed: unknown): Fault {
+  const cause = failed instanceof Asked ? failed.cause : failed
+  const failure = failureOf(cause)
+  if (failure === "Revoked" || failure === "LeaseNeeded") return "Revoked"
+  if (!(cause instanceof CloudError) || cause.failure.tag !== "CloudRefused") return "Unreachable"
+  const code = cause.failure.code
+  return code === "NotFound" ? "Gone" : code === "StaleRevision" ? "Stale" : code === "ContentTooLarge" ? "TooLarge" : code === "PreconditionFailed" ? "Moved" : "Unreachable"
+}
+
+/** The distinct Google connections returned by Eliza's owner-facing Gmail client. */
+export effect function connections() {
+  return try provider(try Cloud).gmailAccounts()
+}
+
+/** What eliza's client threw: a `CloudError` where the cloud refused or could not be reached. */
+export error Asked { cause: unknown }
+
+/** What eliza's client answers, failing with what it threw: a `CloudError` where the cloud refused or could not be reached. */
+export effect function asked<A>(call: (signal: AbortSignal) => Promise<A>): A!Asked {
+  return try tryPromise({ try: call, catch: (cause) => new Asked({ cause }) })
+}
+
+/** Refuse a read without an account-bound grant, even if the cloud has a default account. */
+const missingGrant = () => new CloudError({ failure: { tag: "CloudRefused", code: "GoogleReauthRequired", reason: "GrantRequired" }, cause: "no current Gmail grant" })
+
+function draftCard(draft: GmailDraftSummary, from: string): MailCard & { readonly draftId: string } {
+  return {
+    id: draft.messageId, draftId: draft.draftId, threadId: "", subject: draft.subject, from, to: draft.to, cc: [],
+    snippet: draft.snippet, receivedAt: draft.updatedAt ?? "", labels: ["DRAFT"], isUnread: false,
+    isImportant: false, likelyReplyNeeded: false, triageScore: 0, triageReason: "", metadata: { historyId: null },
+  }
+}
+
+/** One page of `folder` searched for `query`, from the page `cursor` names. */
+export effect function page(account: number, folder: Folder, query: string, cursor: number, supportsSpamTrash: boolean) {
+  const cloud = try Cloud
+  const { client } = cloud
+  const ledger = try Mail
+  const grantId = ledger.grant(account)
+  if (grantId === undefined) throw missingGrant()
+  const token = cursor === 0 ? undefined : ledger.token(cursor)
+  if (cursor !== 0 && token === undefined) throw new CloudError({ failure: { tag: "CloudRefused", code: "StaleRevision", reason: "NoReason" }, cause: "missing page token" })
+  if (folder === "DraftsFolder" && query.trim() === "") {
+    const result = try provider(cloud).gmailDrafts(grantId, token)
+    const from = ledger.email(account)
+    return { messages: result.drafts.map((draft) => draftCard(draft, from)), nextPageToken: result.nextPageToken, mailboxHistoryId: "", syncedAt: "", supportsSpamTrash }
+  }
+  return try asked((signal) => client.gmailSearch({
+    grantId, query: searchOf(folder, query), maxResults: pageSize, ...(token === undefined ? {} : { pageToken: token }),
+  }, { signal }))
+}
+
+/** The message `message` of `account`, read whole. */
+export effect function body(account: number, message: number): MailMessage!unknown!(Cloud | Mail) {
+  const ledger = try Mail
+  if (ledger.grant(account) === undefined) throw missingGrant()
+  const id = ledger.gmailId(message, account)
+  if (id === undefined) throw new CloudError({ failure: { tag: "CloudRefused", code: "NotFound", reason: "NoReason" }, cause: "no such message" })
+  return try bodyAt(account, id)
+}
+
+/** The body of a Gmail card already admitted to the account's list. */
+export effect function bodyAt(account: number, id: string): MailMessage!unknown!(Cloud | Mail) {
+  const { client } = try Cloud
+  const grantId = (try Mail).grant(account)
+  if (grantId === undefined) throw missingGrant()
+  const found = try asked((signal) => client.gmailRead({ grantId, messageId: id }, { signal }))
+  if (found.message.id !== id) throw new CloudError({ failure: { tag: "CloudRefused", code: "StaleRevision", reason: "NoReason" }, cause: "Gmail returned another message" })
+  return found
+}
+
+/** The revision a message is at, as a number the rules can compare: Gmail's history id. */
+export function revisionOf(card: MailCard | undefined): number {
+  const history = Number(card?.metadata.historyId ?? "0")
+  return Number.isSafeInteger(history) ? history : 0
+}
+
+/** How a change to the mailbox Gmail was asked for under attempt `id` ended. */
+export interface Changed {
+  readonly done: boolean
+  readonly known: boolean
+  /** The cloud refused it because the owner's sign-in had expired. */
+  readonly expired: boolean
+  /** What Gmail reported it did, where it did it. */
+  readonly result?: Readonly<Record<string, unknown>>
+}
+
+function endedAs(operation: MailOperation): Changed {
+  const state = operation.receipt.state
+  return state === "succeeded" ? { done: true, known: true, expired: false, result: operation.receipt.providerResult ?? {} } : state === "rejected" ? { done: false, known: true, expired: false } : { done: false, known: false, expired: false }
+}
+
+/** Whether eliza's client threw because the owner's cloud sign-in is no longer valid. */
+function expiredBy(failed: Asked): boolean {
+  return failed.cause instanceof CloudError && failed.cause.failure.tag === "CloudCredentialInvalid"
+}
+
+const refusedBefore: Changed = { done: false, known: true, expired: false }
+
+/** What Gmail is asked to do in one operation, as eliza's cloud client names it. */
+export type Proposal = Parameters<CloudClient["gmailPrepare"]>[0]["proposal"]
+export const operationStoreVersion = 1
+
+/** The receipt of the original Gmail operation, under its original installation, grant and attempt. */
+export effect function operationReceipt(account: number, attempt: number, kind: Proposal["kind"]): (MailOperation["receipt"] | undefined)!!(Cloud | Mail | Install | KeyValueStore.KeyValueStore) {
+  const { client } = try Cloud
+  const mail = try Mail
+  const grantId = mail.grant(account)
+  if (grantId === undefined) return undefined
+  const generation = mail.generation(account)
+  const requestId = try (try keptAttempts(Operations, operationStoreVersion)).key(attempt)
+  const receipt = (Effect.map(asked((signal) => client.gmailReceipt({ grantId, requestId }, { signal })), (reply) => reply.receipt) catch () => undefined)
+  return receipt?.requestId === requestId && receipt.kind === kind && mail.generation(account) === generation && mail.grant(account) === grantId
+    ? receipt : undefined
+}
+
+/**
+ * Ask Gmail for `proposal` once, as attempt `id` of the machine whose job this is: prepared under the attempt's own
+ * key (the `at`th request of the attempt under a key of its own), then dispatched as Gmail reviewed it. A refusal
+ * before the dispatch is known; any failure of the dispatch itself leaves it unknown.
+ */
+export effect function operate(id: number, account: number, proposal: Proposal, options?: {
+  readonly at?: number
+  readonly matches?: (review: MailOperation["review"]) => boolean
+}): Changed!!(Cloud | Mail | Attempts) {
+  const { client } = try Cloud
+  const ledger = try Mail
+  const key = try (try Attempts).key(id)
+  const at = options?.at ?? 0
+  const tail = Number.parseInt(key.slice(-4), 16)
+  const requestId = at === 0 ? key : `${key.slice(0, -4)}${(((Number.isNaN(tail) ? 0 : tail) + at) & 0xffff).toString(16).padStart(4, "0")}`
+  const grantId = ledger.grant(account)
+  if (grantId === undefined || !ledger.canOperate(account, proposal.kind)) return refusedBefore
+  const generation = ledger.generation(account)
+  const prepared = effect {
+    return { operation: try asked((signal) => client.gmailPrepare({ grantId, requestId, proposal }, { signal })) }
+  } catch (failed) => ({ expired: expiredBy(failed) })
+  if ("expired" in prepared) return { ...refusedBefore, expired: prepared.expired }
+  const receipt = prepared.operation.receipt
+  if (ledger.generation(account) !== generation || !ledger.canOperate(account, proposal.kind) || receipt.requestId !== requestId || receipt.kind !== proposal.kind) return refusedBefore
+  if (receipt.state !== "prepared") return endedAs(prepared.operation)
+  if (options?.matches !== undefined && !options.matches(prepared.operation.review)) return refusedBefore
+  const reviewDigest = receipt.reviewDigest
+  const dispatched = effect {
+    return { operation: try asked((signal) => client.gmailDispatch({ grantId, requestId, reviewDigest, proposal }, { signal })) }
+  } catch (failed) => ({ expired: expiredBy(failed) })
+  if ("expired" in dispatched) return { done: false, known: false, expired: dispatched.expired }
+  const ended = dispatched.operation.receipt
+  return ended.requestId === requestId && ended.kind === proposal.kind && ended.reviewDigest === reviewDigest
+    ? endedAs(dispatched.operation) : { done: false, known: false, expired: false }
+}
+
+// spec/app/inbox/sending.md, "What the earlier Heir sent, or never heard the answer to, is taken in as the operation in flight, is never sent again, and ends as Gmail's record of it says"
+/** What Gmail recorded of the request `requestId` of `account`, of kind `kind`: read only, never prepared or dispatched again. An answer for another request or kind is unknown. */
+export effect function recorded(account: number, requestId: string, kind: Proposal["kind"]): Changed!!(Cloud | Mail) {
+  const { client } = try Cloud
+  const grantId = (try Mail).grant(account)
+  if (grantId === undefined) return { done: false, known: false, expired: false }
+  const read = effect {
+    return { operation: try asked((signal) => client.gmailReceipt({ grantId, requestId }, { signal })) }
+  } catch (failed) => ({ expired: expiredBy(failed) })
+  if ("expired" in read) return { done: false, known: false, expired: read.expired }
+  const receipt = read.operation.receipt
+  return receipt.requestId === requestId && receipt.kind === kind ? endedAs(read.operation) : { done: false, known: false, expired: false }
+}
+
+/** Change one message's labels in Gmail, once, as `operate` does, at the history revision the list read it at. */
+export effect function relabel(id: number, account: number, message: number, kind: "mark-read" | "mark-unread" | "archive" | "unarchive" | "trash" | "untrash" | "star" | "unstar", at = 0, history?: string): Changed!!(Cloud | Mail | Attempts) {
+  const ledger = try Mail
+  const messageId = ledger.gmailId(message, account)
+  if (messageId === undefined) return refusedBefore
+  return try operate(id, account, { kind, messageId, expectedHistoryId: history ?? ledger.card(message)?.metadata.historyId ?? "" }, { at })
+}

@@ -1,0 +1,273 @@
+--- a/services/core/java/com/android/server/search/SearchManagerService.java
++++ b/services/core/java/com/android/server/search/SearchManagerService.java
+@@ -31,6 +31,7 @@
+ import android.os.Binder;
+ import android.os.Bundle;
+ import android.os.Handler;
++import android.os.Process;
+ import android.os.UserHandle;
+ import android.os.UserManager;
+ import android.provider.Settings;
+@@ -39,6 +40,7 @@
+ import android.util.SparseArray;
+ 
+ import com.android.internal.annotations.GuardedBy;
++import com.android.internal.app.AssistUtils;
+ import com.android.internal.content.PackageMonitor;
+ import com.android.internal.os.BackgroundThread;
+ import com.android.internal.util.DumpUtils;
+@@ -340,6 +342,7 @@
+ 
+     @Override
+     public void launchAssist(int userHandle, Bundle args) {
++        final int callingUid = Binder.getCallingUid();
+         // Currently, visible background users are not allowed to launch assist.(b/332222893)
+         // TODO(b/368715893): Consider indirect calls from system service when checking the
+         // calling user.
+@@ -348,10 +351,28 @@
+             throw new SecurityException("Visible background user(u" + callingUserId
+                     + ") is not permitted to launch assist.");
+         }
++        // Power provenance belongs to the native system-server policy path. This public
++        // Binder entry also serves ordinary callers, whose Bundle must not claim that origin.
++        Bundle forwardedArgs = null;
++        if (args != null) {
++            try {
++                forwardedArgs = new Bundle(args);
++                if (callingUid != Process.SYSTEM_UID
++                        && forwardedArgs.getInt(AssistUtils.INVOCATION_TYPE_KEY,
++                                AssistUtils.INVOCATION_TYPE_UNKNOWN)
++                                == AssistUtils.INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS) {
++                    forwardedArgs.remove(AssistUtils.INVOCATION_TYPE_KEY);
++                }
++            } catch (RuntimeException malformedArgs) {
++                // Malformed parcel data has no authenticated Power origin. Preserve ordinary
++                // surface invocation without forwarding caller-controlled assist payloads.
++                forwardedArgs = null;
++            }
++        }
+         StatusBarManagerInternal statusBarManager =
+                 LocalServices.getService(StatusBarManagerInternal.class);
+         if (statusBarManager != null) {
+-            statusBarManager.startAssist(args);
++            statusBarManager.startAssist(forwardedArgs);
+         }
+     }
+ 
+--- a/packages/SystemUI/src/com/android/systemui/LauncherProxyService.java
++++ b/packages/SystemUI/src/com/android/systemui/LauncherProxyService.java
+@@ -441,8 +441,9 @@
+ 
+         @Override
+         public void startAssistant(Bundle bundle) {
++            final Bundle sanitized = stripHeirPowerInvocation(bundle);
+             verifyCallerAndClearCallingIdentityPostMain("startAssistant", () ->
+-                    notifyStartAssistant(bundle));
++                    notifyStartAssistant(sanitized));
+         }
+ 
+         @Override
+@@ -1200,6 +1201,24 @@
+         }
+     }
+ 
++    private static Bundle stripHeirPowerInvocation(Bundle bundle) {
++        if (bundle == null) {
++            return null;
++        }
++        try {
++            final Bundle sanitized = new Bundle(bundle);
++            if (sanitized.getInt(AssistUtils.INVOCATION_TYPE_KEY,
++                    AssistUtils.INVOCATION_TYPE_UNKNOWN)
++                    == AssistUtils.INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS) {
++                sanitized.remove(AssistUtils.INVOCATION_TYPE_KEY);
++            }
++            return sanitized;
++        } catch (RuntimeException malformed) {
++            // Malformed parcel data has no authenticated Power origin.
++            return null;
++        }
++    }
++
+     private void notifyStartAssistant(Bundle bundle) {
+         for (int i = mConnectionCallbacks.size() - 1; i >= 0; --i) {
+             mConnectionCallbacks.get(i).startAssistant(bundle);
+--- a/packages/SystemUI/src/com/android/systemui/assist/AssistManager.java
++++ b/packages/SystemUI/src/com/android/systemui/assist/AssistManager.java
+@@ -7,12 +7,17 @@
+ import android.annotation.Nullable;
+ import android.app.ActivityManager;
+ import android.app.ActivityOptions;
++import android.app.KeyguardManager;
+ import android.app.SearchManager;
+ import android.app.StatusBarManager;
+ import android.content.ActivityNotFoundException;
+ import android.content.ComponentName;
+ import android.content.Context;
+ import android.content.Intent;
++import android.content.pm.ActivityInfo;
++import android.content.pm.ApplicationInfo;
++import android.content.pm.PackageInfo;
++import android.content.pm.PackageManager;
+ import android.metrics.LogMaker;
+ import android.os.AsyncTask;
+ import android.os.Bundle;
+@@ -20,6 +25,7 @@
+ import android.os.RemoteException;
+ import android.os.SystemClock;
+ import android.os.UserHandle;
++import android.os.UserManager;
+ import android.provider.Settings;
+ import android.service.voice.VisualQueryAttentionResult;
+ import android.service.voice.VoiceInteractionSession;
+@@ -159,6 +165,7 @@
+     private final SelectedUserInteractor mSelectedUserInteractor;
+     private final ActivityManager mActivityManager;
+     private final AssistInteractor mInteractor;
++    private final Handler mUiHandler;
+     private final Handler mBgHandler;
+     private final Optional<InvocationEffectEnabler> mOptionalInvocationEffectEnabler;
+ 
+@@ -223,6 +230,7 @@
+         mSelectedUserInteractor = selectedUserInteractor;
+         mActivityManager = activityManager;
+         mInteractor = interactor;
++        mUiHandler = uiHandler;
+         mBgHandler = bgHandler;
+         mOptionalInvocationEffectEnabler = optionalInvocationEffectEnabler;
+ 
+@@ -354,7 +362,134 @@
+                 legacyDeviceState);
+         logStartAssistLegacy(legacyInvocationType, legacyDeviceState);
+         mInteractor.onAssistantStarted(legacyInvocationType);
++        if (!isService && isHeirPowerVoiceCandidate(args, assistComponent)) {
++            startHeirPowerVoiceAsync(context, new Bundle(args), assistComponent);
++            return;
++        }
+         startAssistInternal(context, args, assistComponent, isService);
++    }
++
++    private static final String HEIR_PACKAGE = "es.heir.phone";
++    private static final ComponentName HEIR_ASSIST =
++            new ComponentName(HEIR_PACKAGE, HEIR_PACKAGE + ".HeirAssistActivity");
++    private static final ComponentName HEIR_POWER_VOICE =
++            new ComponentName(HEIR_PACKAGE, HEIR_PACKAGE + ".HeirPowerVoiceActivity");
++    private static final String HEIR_POWER_PERMISSION = "android.permission.STATUS_BAR_SERVICE";
++    private static final String HEIR_SENSE_FEATURE = HEIR_PACKAGE + ".feature.SENSE";
++    private static final byte[] HEIR_SIGNER_SHA256 = new byte[] {
++        (byte) 0xa9, (byte) 0x76, (byte) 0x16, (byte) 0x8a,
++        (byte) 0x80, (byte) 0xfc, (byte) 0x1f, (byte) 0x16,
++        (byte) 0x3d, (byte) 0x39, (byte) 0x86, (byte) 0xfb,
++        (byte) 0xbc, (byte) 0xdc, (byte) 0x93, (byte) 0x11,
++        (byte) 0x77, (byte) 0x13, (byte) 0x06, (byte) 0x17,
++        (byte) 0x00, (byte) 0x67, (byte) 0x57, (byte) 0x73,
++        (byte) 0x31, (byte) 0x3f, (byte) 0x4e, (byte) 0xb7,
++        (byte) 0xf8, (byte) 0x05, (byte) 0xcd, (byte) 0xfa,
++    };
++
++    private boolean isHeirPowerVoiceCandidate(Bundle args, ComponentName assistComponent) {
++        return args != null
++                && args.getInt(INVOCATION_TYPE_KEY, INVOCATION_TYPE_UNKNOWN)
++                        == INVOCATION_TYPE_POWER_BUTTON_LONG_PRESS
++                && HEIR_ASSIST.equals(assistComponent)
++                && mDeviceProvisionedController.isDeviceProvisioned()
++                && mDeviceProvisionedController.isCurrentUserSetup()
++                && mSelectedUserInteractor.getSelectedUserId() == mUserTracker.getUserId();
++    }
++
++    /** Offload Binder verification and protected Power voice launch off SystemUI's main thread. */
++    private void startHeirPowerVoiceAsync(
++            Context context, Bundle fallbackArgs, ComponentName assistComponent) {
++        mBgHandler.post(() -> {
++            if (!tryStartHeirPowerVoice(context, fallbackArgs, assistComponent)) {
++                mUiHandler.post(() -> startAssistInternal(
++                        context, fallbackArgs, assistComponent, false /* isService */));
++            }
++        });
++    }
++
++    /** Only the authenticated native Power route can enter the protected one-shot voice child. */
++    private boolean tryStartHeirPowerVoice(
++            Context context, Bundle args, ComponentName assistComponent) {
++        try {
++            if (!isHeirPowerVoiceCandidate(args, assistComponent)
++                    || !context.getPackageManager().hasSystemFeature(HEIR_SENSE_FEATURE)
++                    || context.checkSelfPermission(HEIR_POWER_PERMISSION)
++                            != PackageManager.PERMISSION_GRANTED) {
++                return false;
++            }
++            final UserHandle user = mUserTracker.getUserHandle();
++            final Context userContext = context.createContextAsUser(user, 0);
++            final KeyguardManager keyguard = userContext.getSystemService(KeyguardManager.class);
++            final UserManager users = userContext.getSystemService(UserManager.class);
++            if (keyguard == null || users == null || keyguard.isKeyguardLocked()
++                    || keyguard.isDeviceLocked() || !users.isUserUnlocked()) {
++                return false;
++            }
++            final PackageManager pm = userContext.getPackageManager();
++            final ActivityInfo selected = pm.getActivityInfo(
++                    HEIR_ASSIST, PackageManager.MATCH_SYSTEM_ONLY);
++            final ActivityInfo child = pm.getActivityInfo(
++                    HEIR_POWER_VOICE, PackageManager.MATCH_SYSTEM_ONLY);
++            final PackageInfo pkgInfo = pm.getPackageInfo(
++                    HEIR_PACKAGE,
++                    PackageManager.MATCH_SYSTEM_ONLY | PackageManager.GET_SIGNING_CERTIFICATES);
++            if (!heirPowerComponentEnabled(pm, selected, HEIR_ASSIST)
++                    || !heirPowerComponentEnabled(pm, child, HEIR_POWER_VOICE)
++                    || !HEIR_POWER_PERMISSION.equals(child.permission)
++                    || selected.applicationInfo.uid != child.applicationInfo.uid
++                    || pkgInfo == null || pkgInfo.signingInfo == null
++                    || pkgInfo.signingInfo.hasMultipleSigners()
++                    || !pm.hasSigningCertificate(
++                            HEIR_PACKAGE, HEIR_SIGNER_SHA256, PackageManager.CERT_INPUT_SHA256)) {
++                return false;
++            }
++            // Drop all caller extras, URI, assist-context and origin hints. The explicit
++            // permission-protected component is the app's internally derived Power origin.
++            final Intent intent = new Intent(Intent.ACTION_ASSIST)
++                    .setComponent(HEIR_POWER_VOICE)
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
++            final ActivityOptions options = ActivityOptions.makeCustomAnimation(context,
++                    R.anim.search_launch_enter, R.anim.search_launch_exit);
++            options.setLaunchDisplayId(context.getDisplayId());
++            // Only the protected child receives authenticated SystemUI caller identity.
++            options.setShareIdentityEnabled(true);
++            if (!HEIR_ASSIST.equals(getAssistInfo())
++                    || mSelectedUserInteractor.getSelectedUserId() != mUserTracker.getUserId()
++                    || keyguard.isKeyguardLocked() || keyguard.isDeviceLocked()
++                    || !users.isUserUnlocked()) {
++                return false;
++            }
++            mUiHandler.post(() -> mCommandQueue.animateCollapsePanels(
++                    CommandQueue.FLAG_EXCLUDE_SEARCH_PANEL | CommandQueue.FLAG_EXCLUDE_RECENTS_PANEL,
++                    false /* force */));
++            userContext.startActivityAsUser(intent, options.toBundle(), user);
++            return true;
++        } catch (PackageManager.NameNotFoundException | RuntimeException unavailable) {
++            Log.w(TAG, "Heir Power voice entry unavailable; using ordinary assistant surface");
++            return false;
++        }
++    }
++
++    private static boolea heirPowerComponentEnabled(
++            PackageManager pm, ActivityInfo activity, ComponentName expected) {
++        if (!expected.getPackageName().equals(activity.packageName)
++                || !expected.getClassName().equals(activity.name)
++                || activity.targetActivity != null || !activity.exported || !activity.enabled
++                || activity.applicationInfo == null || !activity.applicationInfo.enabled) {
++            return false;
++        }
++        final int flags = activity.applicationInfo.flags;
++        if ((flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) == 0
++                || (flags & ApplicationInfo.FLAG_SUSPENDED) != 0) {
++            return false;
++        }
++        final int componentState = pm.getComponentEnabledSetting(expected);
++        final int appState = pm.getApplicationEnabledSetting(expected.getPackageName());
++        return (componentState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
++                || componentState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED)
++                && (appState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
++                || appState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED);
+     }
+ 
+     private boolean shouldOverrideAssist(Bundle args) {

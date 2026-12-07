@@ -1,0 +1,119 @@
+package es.heir.phone.os.settings
+
+import es.heir.phone.ipc.NativeSettingsScreen
+import es.heir.phone.nativeapp.common.screen.ScreenControl
+import es.heir.phone.nativeapp.common.screen.ScreenSurface
+import es.heir.phone.nativeipc.ProfilePreviewState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
+// spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls"
+internal enum class SettingsHubSection(val route: String, val label: String, val panel: NativeSettingsScreen.Panel? = null) {
+    LOCAL_AI(HeirSettingsRoute.LOCAL_AI, "Local AI"),
+    PHONE_USE(HeirSettingsRoute.PHONE_USE, "Phone Use & APK Control", NativeSettingsScreen.Panel.PHONE_USE),
+    NOTIFICATIONS(HeirSettingsRoute.NOTIFICATIONS, NativeSettingsScreen.NOTIFICATION_SUMMARIES, NativeSettingsScreen.Panel.NOTIFICATIONS),
+    SANDBOXED_PLAY(HeirSettingsRoute.SANDBOXED_PLAY, "Sandboxed Google Play", NativeSettingsScreen.Panel.SANDBOXED_PLAY),
+    THEMES(HeirSettingsRoute.THEMES, NativeSettingsScreen.Panel.THEMES.title, NativeSettingsScreen.Panel.THEMES),
+}
+
+sealed interface SettingsScreenFrame {
+    val settingsChoices: List<NativeSettingsScreen.Choice>? get() = null
+    fun describe(): ScreenSurface
+}
+
+internal data class DrawnSettingChoice(val choice: NativeSettingsScreen.Choice, val button: ScreenControl.Button? = null)
+
+class SettingsHubFrame internal constructor(
+    internal val visibleSections: List<SettingsHubSection>,
+    private val navigate: (SettingsHubSection) -> Boolean,
+) : SettingsScreenFrame {
+    override fun describe() = ScreenSurface("settings", "settings-os-hub", visibleSections.map { section ->
+        ScreenControl.Button(section.label) { navigate(section) }
+    })
+}
+
+internal class SettingsHubVisit(
+    private val current: () -> Boolean,
+    private val navigate: (SettingsHubSection) -> Boolean,
+) {
+    private val visibility = mutableMapOf<SettingsHubSection, () -> Boolean>()
+    private var displayed: SettingsHubFrame? = null
+
+    fun placed(section: SettingsHubSection, visible: () -> Boolean) {
+        visibility[section] = visible
+    }
+
+    fun frame(): SettingsHubFrame? {
+        val visible = if (current()) SettingsHubSection.entries.filter { visibility[it]?.invoke() == true } else emptyList()
+        if (visible.isEmpty()) {
+            displayed = null
+        } else if (displayed?.visibleSections != visible) {
+            displayed = SettingsHubFrame(visible, navigate)
+        }
+        return displayed
+    }
+}
+
+internal class SettingsDetailVisit(
+    private val section: SettingsHubSection,
+    private val current: () -> Boolean,
+    private val readChoices: () -> List<DrawnSettingChoice> = { emptyList() },
+    private val resumed: () -> Boolean = current,
+    private val back: () -> Boolean,
+) {
+    private var presented: SettingsDetailFrame? = null
+
+    fun frame(): SettingsScreenFrame? {
+        if (!current()) {
+            presented = null
+        } else {
+            val choices = section.panel?.let { readChoices() }
+            if (presented == null || presented?.drawnChoices != choices) presented = SettingsDetailFrame(section, choices, current, resumed, back)
+        }
+        return presented
+    }
+}
+
+internal class SettingsProfilePreviewVisit {
+    var heading by mutableStateOf<Long?>(null)
+    private var presented: SettingsProfilePreviewFrame? = null
+
+    fun frame(preview: ProfilePreviewState?, cancel: ScreenControl.Button?): SettingsScreenFrame? {
+        val publicPreview = preview?.let { NativeSettingsScreen.ProfilePreview.forProfile(it.profileId) }
+        if (preview == null || preview.visit != heading || publicPreview == null || cancel == null ||
+            cancel.label != NativeSettingsScreen.CANCEL_PREVIEW) {
+            presented = null
+        } else if (presented?.visit != preview.visit || presented?.cancel !== cancel) {
+            presented = SettingsProfilePreviewFrame(preview.visit, publicPreview.layer, cancel)
+        }
+        return presented
+    }
+}
+
+private class SettingsProfilePreviewFrame(
+    val visit: Long,
+    private val layer: String,
+    val cancel: ScreenControl.Button,
+) : SettingsScreenFrame {
+    override fun describe() = ScreenSurface("settings", layer, listOf(cancel))
+}
+
+private class SettingsDetailFrame(
+    private val section: SettingsHubSection,
+    val drawnChoices: List<DrawnSettingChoice>?,
+    private val current: () -> Boolean,
+    private val resumed: () -> Boolean,
+    private val back: () -> Boolean,
+) : SettingsScreenFrame {
+    override val settingsChoices get() = drawnChoices?.map { it.choice }
+
+    override fun describe() = ScreenSurface("settings", "settings-os-${section.route}", buildList {
+        add(ScreenControl.Button("Back") { back() })
+        drawnChoices.orEmpty().mapNotNull { it.button }.forEach { button ->
+            add(ScreenControl.Button(button.label) {
+                if (!current()) false else button.press().takeIf { resumed() }
+            })
+        }
+    })
+}

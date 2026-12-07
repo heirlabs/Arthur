@@ -1,0 +1,27 @@
+{
+  "key": "heir/app/shell/index@6",
+  "spec": "spec/app/shell/index.md",
+  "shape": "08f9a49259699ae3",
+  "sealed": {
+    "shape": "08f9a49259699ae3",
+    "state": "b898be65991789ae"
+  },
+  "state": {
+    "trail": [
+      "Clock"
+    ],
+    "drawer": false,
+    "assistant": "Bar",
+    "image": false,
+    "contacts": false,
+    "route": 0,
+    "spokenRoute": 0,
+    "textAsk": {
+      "tag": "NoTextAsk"
+    },
+    "textAskThrough": 0,
+    "front": {
+      "tag": "HomeFront"
+    }
+  }
+}

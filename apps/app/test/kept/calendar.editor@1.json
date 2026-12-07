@@ -1,0 +1,149 @@
+{
+  "key": "heir/app/calendar/editor@1",
+  "spec": "spec/app/calendar/editor.md",
+  "shape": "42364efc15700d7c",
+  "sealed": {
+    "shape": "42364efc15700d7c",
+    "state": "8808f0a60235f51a"
+  },
+  "state": {
+    "owner": 1,
+    "form": "EditEvent",
+    "shown": false,
+    "target": 4294967337,
+    "day": 20000,
+    "revision": 3,
+    "titled": true,
+    "allDay": false,
+    "start": 0,
+    "end": 1,
+    "repeats": false,
+    "scope": "Unchosen",
+    "extras": false,
+    "draft": {
+      "sync": "Edited",
+      "edits": 2,
+      "carried": 0,
+      "base": 3
+    },
+    "kept": true,
+    "banner": "Available",
+    "confirming": "NoConfirm",
+    "write": {
+      "id": 2,
+      "outcome": "Unknown"
+    },
+    "kind": "Create",
+    "writing": 0,
+    "filed": false,
+    "unknownCreate": true,
+    "separate": false,
+    "receipts": {
+      "status": "Loaded",
+      "ticket": 1
+    },
+    "latched": [
+      4294967337
+    ],
+    "unreadable": false
+  },
+  "kept": [
+    "owner",
+    "form",
+    "target",
+    "day",
+    "revision",
+    "titled",
+    "draft",
+    "kept",
+    "banner",
+    "latched",
+    "unknownCreate",
+    "write"
+  ],
+  "earlier": [
+    {
+      "from": "3e4a01854f",
+      "until": "897db85aa1",
+      "state": {
+        "owner": 1,
+        "form": "EditEvent",
+        "shown": false,
+        "target": 41,
+        "day": 20000,
+        "revision": 3,
+        "titled": true,
+        "allDay": false,
+        "start": 0,
+        "end": 1,
+        "repeats": false,
+        "scope": "Unchosen",
+        "extras": false,
+        "draft": {
+          "sync": "Edited",
+          "edits": 2,
+          "carried": 0,
+          "base": 3
+        },
+        "kept": true,
+        "banner": "Available",
+        "confirming": "NoConfirm",
+        "write": {
+          "id": 2,
+          "outcome": "Unknown"
+        },
+        "kind": "Create",
+        "writing": 0,
+        "filed": false,
+        "unknownCreate": true,
+        "separate": false,
+        "receipts": {
+          "status": "Loaded",
+          "ticket": 1
+        },
+        "latched": [
+          41
+        ]
+      },
+      "reads": {
+        "owner": 1,
+        "form": "EditEvent",
+        "shown": false,
+        "target": 41,
+        "day": 20000,
+        "revision": 3,
+        "titled": true,
+        "allDay": false,
+        "start": 0,
+        "end": 1,
+        "repeats": false,
+        "scope": "Unchosen",
+        "extras": false,
+        "draft": {
+          "sync": "Edited",
+          "edits": 2,
+          "carried": 0,
+          "base": 3
+        },
+        "kept": true,
+        "banner": "Available",
+        "confirming": "NoConfirm",
+        "write": {
+          "id": 2,
+          "outcome": "Unknown"
+        },
+        "kind": "Create",
+        "writing": 0,
+        "filed": false,
+        "unknownCreate": true,
+        "separate": false,
+        "receipts": {
+          "status": "Loaded",
+          "ticket": 1
+        },
+        "latched": [],
+        "unreadable": false
+      }
+    }
+  ]
+}

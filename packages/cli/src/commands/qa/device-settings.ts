@@ -1,0 +1,144 @@
+import type { Adb } from "./device-adb.ts";
+import { record, text } from "./device-data.ts";
+import { openPage } from "./device-page.ts";
+import type { DeviceCaseResult } from "./device-run.ts";
+
+const STREAMS = { voiceCall: 0, system: 1, ring: 2, media: 3, alarm: 4, notification: 5, accessibility: 10 } as const;
+type Stream = keyof typeof STREAMS;
+const RINGER_MODES = ["SILENT", "VIBRATE", "NORMAL"] as const;
+const NIGHT_MODES = ["yes", "no", "auto"] as const;
+
+const DND = ["off", "priority", "none", "alarms"] as const;
+
+/** Heir's own preferences a case may change through Settings or Ask Arthur: voice mode, model, AI mode and the preferences document that holds Ask before Heir acts. */
+const HEIR_KEYS = ["heir.voiceMode", "heir.llmMode", "heir.aiMode", "heir.localModel", "heir.preferences", "heir.appearance", "heir.textScale"] as const;
+
+/** The owner's phone settings a run of the matrix may change, as Android and Heir report them. */
+export interface PhoneSettings {
+  readonly volumes: Readonly<Record<Stream, number>>;
+  readonly ringer: (typeof RINGER_MODES)[number] | "unknown";
+  readonly night: string;
+  readonly fontScale: string;
+  /** Do Not Disturb, as `zen_mode` numbers it: 0 off, 1 priority, 2 none, 3 alarms. */
+  readonly zen: string;
+  readonly brightness: string;
+  /** 1 while the phone sets the brightness itself. */
+  readonly brightnessMode: string;
+  /** Heir's shared preferences by key, a key it does not hold absent; undefined where Heir's page could not be read. */
+  readonly heir: Readonly<Record<string, string>> | undefined;
+}
+
+/** Something a run left on the phone or in the agent that the owner did not have before it. */
+export interface SideEffect {
+  readonly id: string;
+  readonly what: string;
+  readonly detail: unknown;
+}
+
+const READ = [
+  ...Object.entries(STREAMS).map(([name, stream]) => `echo "${name}=$(cmd audio get-stream-volume ${String(stream)})"`),
+  `echo "ringer=$(settings get global mode_ringer)"`,
+  `echo "night=$(cmd uimode night)"`,
+  `echo "fontScale=$(settings get system font_scale)"`,
+  `echo "zen=$(settings get global zen_mode)"`,
+  `echo "brightness=$(settings get system screen_brightness)"`,
+  `echo "brightnessMode=$(settings get system screen_brightness_mode)"`,
+].join("; ");
+
+/** Calls `method` of Heir's native plugin `plugin` through its page, and answers what it resolved with. */
+async function heirCall(adb: Adb, plugin: string, method: string, options: Readonly<Record<string, unknown>>): Promise<unknown> {
+  const page = await openPage(adb);
+  try {
+    return await page.evaluate(`Capacitor.nativePromise(${JSON.stringify(plugin)}, ${JSON.stringify(method)}, ${JSON.stringify(options)})`);
+  } finally {
+    await page.close();
+  }
+}
+
+async function heirPreferences(adb: Adb): Promise<Readonly<Record<string, string>> | undefined> {
+  const values = record(record(await heirCall(adb, "HeirPreferences", "snapshot", {}).catch(() => undefined)).values);
+  return Object.keys(values).length === 0 ? undefined : Object.fromEntries(HEIR_KEYS.flatMap((key) => (typeof values[key] === "string" ? [[key, values[key]]] : [])));
+}
+
+/** The phone's volumes per stream, ringer mode, night mode, font scale, Do Not Disturb, brightness and Heir's own preferences now. */
+export async function readSettings(adb: Adb): Promise<PhoneSettings> {
+  const said = new Map((await adb.shell(READ)).split("\n").map((line) => line.trim()).filter((line) => line.includes("="))
+    .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)] as const));
+  const volume = (name: Stream) => Number(/-> (\d+)/.exec(said.get(name) ?? "")?.[1] ?? Number.NaN);
+  return {
+    volumes: Object.fromEntries(Object.keys(STREAMS).map((name) => [name, volume(name as Stream)])) as Record<Stream, number>,
+    ringer: RINGER_MODES[Number(said.get("ringer"))] ?? "unknown",
+    night: /Night mode: (\S+)/.exec(said.get("night") ?? "")?.[1] ?? "",
+    fontScale: (said.get("fontScale") ?? "").trim(),
+    zen: (said.get("zen") ?? "").trim(),
+    brightness: (said.get("brightness") ?? "").trim(),
+    brightnessMode: (said.get("brightnessMode") ?? "").trim(),
+    heir: await heirPreferences(adb),
+  };
+}
+
+const heirChanged = (before: PhoneSettings["heir"], after: PhoneSettings["heir"]) =>
+  before === undefined || after === undefined ? [] : HEIR_KEYS.filter((key) => before[key] !== after[key]);
+
+/** What differs between two readings of the phone's settings, one line each. */
+export function settingsChanged(before: PhoneSettings, after: PhoneSettings): readonly string[] {
+  return [
+    ...Object.keys(STREAMS).map((name) => name as Stream).filter((name) => before.volumes[name] !== after.volumes[name])
+      .map((name) => `${name} volume ${String(before.volumes[name])} → ${String(after.volumes[name])}`),
+    ...(before.ringer === after.ringer ? [] : [`ringer ${before.ringer} → ${after.ringer}`]),
+    ...(before.night === after.night ? [] : [`night mode ${before.night} → ${after.night}`]),
+    ...(before.fontScale === after.fontScale ? [] : [`font scale ${before.fontScale} → ${after.fontScale}`]),
+    ...(before.zen === after.zen ? [] : [`Do Not Disturb (zen_mode) ${before.zen} → ${after.zen}`]),
+    ...(before.brightness === after.brightness && before.brightnessMode === after.brightnessMode ? [] : [`brightness ${before.brightness} (mode ${before.brightnessMode}) → ${after.brightness} (mode ${after.brightnessMode})`]),
+    ...heirChanged(before.heir, after.heir).map((key) => `Heir's ${key} ${before.heir?.[key] ?? "unset"} → ${after.heir?.[key] ?? "unset"}`),
+  ];
+}
+
+/**
+ * Sets back each of `before` the phone no longer has, volumes before the ringer mode that a ring volume changes, and
+ * Heir's preferences through its own page; turns the torch off when `lit`, since Android does not say whether it is on.
+ * Says what had changed and what still differs.
+ */
+export async function restoreSettings(adb: Adb, before: PhoneSettings, lit: boolean): Promise<{ readonly changed: readonly string[]; readonly notRestored: readonly string[] }> {
+  const now = await readSettings(adb);
+  const volumes = Object.entries(STREAMS).filter(([name]) => Number.isFinite(before.volumes[name as Stream]) && before.volumes[name as Stream] !== now.volumes[name as Stream])
+    .map(([name, stream]) => `cmd audio set-volume ${String(stream)} ${String(before.volumes[name as Stream])}`);
+  const commands = [
+    ...volumes,
+    ...(before.ringer !== "unknown" && (volumes.length > 0 || before.ringer !== now.ringer) ? [`cmd audio set-ringer-mode ${before.ringer}`] : []),
+    ...(NIGHT_MODES.some((mode) => mode === before.night) && before.night !== now.night ? [`cmd uimode night ${before.night}`] : []),
+    ...(before.fontScale === now.fontScale ? []
+      : /^\d+(\.\d+)?$/.test(before.fontScale) ? [`settings put system font_scale ${before.fontScale}`]
+      : before.fontScale === "null" ? ["settings delete system font_scale"] : []),
+    ...(before.zen === now.zen || DND[Number(before.zen)] === undefined ? [] : [`cmd notification set_dnd ${DND[Number(before.zen)] ?? "off"}`]),
+    ...(before.brightness === now.brightness && before.brightnessMode === now.brightnessMode) || !/^\d+$/.test(before.brightness) || !/^[01]$/.test(before.brightnessMode) ? []
+      : [`settings put system screen_brightness_mode 0`, `settings put system screen_brightness ${before.brightness}`, `settings put system screen_brightness_mode ${before.brightnessMode}`],
+  ];
+  if (commands.length > 0) await adb.shell(commands.join("; "));
+  const torch = lit ? await heirCall(adb, "ElizaSystem", "setFlashlight", { enabled: false }).then(() => [], (error: unknown) => [`the torch, which a case lit, could not be turned off: ${error instanceof Error ? error.message : String(error)}`]) : [];
+  for (const key of heirChanged(before.heir, now.heir)) {
+    const was = before.heir?.[key];
+    await heirCall(adb, "HeirPreferences", was === undefined ? "remove" : "set", was === undefined ? { key } : { key, value: was }).catch(() => undefined);
+  }
+  const after = await readSettings(adb);
+  const unread = before.heir === undefined || after.heir === undefined ? ["Heir's preferences, which its page did not give, so they were not checked"] : [];
+  return { changed: [...settingsChanged(before, now), ...(lit ? ["the torch, which a case lit, turned off"] : [])], notRestored: [...settingsChanged(before, after), ...torch, ...unread] };
+}
+
+const READ_OPERATIONS = /read|_list|search/;
+const READ_ACTIONS = /^(VIEWS|REPLY|NONE|IGNORE|CONTINUE)$|_(GET|READ|LIST\w*|SEARCH\w*|STATUS)$/;
+const READ_ASKS = /^(list|get|read|search|status|show|find)$/;
+
+/** The changes each case's turn made that stay after it: device operations the phone applied, and agent actions that were done, other than reads. */
+export function sideEffectsOf(results: readonly DeviceCaseResult[]): readonly SideEffect[] {
+  return results.flatMap((result) => {
+    const turn = result.device?.turn;
+    if (turn === undefined) return [];
+    const applied = turn.operations.filter((operation) => /Applied|Unknown/.test(operation.phase) && !READ_OPERATIONS.test(operation.type))
+      .map((operation) => ({ id: result.id, what: `${operation.type} (${operation.phase})`, detail: { operation: operation.operation, result: operation.result } }));
+    const done = turn.steps
+      .filter((step) => step.outcome === "RecordedDone" && !READ_ACTIONS.test(step.action) && !READ_ASKS.test(text(step.args.action) || text(step.args.op)))
+      .map((step) => ({ id: result.id, what: step.action, detail: step.args }));
+    return [...applied, ...done];
+  });
+}

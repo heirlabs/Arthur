@@ -1,0 +1,359 @@
+// spec/app/clock/alarms.md, "Story: Manage my alarms"; spec/app/clock/index.md, "One sheet opens at a time, and editing an alarm requires a positive alarm id"; spec/app/shell/layers.md, "Story: Keep a sheet or a dialog above the phone"
+import type { ClockSound } from "@repo/launcher-records";
+import { Button, Chip, ChoiceSelect, Input, Label, Sheet, SheetContent, Switch } from "@repo/ui";
+import { Effect, type ManagedRuntime } from "effect";
+import { Minus, Plus, Trash2, Volume2 } from "lucide-react";
+import { type RefObject, use, useState } from "react";
+import { Machine as ClockViewMachine } from "../../gen/app__clock.effect.vibe";
+import { useMachine as useClockView } from "../../gen/app__clock.react.ts";
+import { type Alarm, Machine as AlarmsMachine } from "../../gen/app__clock__alarms.effect.vibe";
+import { useMachine as useAlarms } from "../../gen/app__clock__alarms.react.ts";
+import { defaultSnooze } from "../../gen/app__clock__alarms.ts";
+import type { Machine as ToastsMachine } from "../../gen/app__notices__toasts.effect.vibe";
+import { thinScreenDestination } from "../assistant/thin-web-screen.ts";
+import type { Said } from "../notices/index.vibe";
+import { useTimed } from "../runtime/ui.tsx";
+import { untimed } from "../runtime/index.vibe";
+import { StandaloneView } from "../surface.ts";
+import { type AlarmDraft, createAlarm, deleteAlarmWithUndo, updateAlarm } from "./alarms.vibe";
+import { playChimePulse } from "./chime.ts";
+import { ALARM_SOUNDS, type AlarmMeta, SNOOZE_OPTIONS, alarmMetaOf, isAlarmSound } from "./records.ts";
+import type { ClockResident } from "./sync.vibe";
+import {
+  DAYS_MASK_EVERY_DAY,
+  DAYS_MASK_WEEKDAYS,
+  DAYS_MASK_WEEKENDS,
+  DAY_FULL_NAMES,
+  DAY_INITIALS,
+  formatAlarmCountdown,
+  formatAlarmTime,
+  hasDayBit,
+  nextAlarmFireAt,
+  toggleDayBit,
+} from "./time.ts";
+import { useClockMeta, useClockReading } from "./useClockStore.ts";
+
+const soundChoices = ALARM_SOUNDS.map(({ id, label }) => ({ value: id, label }));
+const snoozeChoices = SNOOZE_OPTIONS.map((minutes) => ({ value: String(minutes), label: `${minutes}m` }));
+
+export interface AlarmEditorSheetProps {
+  /** Resident Clock runtime plus Toasts for undoable delete. */
+  runtime: ManagedRuntime.ManagedRuntime<ClockResident | ClockViewMachine | ToastsMachine | Said, unknown>;
+  /** Alarm id being edited, or undefined when creating a new alarm. */
+  alarmId?: number;
+  /** Called when the sheet closes or finishes saving/deleting. */
+  onClose: () => void;
+  /** The retained Clock tabs beneath an existing alarm editor. */
+  returnTabs?: RefObject<HTMLDivElement | null>;
+}
+
+interface AlarmEditorFormProps {
+  readonly runtime: AlarmEditorSheetProps["runtime"];
+  readonly existing?: Alarm;
+  readonly existingMeta?: AlarmMeta;
+  readonly hour24: boolean;
+  readonly onClose: () => void;
+  readonly returnTabs?: AlarmEditorSheetProps["returnTabs"];
+}
+
+const repeatPresets = [
+  { label: "Weekdays", mask: DAYS_MASK_WEEKDAYS },
+  { label: "Weekends", mask: DAYS_MASK_WEEKENDS },
+  { label: "Every day", mask: DAYS_MASK_EVERY_DAY },
+  { label: "One-time", mask: 0 },
+] as const;
+
+const presetChip = "text-xs [&_button]:px-2.5";
+
+type DraftTime = Pick<AlarmDraft, "hour" | "minute">;
+type TimeStep = { readonly part: "hour"; readonly offset: -1 | 1 | 12 } | { readonly part: "minute"; readonly offset: -1 | 1 };
+
+function steppedTime(time: DraftTime, { part, offset }: TimeStep): DraftTime {
+  return part === "hour" ? { ...time, hour: (time.hour + offset + 24) % 24 }
+    : { ...time, minute: (time.minute + offset + 60) % 60 };
+}
+
+function AlarmEditorForm({ runtime, existing, existingMeta, hour24, onClose, returnTabs }: AlarmEditorFormProps) {
+  const alarms = useTimed(runtime, useAlarms);
+  const view = useClockView(runtime);
+  const standalone = use(StandaloneView) === "Clock";
+
+  const [time, setTime] = useState<DraftTime>(() => ({ hour: existing?.hour ?? 7, minute: existing?.minute ?? 0 }));
+  const { hour, minute } = time;
+  const [daysMask, setDaysMask] = useState<number>(() => existing?.daysMask ?? 0);
+  const [label, setLabel] = useState<string>(() => existingMeta?.label ?? "");
+  const [sound, setSound] = useState<ClockSound>(() => existingMeta?.sound ?? "radar");
+  const [snoozeMinutes, setSnoozeMinutes] = useState<number>(() => existing?.snoozeMinutes ?? defaultSnooze);
+  const [vibrate, setVibrate] = useState<boolean>(() => existing?.vibrate ?? true);
+  const [saving, setSaving] = useState(false);
+
+  const display = formatAlarmTime(hour, minute, hour24);
+  const countdownText = useClockReading(runtime, (now) => {
+    const previewFire = now > 0 ? nextAlarmFireAt(hour, minute, daysMask, now) : 0;
+    return previewFire > 0 ? formatAlarmCountdown(previewFire, now) : undefined;
+  });
+
+  const canClose = view.can({ type: "closeSheet" });
+  const canSave = existing !== undefined
+    ? alarms.can({ type: "update", id: existing.id, hour, minute, daysMask, snoozeMinutes, vibrate, fireAt: 1 })
+    : alarms.can({ type: "create", hour, minute, daysMask, snoozeMinutes, vibrate, fireAt: 1 });
+  const canDelete = existing !== undefined && alarms.can({ type: "requestDelete", id: existing.id, now: untimed });
+  const thinDraft = existing === undefined && !saving ? "clock-alarm-draft" : undefined;
+  const repeatControl = standalone && thinDraft !== undefined ? "" : undefined;
+  const draft: AlarmDraft = { hour, minute, daysMask, label, sound, snoozeMinutes, vibrate };
+  const pristine = existing !== undefined && existing.phase === "Idle" && hour === existing.hour && minute === existing.minute
+    && daysMask === existing.daysMask && label === (existingMeta?.label ?? "") && sound === (existingMeta?.sound ?? "radar")
+    && snoozeMinutes === existing.snoozeMinutes && vibrate === existing.vibrate;
+  const savedVisit = standalone && pristine && !saving && canClose && view.state?.tab === "Alarms"
+    && view.state.sheet.tag === "EditAlarm" && view.state.sheet.alarmId === existing.id
+    ? JSON.stringify([existing.id, existing.revision]) : undefined;
+  const bindSavedCancel = (element: HTMLButtonElement | null) => {
+    if (!element || !existing || !returnTabs || savedVisit === undefined) return undefined;
+    return thinScreenDestination(element, () => {
+      const sheet = element.closest("[data-heir-thin-layer='clock-alarm-edit']");
+      const tabs = returnTabs.current;
+      const [clock, stored] = runtime.runSync(Effect.all([
+        Effect.flatMap(ClockViewMachine, (machine) => machine.get()), Effect.flatMap(AlarmsMachine, (machine) => machine.get()),
+      ]));
+      if (!sheet || !tabs || sheet.getAttribute("data-heir-thin-ready") !== savedVisit || clock.tab !== "Alarms"
+        || clock.sheet.tag !== "EditAlarm" || clock.sheet.alarmId !== existing.id
+        || !stored.items.some(({ id, phase, revision }) => id === existing.id && phase === "Idle" && revision === existing.revision)) return undefined;
+      return (anchor) => {
+        const returned = runtime.runSync(Effect.flatMap(ClockViewMachine, (machine) => machine.get()));
+        return anchor === tabs && returnTabs.current === tabs && !sheet.isConnected && returned.tab === "Alarms" && returned.sheet.tag === "NoSheet"
+          && tabs.querySelector("[role='tabpanel'][data-state='active'] [aria-label='Alarms']") !== null;
+      };
+    }, savedVisit);
+  };
+
+  const inNewAlarm = standalone && thinDraft !== undefined && view.state?.sheet.tag === "NewAlarm";
+  const timeVisit = inNewAlarm ? JSON.stringify([hour, minute, hour24]) : undefined;
+  const timeButton = (step: TimeStep) => ({
+    "data-heir-thin-control": timeVisit === undefined ? undefined : thinDraft,
+    onClick: () => setTime((previous) => steppedTime(previous, step)),
+    ref: (button: HTMLButtonElement | null) => {
+      if (button === null || timeVisit === undefined) return undefined;
+      return thinScreenDestination(button, () => {
+        const sheet = button.closest("[data-heir-thin-layer='clock-alarm-draft']");
+        const clock = button.closest("[data-heir-clock-draft-time]");
+        if (!sheet || !clock || clock.getAttribute("data-heir-draft-revision") !== timeVisit) return undefined;
+        const next = steppedTime(time, step);
+        const nextDisplay = formatAlarmTime(next.hour, next.minute, hour24);
+        const [shownHour, shownMinute] = nextDisplay.time.split(":");
+        const nextVisit = JSON.stringify([next.hour, next.minute, hour24]);
+        const selected = (label: string) => clock.querySelector(`[aria-label="${label}"]`)?.textContent;
+        return (anchor) => anchor === sheet && clock === button.closest("[data-heir-clock-draft-time]")
+          && clock.getAttribute("data-heir-draft-revision") === nextVisit
+          && selected("Selected hour") === shownHour && selected("Selected minute") === shownMinute
+          && selected("Toggle AM or PM") === (hour24 ? undefined : nextDisplay.period);
+      }, timeVisit);
+    },
+  });
+
+  const handleClose = () => {
+    if (canClose) onClose();
+  };
+
+  const handleSave = () => {
+    if (!canSave || saving) return;
+    setSaving(true);
+    if (existing !== undefined) {
+      void runtime.runPromise(updateAlarm(existing.id, draft)).then(
+        (ok) => {
+          setSaving(false);
+          if (ok) onClose();
+        },
+        () => setSaving(false),
+      );
+      return;
+    }
+    void runtime.runPromise(createAlarm(draft)).then(
+      (createdId) => {
+        setSaving(false);
+        if (createdId > 0) onClose();
+      },
+      () => setSaving(false),
+    );
+  };
+
+  const handleDelete = () => {
+    if (existing === undefined || !canDelete || saving) return;
+    setSaving(true);
+    void runtime.runPromise(deleteAlarmWithUndo(existing.id)).then(
+      (ok) => {
+        setSaving(false);
+        if (ok) onClose();
+      },
+      () => setSaving(false),
+    );
+  };
+
+  return (
+    <Sheet open onOpenChange={(opened) => (opened ? undefined : handleClose())}>
+      <SheetContent
+        data-heir-clock-sheet=""
+        title={existing !== undefined ? "Edit alarm" : "New alarm"}
+        description={countdownText}
+        data-heir-thin-layer={savedVisit === undefined ? thinDraft : "clock-alarm-edit"}
+        data-heir-thin-ready={savedVisit}
+        withAskHeir
+        actions={
+          <>
+            <Button variant="ghost" ref={savedVisit === undefined ? undefined : bindSavedCancel}
+              data-heir-thin-control={thinDraft === undefined && savedVisit === undefined ? undefined : "clock-alarms"} disabled={!canClose || saving} onClick={handleClose}>Cancel</Button>
+            {existing !== undefined && (
+              <Button variant="destructive" aria-label="Delete alarm" disabled={!canDelete || saving} onClick={handleDelete}>
+                <Trash2 aria-hidden className="size-4.5" />
+                Delete
+              </Button>
+            )}
+            <Button data-consequence="outward" data-heir-thin-control={thinDraft === undefined ? undefined : ""} disabled={!canSave || saving} onClick={handleSave}>Save</Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 py-1">
+          <div className="flex items-center justify-center gap-4 rounded-tile bg-secondary px-4 py-2.5"
+            data-heir-clock-draft-time={timeVisit === undefined ? undefined : ""} data-heir-draft-revision={timeVisit}>
+            <div className="flex flex-col items-center gap-0.5">
+              <Button variant="ghost" size="icon" aria-label="Increase hour" {...timeButton({ part: "hour", offset: 1 })}>
+                <Plus aria-hidden className="size-4.5" />
+              </Button>
+              <span className="text-4xl font-light tracking-tight tabular-nums" aria-label="Selected hour">
+                {display.time.split(":")[0]}
+              </span>
+              <Button variant="ghost" size="icon" aria-label="Decrease hour" {...timeButton({ part: "hour", offset: -1 })}>
+                <Minus aria-hidden className="size-4.5" />
+              </Button>
+            </div>
+            <span className="text-3xl font-light text-muted-foreground">:</span>
+            <div className="flex flex-col items-center gap-0.5">
+              <Button variant="ghost" size="icon" aria-label="Increase minute" {...timeButton({ part: "minute", offset: 1 })}>
+                <Plus aria-hidden className="size-4.5" />
+              </Button>
+              <span className="text-4xl font-light tracking-tight tabular-nums" aria-label="Selected minute">
+                {display.time.split(":")[1]}
+              </span>
+              <Button variant="ghost" size="icon" aria-label="Decrease minute" {...timeButton({ part: "minute", offset: -1 })}>
+                <Minus aria-hidden className="size-4.5" />
+              </Button>
+            </div>
+            {!hour24 && (
+              <Button variant="outline" aria-label="Toggle AM or PM" {...timeButton({ part: "hour", offset: 12 })} className="ml-2 rounded-full">
+                {display.period}
+              </Button>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-2" data-heir-draft-revision={repeatControl === undefined ? undefined : daysMask}>
+            <div className="flex justify-between gap-1" role="group" aria-label="Repeat days">
+              {DAY_INITIALS.map((initial, idx) => (
+                <Chip
+                  key={DAY_FULL_NAMES[idx]}
+                  pressed={hasDayBit(daysMask, idx)}
+                  aria-label={DAY_FULL_NAMES[idx]}
+                  data-heir-thin-control={repeatControl}
+                  onPressedChange={() => setDaysMask((prev) => toggleDayBit(prev, idx))}
+                >
+                  {initial}
+                </Chip>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {repeatPresets.map(({ label, mask }) => <Chip key={mask} className={presetChip} pressed={daysMask === mask}
+                aria-disabled={daysMask === mask} data-heir-thin-control={repeatControl}
+                onPressedChange={() => setDaysMask(mask)}>{label}</Chip>)}
+            </div>
+          </div>
+
+          <Input
+            id="alarm-label-input"
+            aria-label="Alarm label"
+            data-heir-thin-control={thinDraft === undefined ? undefined : ""}
+            placeholder="Label"
+            maxLength={200}
+            value={label}
+            className="scroll-mb-24"
+            onFocus={(event) => { event.currentTarget.scrollIntoView?.({ block: "center" }); }}
+            onChange={(event) => setLabel(event.target.value)}
+          />
+
+          <div className="flex flex-col gap-2.5 rounded-tile bg-secondary p-3">
+            <div className="flex items-center gap-2">
+              <Label htmlFor="alarm-sound-select" className="w-18 shrink-0">Sound</Label>
+              <ChoiceSelect id="alarm-sound-select" label="Alarm sound" value={sound}
+                choices={soundChoices} className="flex-1 bg-background"
+                thin={thinDraft === undefined ? undefined : { layer: "clock-alarm-sound", returnLayer: thinDraft }}
+                onValueChange={(next) => { if (isAlarmSound(next)) setSound(next); }} />
+              <Button variant="ghost" size="icon" aria-label="Preview sound" onClick={() => playChimePulse(sound, false)}>
+                <Volume2 aria-hidden className="size-4.5" />
+              </Button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Label htmlFor="alarm-snooze-select" className="w-18 shrink-0">Snooze</Label>
+              <ChoiceSelect id="alarm-snooze-select" label="Snooze duration" value={String(snoozeMinutes)}
+                choices={snoozeChoices} className="flex-1 bg-background"
+                thin={thinDraft === undefined ? undefined : { layer: "clock-alarm-snooze", returnLayer: thinDraft }}
+                onValueChange={(next) => {
+                  const parsed = Number(next);
+                  if (Number.isInteger(parsed) && SNOOZE_OPTIONS.includes(parsed)) setSnoozeMinutes(parsed);
+                }} />
+            </div>
+
+            <div className="flex items-center justify-between pt-0.5">
+              <Label htmlFor="alarm-vibrate-switch">Vibrate</Label>
+              <Switch id="alarm-vibrate-switch" aria-label="Vibrate" data-heir-thin-control={inNewAlarm ? "" : undefined}
+                checked={vibrate} onCheckedChange={setVibrate} />
+            </div>
+          </div>
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/** Bottom sheet for creating or editing an alarm. */
+export function AlarmEditorSheet({ runtime, alarmId, onClose, returnTabs }: AlarmEditorSheetProps) {
+  const alarmsState = useAlarms(runtime).state;
+  const meta = useClockMeta(runtime);
+
+  if (alarmId !== undefined && alarmsState === undefined) {
+    return (
+      <Sheet open onOpenChange={(opened) => (opened ? undefined : onClose())}>
+        <SheetContent data-heir-clock-sheet="" title="Edit alarm">
+          <div aria-busy className="py-6 text-center text-sm text-muted-foreground">Loading</div>
+        </SheetContent>
+      </Sheet>
+    );
+  }
+
+  const existing = alarmId !== undefined ? alarmsState?.items.find((item) => item.id === alarmId) : undefined;
+  if (alarmId !== undefined && existing === undefined) {
+    return (
+      <Sheet open onOpenChange={(opened) => (opened ? undefined : onClose())}>
+        <SheetContent
+          data-heir-clock-sheet=""
+          title="Alarm unavailable"
+          actions={<Button variant="ghost" onClick={onClose}>Close</Button>}
+        >
+          <div className="py-2" />
+        </SheetContent>
+      </Sheet>
+    );
+  }
+
+  const existingMeta = existing !== undefined ? alarmMetaOf(meta, existing.id) : undefined;
+  const formKey = existing !== undefined ? `edit-${existing.id}-${existing.revision}` : "new";
+
+  return (
+    <AlarmEditorForm
+      key={formKey}
+      runtime={runtime}
+      existing={existing}
+      existingMeta={existingMeta}
+      hour24={meta.hour24}
+      onClose={onClose}
+      returnTabs={returnTabs}
+    />
+  );
+}

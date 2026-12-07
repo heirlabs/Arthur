@@ -1,0 +1,2979 @@
+// @vitest-environment happy-dom
+import { systemNoticeText } from "@elizaos/core";
+import { Effect } from "effect";
+import { act } from "react";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { Machine as Conversation } from "../gen/app__assistant.effect.vibe";
+import { Machine as Attachments } from "../gen/app__assistant__attachments.effect.vibe";
+import { Machine as Chats } from "../gen/app__assistant__chats.effect.vibe";
+import { Machine as Composer } from "../gen/app__assistant__composer.effect.vibe";
+import { Machine as Locator } from "../gen/app__assistant__context.effect.vibe";
+import { Machine as Reply } from "../gen/app__assistant__reply.effect.vibe";
+import { Machine as Search } from "../gen/app__assistant__search.effect.vibe";
+import * as Pages from "../gen/app__settings.effect.vibe";
+import * as Prefs from "../gen/app__settings__preferences.effect.vibe";
+import { Machine as Shell, showing } from "../gen/app__shell.effect.vibe";
+import { Machine as Canvas } from "../gen/app__shell__keyboard.effect.vibe";
+import type { Detent, Event as ShellEvent } from "../gen/app__shell.ts";
+import { Machine as Layers, listed as layerListed } from "../gen/app__shell__layers.effect.vibe";
+import { Machine as Speaker } from "../gen/app__voice__output.effect.vibe";
+import type { Mount } from "../src/areas.ts";
+import assistant from "../src/assistant/index.tsx";
+import home from "../src/home/index.tsx";
+import { savedKey, written } from "../src/home/saved.vibe";
+import { Machine as Home } from "../gen/app__home.effect.vibe";
+import { localModelReadinessCopy, localModelReadinessOf } from "../src/assistant/localModelReadiness.ts";
+import { Talk } from "../src/assistant/talk.vibe";
+import { sameBrowserPage } from "../src/assistant/words.ts";
+import { MailQuestions } from "../src/inbox/mail-context.vibe";
+import { MessagingBridge } from "../src/messaging/bridge.vibe";
+import { Agent, type LocalLlmCatalogSnapshot, PINNED_LOCAL_MODELS } from "../src/platform/index.vibe";
+import { untimed } from "../src/runtime/reactor.vibe";
+import type { Heir } from "../src/runtime/area.tsx";
+import { button, chatAction, closeAll, drawn, fill, hardware, later, only, open, openOver, press, seen, typeInto, underAct, until } from "./heir.tsx";
+import { calendarThenReminders, draftKey, untoldStep } from "./fakes/ask.ts";
+import { tapNotice } from "./fakes/messaging.ts";
+import { prepared } from "./fakes/notes.ts";
+import { type Faked, listenerCount } from "./fakes/phone.ts";
+import { scene } from "./fakes/scene.ts";
+import { bindDirect } from "./review-support.tsx";
+import { alsoPending, textReview } from "./fakes/text-review.ts";
+import { fakeWorld } from "./fakes/world.vibe";
+import * as From from "../src/runtime/senders.auth.vibe";
+
+underAct();
+afterEach(closeAll);
+
+/**
+ * Ask Arthur in full at its place, and Settings with the Agent activity page, where the owner lists, restores and
+ * starts conversations as in Heir's Sunday v119 build (45f6bed30, settings-adapter.ts:1038-1043).
+ */
+const mounts: Mount[] = [
+  { at: "assistant", load: () => import("../src/assistant/index.tsx") },
+  { at: "view:Settings", load: () => import("../src/settings/index.tsx") },
+  { at: "settings/activity", load: () => import("../src/assistant/settingsActivity.tsx") },
+];
+
+const lines = () => [...document.querySelectorAll("section[aria-label='Ask Arthur'] [role=log] article")].map((line) => line.querySelector("span:not([aria-hidden])")?.textContent);
+/** Whether the foot of the conversation shows the dots of a reply being written. */
+const replying = () => document.querySelector("section[aria-label='Ask Arthur'] [role=status][aria-label='Replying']") !== null;
+/** The text of the reply being written, if any shows. */
+/** The turn's step list under the reply: its accessible name, and each step as its shape's name and its label. */
+const stepsShown = () => {
+  const list = document.querySelector("section[aria-label='Ask Arthur'] ol[aria-label$='steps finished']");
+  return list === null ? undefined : {
+    name: list.getAttribute("aria-label"),
+    steps: [...list.querySelectorAll("li")].map((step) => `${step.querySelector("[role=img]")?.getAttribute("aria-label") ?? ""} ${step.textContent}`),
+  };
+};
+const writingReply = () => document.querySelector("section[aria-label='Ask Arthur'] [data-heir-message-id='reply']")?.textContent ?? undefined;
+const rows = (list: string) => document.querySelector(`section[aria-label='${list}'] > div`)?.children.length ?? 0;
+
+/** Write `text` in the composer, as the owner types it. */
+function write(text: string) {
+  act(() => {
+    const box = document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message Arthur']");
+    if (!box) throw new Error("no composer");
+    typeInto(box, text);
+  });
+}
+
+/** Touch the composer's field, as the owner does to type in it, after anything else they touched took its focus. */
+function touchField() {
+  act(() => {
+    const box = document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message Arthur']");
+    if (!box) throw new Error("no composer");
+    box.blur();
+    box.focus();
+  });
+}
+
+/** Open the menu of the message that says `text`, as the owner does with the keyboard. */
+function openMenuOf(text: string) {
+  act(() => {
+    const found = [...document.querySelectorAll("[role=log] article button[aria-haspopup=menu]")].find((one) => one.nextElementSibling?.textContent === text);
+    if (!(found instanceof HTMLButtonElement)) throw new Error(`no message ${text}`);
+    found.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+}
+
+/** Open the menu of the message that says `text` and choose each of `items` in turn, as the owner does with the keyboard. */
+function onMessage(text: string, ...items: string[]) {
+  openMenuOf(text);
+  for (const item of items) act(() => {
+    const chosen = [...document.querySelectorAll("[role=menuitem]")].find((one) => (one.getAttribute("aria-label") ?? one.textContent) === item);
+    if (!(chosen instanceof HTMLElement)) throw new Error(`no ${item} for ${text}`);
+    chosen.click();
+  });
+}
+
+/** Open the menu of the message that says `text`, read its primary and overflow menuitem labels, and close it. */
+function messageActionLabels(text: string): string[] {
+  openMenuOf(text);
+  const readItems = () => [...document.querySelectorAll("[role=menuitem]")].map((one) => one.getAttribute("aria-label") ?? one.textContent ?? "");
+  const labels = readItems();
+  const more = [...document.querySelectorAll("[role=menuitem]")].find((one) => one.getAttribute("aria-label") === "More message actions");
+  if (more instanceof HTMLElement) {
+    act(() => { more.click(); });
+    labels.push(...readItems());
+  }
+  for (let i = 0; i < 3 && document.querySelector("[role=menu]"); i += 1) {
+    act(() => {
+      document.querySelector("[role=menu]")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+  }
+  return labels;
+}
+
+/** The saved conversations Agent activity lists, by title. */
+const restorable = () => [...document.querySelectorAll("button[aria-label^='Restore conversation: ']")].map((found) => found.getAttribute("aria-label")?.slice("Restore conversation: ".length));
+
+/** Open Settings at About, then Agent activity, as the owner does. */
+async function agentActivity(heir: Heir) {
+  const shown = await heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.get()));
+  if (shown.trail.at(-1) !== "Settings") await heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Settings" })));
+  await heir.runtime.runPromise(Effect.flatMap(Pages.Machine, (pages) => pages.send({ type: "openSection", page: "About" })));
+  await heir.runtime.runPromise(Effect.flatMap(Pages.Machine, (pages) => pages.send({ type: "open", page: "Activity" })));
+  await until(heir, heir.runtime, Pages.Machine, (s) => s.page === "Activity");
+  await drawn(() => vi.waitFor(() => expect(button(/^Load(ing)? conversations$/)).toBeDefined()));
+}
+
+/** Open the list of conversations: History on Agent activity in Settings. */
+async function chatsList(heir: Heir) {
+  await agentActivity(heir);
+  await press(/^Load(ing)? conversations$/);
+}
+
+/** Back, as the owner presses it, until Settings has closed, and Ask Arthur raised again to `detent`. */
+async function leaveSettings(heir: Heir, detent: Detent) {
+  const shell = () => heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.get()));
+  for (let presses = 0; presses < 5 && ((await shell()).trail.length > 0 || (await shell()).assistant !== "Bar"); presses++) await hardware("back");
+  expect([(await shell()).trail, (await shell()).assistant]).toEqual([[], "Bar"]);
+  if (detent !== "Bar") await heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.send({ type: "raise", detent })));
+  await until(heir, heir.runtime, Shell, (s) => s.assistant === detent);
+}
+
+/** Restore the saved conversation titled `title` from Agent activity, which raises Ask Arthur onto it. */
+async function restore(title: string) {
+  await drawn(() => vi.waitFor(() => expect(restorable()).toContain(title)));
+  await press(`Restore conversation: ${title}`);
+}
+
+/** Click the row of the list named `list` whose text starts with `text`. */
+function row(list: string, text: string) {
+  act(() => {
+    const found = [...document.querySelectorAll(`section[aria-label='${list}'] button`)].find((one) => one.textContent?.startsWith(text));
+    if (!(found instanceof HTMLButtonElement)) throw new Error(`no row ${text} in ${list}`);
+    found.click();
+  });
+}
+
+/** Open Ask Arthur on `world`, waiting for its composer slot to open and optionally for the agent and preferences. */
+async function openAssistant(world: ReturnType<typeof scene>, ready = true, waitPrefs = false, areas: readonly Mount[] = mounts) {
+  const { heir, close } = await open(world, areas);
+  const runtime = assistant.runtime(heir);
+  await until(heir, runtime, Composer, (s) => s.slot === "Open");
+  if (ready) await until(heir, runtime, Conversation, (s) => s.ready);
+  if (waitPrefs) await until(heir, heir.runtime, Prefs.Machine, (s) => s.document.read.status === "Loaded");
+  await drawn(() => vi.waitFor(() => expect(document.querySelector("textarea[aria-label='Message Arthur']")).not.toBeNull()));
+  return { heir, runtime, close };
+}
+
+async function openAssistantWithPreferences(world: ReturnType<typeof scene>) {
+  const opening = await openAssistant(world);
+  await until(opening.heir, opening.heir.runtime, Prefs.Machine, (s) => s.document.read.status === "Loaded");
+  return opening;
+}
+
+type Opened = Awaited<ReturnType<typeof openAssistant>>;
+
+/** Send `prompt` from the composer and wait until the agent's echo of it shows in the conversation. */
+async function sendTurn({ heir, runtime }: Opened, prompt: string) {
+  const before = (await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.get()))).turn.send.id;
+  await until(heir, runtime, Composer, (s) => s.slot === "Open" && s.away === "Free");
+  write(prompt);
+  await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text && !s.long);
+  await press("Send");
+  await until(heir, runtime, Conversation, (s) => s.turn.send.id === before + 1 && s.turn.reply === "Complete");
+  await until(heir, runtime, Composer, (s) => s.away === "Free" && s.draft.sync === "Kept");
+  await drawn(() => vi.waitFor(() => expect(lines()).toContain(`You said: ${prompt}`)));
+}
+
+/** Start a new chat, which becomes chat 2, then go back to chat 1, sending `inNew` in the new one and `backInFirst` in the first. */
+async function acrossChats(opened: Opened, inNew: readonly string[], checkNew: () => Promise<void>, backInFirst: string) {
+  const { heir, runtime } = opened;
+  await runtime.runPromise(Effect.flatMap(Chats, (chats) => chats.send({ type: "start", replying: false, holding: false })));
+  await until(heir, runtime, Chats, (s) => s.chosen === 2 && s.page.status === "Loaded");
+  await until(heir, runtime, Composer, (s) => s.binding.conversation === 2 && s.slot === "Open");
+  for (const prompt of inNew) await sendTurn(opened, prompt);
+  await checkNew();
+  await runtime.runPromise(Effect.flatMap(Chats, (chats) => chats.send({ type: "choose", conversation: 1, replying: false, holding: false })));
+  await until(heir, runtime, Chats, (s) => s.chosen === 1 && s.page.status === "Loaded");
+  await until(heir, runtime, Composer, (s) => s.binding.conversation === 1 && s.slot === "Open");
+  await sendTurn(opened, backInFirst);
+}
+
+/** What the owner sends first, in chat 1, in the read-aloud journeys across chats. */
+const firstChatPrompts = ["First prompt", "Second prompt", "Third prompt"];
+/** The replies those journeys read aloud after coming back to chat 1, and how the local voice spoke them. */
+const readAcrossChats = ["You said: First prompt", "You said: Second prompt", "You said: Fourth prompt back in chat one"];
+const spokenAcrossChats = [
+  { text: "You said, First prompt", channel: "local" },
+  { text: "You said, Second prompt", channel: "local" },
+  { text: "You said, Fourth prompt back in chat one", channel: "local" },
+];
+
+/** Read each of `targets` aloud from its message menu in turn, waiting for each to finish speaking, and return what was spoken. */
+async function readAloudInTurn({ heir, runtime }: Opened, world: ReturnType<typeof scene>, targets: readonly string[]) {
+  let expectedTicket = 0;
+  for (const target of targets) {
+    expectedTicket += 1;
+    onMessage(target, "Read aloud");
+    await until(heir, runtime, Speaker, (s) => s.ticket === expectedTicket && s.stage === "Silent" && s.outcome === "Finished" && !s.retiring);
+    act(() => {
+      document.querySelector("[role=menu]")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+  }
+  return world.voice.spoken.map(({ text, channel }) => ({ text, channel }));
+}
+
+/** The location carried on the observation of `metadata`, if any. */
+function locationIn(metadata: unknown): { latitude?: number; longitude?: number; accuracyMeters?: number; capturedAt?: number } | undefined {
+  return (metadata as { observation?: { location?: { latitude?: number; longitude?: number; accuracyMeters?: number; capturedAt?: number } } } | undefined)?.observation?.location;
+}
+
+function composerText() {
+  return document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message Arthur']")?.value;
+}
+
+/** What Ask Arthur shows outside its conversation: every note or alert drawn by the field rather than in the log, and any words or worded button around the field, but for screen-reader-only text. */
+const byTheField = () => {
+  const notes = [...document.querySelectorAll("section[aria-label='Ask Arthur'] [role=note], section[aria-label='Ask Arthur'] [role=alert]")]
+    .filter((one) => !one.closest("[role=log]")).map((one) => one.textContent);
+  const around = document.querySelector("textarea[aria-label='Message Arthur']")?.parentElement?.parentElement;
+  const words = around === null || around === undefined ? [] : [...around.querySelectorAll("*")]
+    .filter((one) => one.closest(".sr-only") === null && one.tagName !== "TEXTAREA" && one.tagName !== "svg" && one.closest("svg") === null)
+    .flatMap((one) => [...one.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE).map((node) => node.textContent?.trim() ?? ""))
+    .filter((text) => text !== "" && text !== "Talk");
+  return [...notes, ...words];
+};
+
+/** The button named `name` that the conversation shows, if any. */
+const inConversation = (name: string) => [...document.querySelectorAll("section[aria-label='Ask Arthur'] [role=log] button")].find((one) => one.textContent === name);
+
+function webStorageContains(text: string) {
+  return [localStorage, sessionStorage].some((store) =>
+    Array.from({ length: store.length }, (_, index) => store.key(index))
+      .some((key) => key !== null && (key.includes(text) || store.getItem(key)?.includes(text))));
+}
+
+it('Waits for the resident owner before accepting the first phone draft (spec/app/assistant/composer.md, "Story: Keep what I am writing")', async () => {
+  const world = { ...scene(), phone: true, signedIn: false };
+  const requested = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  world.notes.beforeOwnerCapabilities = () => {
+    requested.resolve();
+    return release.promise;
+  };
+  const { heir } = await open(world, mounts);
+  const runtime = assistant.runtime(heir);
+  const field = () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message Arthur"]');
+  let accepted: string | undefined;
+  try {
+    await requested.promise;
+    await until(heir, heir.runtime, Prefs.Machine, (state) => state.document.read.status === "Loaded");
+    await drawn(() => vi.waitFor(() => expect(field()).not.toBeNull()));
+    if (field()?.disabled === false) {
+      write("My first phone draft");
+      accepted = composerText();
+    }
+  } finally {
+    delete world.notes.beforeOwnerCapabilities;
+    await drawn(() => release.resolve());
+  }
+  await until(heir, runtime, Conversation, (state) => state.ready);
+  await until(heir, runtime, Composer, (state) => state.binding.owner > 0 && state.slot === "Open");
+  expect({ accepted, afterLookup: composerText(), signedIn: world.signedIn }).toEqual({ accepted: undefined, afterLookup: "", signedIn: false });
+  write("My verified local draft");
+  await until(heir, runtime, Composer, (state) => state.editor.text && state.draft.sync === "Kept");
+  expect(JSON.parse(world.ask.drafts.get(draftKey(world.notes.ownerIdentity, world.notes.owner)) ?? "{}")).toMatchObject({ text: "My verified local draft", sending: false });
+});
+
+it('Keeps unverified scratch separate when the resident owner returns (spec/app/assistant/composer.md, "Another owner or agent session drops the editor, the attachments and any send in hand")', async () => {
+  const world = { ...scene(), phone: true, signedIn: false };
+  const { heir, runtime } = await openAssistant(world);
+  await until(heir, runtime, Composer, (state) => state.binding.owner > 0 && state.slot === "Open");
+  await runtime.runPromise(Effect.flatMap(Agent, (agent) => agent.life.stop()));
+  await until(heir, runtime, Conversation, (state) => !state.ready);
+  await until(heir, runtime, Composer, (state) => state.binding.owner === 0 && state.slot === "Open");
+  const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message Arthur"]');
+  expect(field?.disabled).toBe(false);
+  write("Unverified scratch");
+  expect(composerText()).toBe("Unverified scratch");
+  await runtime.runPromise(Effect.flatMap(Agent, (agent) => agent.life.start()));
+  await until(heir, runtime, Composer, (state) => state.binding.owner > 0 && state.slot === "Open");
+  expect([composerText(), [...world.ask.drafts.values()].some((draft) => draft.includes("Unverified scratch"))]).toEqual(["", false]);
+});
+
+it('Keeps my phone draft through restart and leaves it with my account (spec/app/assistant/composer.md, "Story: Keep what I am writing")', async () => {
+  const world = { ...scene(), phone: true };
+  const firstOwner = world.notes.ownerIdentity;
+  world.ask.kept.set("c1", { roomId: "r1", title: "Shared fixture ID", messages: [] });
+
+  const selectConversation = async (heir: Awaited<ReturnType<typeof open>>["heir"], runtime: ReturnType<typeof assistant.runtime>) => {
+    await chatsList(heir);
+    await until(heir, runtime, Chats, (state) => state.list.status === "Loaded");
+    await restore("Shared fixture ID");
+    await until(heir, runtime, Composer, (state) => state.binding.conversation > 0 && state.slot === "Open");
+  };
+
+  const first = await open(world, mounts);
+  const firstRuntime = assistant.runtime(first.heir);
+  await until(first.heir, firstRuntime, Conversation, (state) => state.ready);
+  await selectConversation(first.heir, firstRuntime);
+  const original = "First owner's unsent phone draft";
+  const firstKey = draftKey(firstOwner, world.notes.owner, "c1", "r1");
+  write("My pending appointment");
+  await until(first.heir, firstRuntime, Composer, (state) => state.editor.text && state.draft.sync === "Kept");
+  const authRequested = Promise.withResolvers<void>();
+  const authResponse = Promise.withResolvers<void>();
+  const ownerRequested = Promise.withResolvers<void>();
+  const ownerResponse = Promise.withResolvers<void>();
+  world.notes.beforeOwnerAuth = () => {
+    authRequested.resolve();
+    return authResponse.promise;
+  };
+  world.notes.beforeOwnerCapabilities = () => {
+    ownerRequested.resolve();
+    return ownerResponse.promise;
+  };
+  try {
+    await seen(false);
+    await seen(true);
+    await authRequested.promise;
+    await later(first.heir, 6000);
+    await drawn(() => authResponse.resolve());
+    await ownerRequested.promise;
+    await later(first.heir, 6000);
+    const current = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message Arthur"]');
+    expect([current?.disabled, composerText()]).toEqual([false, "My pending appointment"]);
+    write(original);
+  } finally {
+    delete world.notes.beforeOwnerAuth;
+    delete world.notes.beforeOwnerCapabilities;
+    await drawn(() => {
+      authResponse.resolve();
+      ownerResponse.resolve();
+    });
+  }
+  await until(first.heir, firstRuntime, Composer, (state) => state.binding.owner > 0 && state.editor.text && state.draft.sync === "Kept");
+  expect(JSON.parse(world.ask.drafts.get(firstKey) ?? "{}")).toMatchObject({ text: original, sending: false });
+  expect(webStorageContains(original)).toBe(false);
+  await first.close();
+
+  const second = await open(world, mounts);
+  const runtime = assistant.runtime(second.heir);
+  await until(second.heir, runtime, Conversation, (state) => state.ready);
+  await until(second.heir, runtime, Composer, (state) => state.binding.conversation > 0 && state.slot === "Open" && state.editor.text);
+  expect(composerText()).toBe(original);
+
+  const initialSeat = await runtime.runPromise(Composer.use((machine) => Effect.map(machine.get(), (state) => state.binding.owner)));
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  world.ask.beforeDraftExchange = () => {
+    entered.resolve();
+    return release.promise;
+  };
+  const stale = "A late save from the first account";
+  try {
+    write(stale);
+    await entered.promise;
+    world.notes.ownerIdentity = "second-draft-owner";
+    await seen(false);
+    await seen(true);
+    await until(second.heir, runtime, Composer, (state) => state.binding.owner > initialSeat && state.slot === "Open");
+    expect(composerText()).toBe("");
+  } finally {
+    delete world.ask.beforeDraftExchange;
+    await drawn(() => release.resolve());
+  }
+
+  await vi.waitFor(() => expect(world.ask.refusedDraftExchanges).toBe(1));
+  await selectConversation(second.heir, runtime);
+  expect(composerText()).toBe("");
+  expect(JSON.parse(world.ask.drafts.get(firstKey) ?? "{}")).toMatchObject({ text: original, sending: false });
+  expect(webStorageContains(stale)).toBe(false);
+
+  const next = "Second owner's unsent phone draft";
+  const secondKey = draftKey(world.notes.ownerIdentity, world.notes.owner, "c1", "r1");
+  write(next);
+  await until(second.heir, runtime, Composer, (state) => state.draft.sync === "Kept" && state.editor.text);
+  expect(JSON.parse(world.ask.drafts.get(secondKey) ?? "{}")).toMatchObject({ text: next, sending: false });
+  expect(webStorageContains(next)).toBe(false);
+  expect(world.ask.said).toEqual([]);
+});
+
+/** Wait, on the runtime of `heir`, until `check` holds. */
+async function settled(heir: Awaited<ReturnType<typeof open>>["heir"], check: () => boolean, detail: () => unknown) {
+  for (let turn = 0; turn < 2_000 && !check(); turn += 1) await drawn(() => heir.runtime.runPromise(Effect.yieldNow));
+  if (!check()) throw new Error(`did not settle: ${JSON.stringify(detail())}`);
+}
+
+// spec/app/assistant/reply.md, "The planning label shows until the first settled text, and provisional text is neither shown nor spoken"
+it("Hear a brief acknowledgment and still get the whole answer: the replying dots leave with the settled reply while the turn still finishes on an enrolled phone (spec/app/assistant/reply.md, \"Story: Hear a brief acknowledgment and still get the whole answer\")", async () => {
+  const world = { ...scene(), phone: true, image: true };
+  const review = textReview(world.notes.owner, "camera-shot", { type: "camera_capture_photo" });
+  const gate = Promise.withResolvers<void>();
+  review.proposalsGate = gate.promise;
+  world.telephony.textReview = review;
+  const { heir, runtime } = await openAssistantWithPreferences(world);
+  await until(heir, heir.runtime, Shell, (s) => s.image);
+  world.ask.nextReplyChunks = ["Here you go."];
+  world.ask.nextReplyProvisional = true;
+  world.ask.noStatus = true;
+  try {
+    write("Say something");
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.status === "Settled");
+    await vi.waitFor(() => expect(review.pendingReads).toBeGreaterThan(0));
+    const finishing = await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.get()));
+    expect(finishing.turn.reply).toBe("Streaming");
+    await vi.waitFor(() => expect(lines()).toEqual(["Say something", "Here you go."]));
+    expect(replying()).toBe(false);
+  } finally {
+    gate.resolve();
+  }
+  await until(heir, runtime, Conversation, (s) => s.turn.reply === "Complete");
+});
+
+it('Describe Home, then press the Notes control explicitly named by the owner (spec/app/home/index.md, "Story: What Heir\'s agent may do on Home"; spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls")', async () => {
+  const world = { ...scene(), phone: true, image: true };
+  const review = textReview(world.notes.owner, "press-notes", { type: "screen_press", label: "Notes" });
+  world.telephony.textReview = review;
+  const { heir } = await open(world, [...mounts, { at: "home", load: () => import("../src/home/index.tsx") }, { at: "view:Notes", load: () => import("../src/notes/index.tsx") }]);
+  const runtime = assistant.runtime(heir);
+  await until(heir, runtime, Composer, (s) => s.slot === "Open");
+  await until(heir, runtime, Conversation, (s) => s.ready);
+  await until(heir, heir.runtime, Prefs.Machine, (s) => s.document.read.status === "Loaded");
+  await until(heir, heir.runtime, Shell, (s) => s.image);
+  world.ask.metadata = [];
+  const proposeNotes = () => {
+    review.proposal.payload.requestMessageId = `m${world.ask.said.length}u`;
+    return [{ action: "PROPOSE_DEVICE_ACTION", data: { proposalId: review.proposal.id, state: "pending", executed: false, approvalRequired: false, awaitingDeviceExecution: true, directRequest: true } }];
+  };
+  world.ask.nextActions = proposeNotes;
+  write("What is on Home?");
+  await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text);
+  await press("Send");
+  await until(heir, runtime, Conversation, (s) => s.turn.send.id === 1 && s.turn.reply === "Complete");
+  await vi.waitFor(() => expect(review.pendingReads).toBeGreaterThan(0));
+  expect(review.receipts).toEqual([]);
+  expect((await heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.get()))).trail).toEqual([]);
+  await until(heir, runtime, Composer, (s) => s.slot === "Open" && s.away === "Free");
+  world.ask.nextReplyChunks = ["Opening Notes."];
+  world.ask.nextActions = proposeNotes;
+  write("Press Notes");
+  await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text);
+  await press("Send");
+  // spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant's own chat or a review card": both turns saw Notes, only its explicitly named press opened it.
+  await vi.waitFor(() => expect(world.ask.metadata?.map((entry) => (entry as { screen?: { controls: ReadonlyArray<{ label: string }> } }).screen?.controls.map(({ label }) => label))).toEqual([expect.arrayContaining(["Notes"]), expect.arrayContaining(["Notes"])]));
+  // spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner's own tap and typing reach, and a consequential one only after its review"
+  await until(heir, heir.runtime, Shell, (s) => showing(s, "Notes"));
+  await later(heir, 150);
+  await vi.waitFor(() => expect(review.receipts).toEqual([expect.objectContaining({ outcome: "applied", operationId: "press-notes" })]), { timeout: 10_000 });
+  expect(document.querySelector("section[aria-label='Ask Arthur'] [data-screen-withheld]")).toBeNull();
+
+  Object.assign(review.proposal, { id: "press-new-note", state: "pending" });
+  review.proposal.payload.operation = { type: "screen_press", label: "New note" };
+  world.ask.nextReplyChunks = ["Review it on your phone."];
+  world.ask.nextActions = () => {
+    review.proposal.payload.requestMessageId = undefined;
+    return [{ action: "PROPOSE_DEVICE_ACTION", data: { proposalId: review.proposal.id, state: "pending", executed: false, approvalRequired: true, awaitingUserInput: true } }];
+  };
+  await drawn(() => vi.waitFor(() => expect(button("New note")).toBeDefined(), { timeout: 10_000 }));
+  // spec/app/shell/index.md, "Opening an app shows it on top, with Ask Heir where it was unless the full screen would hide the app"
+  await until(heir, heir.runtime, Shell, (s) => s.assistant !== "Bar" && s.assistant !== "Full");
+  write("Start a fresh one");
+  await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+  await press("Send");
+  // spec/app/assistant/context.md, "A screen press or fill reaches one control of the view in front through the handlers the owner's own tap and typing reach, and a consequential one only after its review": a press the owner's words did not name waits for its card, then runs where the card showed it.
+  await vi.waitFor(() => expect(button("Approve")).toBeDefined(), { timeout: 10_000 });
+  expect(review.receipts).toHaveLength(1);
+  await press("Approve");
+  await vi.waitFor(async () => {
+    if (review.receipts.length < 2) await later(heir, 50);
+    expect(review.receipts).toEqual([
+      expect.objectContaining({ operationId: "press-notes" }), expect.objectContaining({ outcome: "applied", operationId: "press-new-note" }),
+    ]);
+  }, { timeout: 10_000 });
+});
+
+it('Confirms the Home edit buttons from the landscape Ask sheet when Home performs their work (spec/app/home/index.md, "Story: What Heir\'s agent may do on Home"; spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls")', async () => {
+  const world = { ...scene(), phone: true, image: true };
+  localStorage.setItem(savedKey, written([{ tag: "Own", view: "Notes" }]));
+  const review = textReview(world.notes.owner, "home-add-unavailable", { type: "screen_press", label: "Add to Home" });
+  world.telephony.textReview = review;
+  const { heir } = await open(world, only("home", "assistant"));
+  const runtime = assistant.runtime(heir);
+  const homes = home.runtime(heir);
+  const width = Object.getOwnPropertyDescriptor(window, "innerWidth");
+  const height = Object.getOwnPropertyDescriptor(window, "innerHeight");
+  onTestFinished(() => {
+    if (width) Object.defineProperty(window, "innerWidth", width);
+    else Reflect.deleteProperty(window, "innerWidth");
+    if (height) Object.defineProperty(window, "innerHeight", height);
+    else Reflect.deleteProperty(window, "innerHeight");
+  });
+  await drawn(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 390 });
+    window.dispatchEvent(new Event("resize"));
+  });
+  await until(heir, heir.runtime, Canvas, (state) => state.landscape);
+  await until(heir, homes, Home, (state) => state.tiles.load.status === "Loaded");
+  await until(heir, runtime, Conversation, (state) => state.ready);
+  await until(heir, heir.runtime, Prefs.Machine, (state) => state.document.read.status === "Loaded");
+  await press("Open conversation");
+  await until(heir, heir.runtime, Shell, (state) => state.assistant === "Sheet");
+  await drawn(() => button("Notes")?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  await until(heir, homes, Home, (state) => state.editing);
+  const add = button("Add to Home");
+  expect(add?.disabled).toBe(false);
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  onTestFinished(() => visibility.mockRestore());
+  let lostForeground = false;
+  add?.addEventListener("pointerdown", () => {
+    lostForeground = true;
+    visibility.mockReturnValue("hidden");
+  }, { once: true });
+  const submitPress = async (id: string, label: string) => {
+    Object.assign(review.proposal, { id, state: "pending" });
+    review.proposal.payload.operation = { type: "screen_press", label };
+    world.ask.nextReplyChunks = [`Pressing ${label}.`];
+    world.ask.nextActions = () => {
+      review.proposal.payload.requestMessageId = `m${world.ask.said.length}u`;
+      return [{ action: "PROPOSE_DEVICE_ACTION", data: { proposalId: id, state: "pending", executed: false, approvalRequired: false, awaitingDeviceExecution: true, directRequest: true } }];
+    };
+    await until(heir, runtime, Composer, (state) => state.slot === "Open" && state.away === "Free");
+    write(`Press ${label}`);
+    await until(heir, runtime, Composer, (state) => state.draft.sync === "Kept" && state.editor.text);
+    await press("Send");
+  };
+  const askToPress = async (id: string, label: string, outcome: "applied" | "failed" = "applied") => {
+    await submitPress(id, label);
+    await vi.waitFor(() => expect(review.claims).toContain(id));
+    await vi.waitFor(async () => {
+      await later(heir, 50);
+      expect(review.receipts).toContainEqual(expect.objectContaining({ operationId: id, outcome }));
+    }, { timeout: 10_000 });
+    await until(heir, runtime, Conversation, (state) => state.turn.reply === "Complete");
+  };
+  await askToPress("home-add-unavailable", "Add to Home", "failed");
+  expect(lostForeground).toBe(true);
+  expect((await homes.runPromise(Home.use((machine) => machine.get()))).adding).toBe(false);
+  visibility.mockRestore();
+
+  const tileOrder = () => [...document.querySelectorAll("nav[aria-label='Apps on Home'] [data-home-tile]")].map((tile) => tile.getAttribute("data-home-tile"));
+  const original = tileOrder();
+  const saved = localStorage.getItem(savedKey);
+  await askToPress("home-add-open", "Add to Home");
+  await vi.waitFor(() => expect(document.querySelector('[role="dialog"] h2')?.textContent).toBe("Add to Home"));
+  expect(localStorage.getItem(savedKey)).toBe(saved);
+  const addVisit = () => button("Files")?.closest('[role="dialog"]')?.getAttribute("data-home-add-visit");
+  const firstVisit = addVisit();
+  expect(firstVisit).toBeTruthy();
+  const pending = Promise.withResolvers<void>();
+  const beforeRead = review.pendingReads;
+  review.proposalsGate = pending.promise;
+  try {
+    await submitPress("home-add-files-old", "Files");
+    await vi.waitFor(() => expect(review.pendingReads).toBeGreaterThan(beforeRead));
+    await hardware("back");
+    await until(heir, homes, Home, (state) => state.editing && !state.adding);
+    await press("Add to Home");
+    await vi.waitFor(() => {
+      expect(addVisit()).toBeTruthy();
+      expect(addVisit()).not.toBe(firstVisit);
+    });
+  } finally {
+    review.proposalsGate = undefined;
+    pending.resolve();
+  }
+  await until(heir, runtime, Conversation, (state) => state.turn.reply === "Complete");
+  expect(review.claims).not.toContain("home-add-files-old");
+  expect([tileOrder(), localStorage.getItem(savedKey)]).toEqual([original, saved]);
+  await askToPress("home-add-files", "Files");
+  const withFiles = [{ tag: "Own", view: "Notes" }, { tag: "Own", view: "Files" }] as const;
+  await until(heir, homes, Home, (state) => state.tiles.save.outcome === "Confirmed");
+  expect([tileOrder(), localStorage.getItem(savedKey)]).toEqual([[...original, "view:Files"], written(withFiles)]);
+  await hardware("back");
+  await until(heir, homes, Home, (state) => state.editing && !state.adding);
+  await askToPress("home-done", "Done");
+  await until(heir, homes, Home, (state) => !state.editing);
+  expect([button("Done"), tileOrder(), localStorage.getItem(savedKey)]).toEqual([undefined, [...original, "view:Files"], written(withFiles)]);
+});
+
+it('Works the labeled controls of foreground native apps through Ask Arthur (spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls")', async () => {
+  const world = { ...scene(), phone: true, image: true };
+  const fillSearch = { type: "screen_fill", label: "Search your notes", value: "planning" } as const;
+  const review = textReview(world.notes.owner, "native-notes-fill", fillSearch);
+  world.telephony.textReview = review;
+  let messages = false;
+  let messageDraft = "Private earlier draft";
+  const endpoint: Faked = () => ({
+    getNativeScreen: () => Promise.resolve({
+      screen: messages ? {
+        view: "messages", layer: "messages-thread", revision: 6, lease: "91c34a74-3959-4b62-95a8-93fbc13ada29",
+        controls: [{ role: "field", label: "Text message", consequence: "destructive", value: messageDraft }],
+      } : {
+        view: "notes", layer: "notes-list", revision: 5, lease: "48f112b6-4c28-49a8-bdf6-d6074fb346fa",
+        controls: [{ role: "field", label: "Search your notes", value: "prior query" }, { role: "button", label: "Grid view" }],
+      },
+    }),
+    performNativeScreenAction: ({ lease, label, role, value }: { lease: string; label: string; role: string; value?: string }) => {
+      if (messages) {
+        const applied = lease === "91c34a74-3959-4b62-95a8-93fbc13ada29" && role === "field" && label === "Text message" && value !== undefined;
+        if (applied) messageDraft = value;
+        return Promise.resolve({ applied });
+      }
+      if (lease !== "48f112b6-4c28-49a8-bdf6-d6074fb346fa") return Promise.resolve({ applied: false });
+      if (role === "field" && label === "Search your notes" && value === "planning") return Promise.resolve({ applied: true });
+      return Promise.resolve({ applied: role === "button" && label === "Grid view" && value === undefined });
+    },
+    setTouchableRegions: () => Promise.resolve(),
+    setFocusable: () => Promise.resolve(),
+  });
+  const originalUrl = window.location.href;
+  window.history.replaceState(null, "", "?surface=overlay");
+  onTestFinished(() => window.history.replaceState(null, "", originalUrl));
+  const { heir } = await openOver(fakeWorld(world, { nativePlugins: { HeirOverlayHost: endpoint } }), only("assistant"), { world, surface: { mode: "overlay" } });
+  const runtime = assistant.runtime(heir);
+  await until(heir, runtime, Conversation, (state) => state.ready && state.observing);
+  await drawn(() => window.dispatchEvent(new CustomEvent("heir-assist-context", { detail: { packageName: "es.heir.phone.native.notes", view: "Notes" } })));
+  await until(heir, runtime, Conversation, ({ context }) => context.showing.tag === "App" && context.showing.view === "Notes");
+  await until(heir, heir.runtime, Prefs.Machine, (state) => state.document.read.status === "Loaded");
+  await vi.waitFor(() => expect(document.querySelector("textarea[aria-label='Message Arthur']")).not.toBeNull());
+  if (document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message Arthur']")?.hidden) await press("Type");
+  world.ask.metadata = [];
+
+  const run = async (words: string, operation: { type: "screen_press"; label: string } | { type: "screen_fill"; label: string; value: string }, id: string) => {
+    Object.assign(review.proposal, { id, state: "pending" });
+    review.proposal.payload.operation = operation;
+    world.ask.nextReplyChunks = ["I can do that."];
+    world.ask.nextActions = () => bindDirect(world, review);
+    await until(heir, runtime, Composer, (state) => state.slot === "Open" && state.away === "Free");
+    write(words);
+    await until(heir, runtime, Composer, (state) => state.draft.sync === "Kept" && state.editor.text);
+    await press("Send");
+    await vi.waitFor(() => expect(world.ask.metadata?.at(-1)).toMatchObject({ screen: { view: "notes" } }));
+    await vi.waitFor(() => expect(review.receipts.at(-1)).toMatchObject({ outcome: "applied", operationId: id }), { timeout: 10_000 });
+  };
+  await run("Fill Search your notes with planning", fillSearch, "native-notes-fill");
+  await run("Press Grid view", { type: "screen_press", label: "Grid view" }, "native-notes-press");
+  expect(world.ask.metadata).toHaveLength(2);
+  for (const metadata of world.ask.metadata ?? []) {
+    expect(metadata).toHaveProperty("screen.view", "notes");
+    expect(metadata).toHaveProperty("screen.controls", [
+      { role: "field", label: "Search your notes" }, { role: "button", label: "Grid view" },
+    ]);
+  }
+  expect(JSON.stringify(world.ask.metadata)).not.toMatch(/48f112b6|prior query/);
+
+  messages = true;
+  const fillDraft = { type: "screen_fill", label: "Text message", value: "A revised draft, still unsent." } as const;
+  Object.assign(review.proposal, { id: "native-message-draft", state: "pending" });
+  review.proposal.payload.operation = fillDraft;
+  world.ask.nextReplyChunks = ["Review the draft on your phone."];
+  world.ask.nextActions = () => bindDirect(world, review);
+  await drawn(() => window.dispatchEvent(new CustomEvent("heir-assist-context", { detail: { packageName: "es.heir.phone.native.messages", view: "Messages" } })));
+  await until(heir, runtime, Conversation, ({ context }) => context.showing.tag === "App" && context.showing.view === "Messages");
+  await until(heir, runtime, Composer, (state) => state.slot === "Open" && state.away === "Free");
+  write(`Fill Text message with ${fillDraft.value}`);
+  await until(heir, runtime, Composer, (state) => state.draft.sync === "Kept" && state.editor.text);
+  await press("Send");
+  await vi.waitFor(() => expect(button("Approve")).toBeDefined(), { timeout: 10_000 });
+  const card = button("Approve")?.closest("[data-screen-withheld]");
+  expect(card?.textContent).toContain(fillDraft.value);
+  expect(card?.textContent).not.toContain("Private earlier draft");
+  expect(messageDraft).toBe("Private earlier draft");
+  expect(review.receipts).toHaveLength(2);
+  expect(world.ask.metadata?.at(-1)).toHaveProperty("screen.controls", [{ role: "field", label: "Text message", consequence: "destructive" }]);
+  await press("Approve");
+  await vi.waitFor(() => expect(review.receipts.at(-1)).toMatchObject({ outcome: "applied", operationId: "native-message-draft" }), { timeout: 10_000 });
+  expect(messageDraft).toBe(fillDraft.value);
+});
+
+it('A delayed screen press cannot run in a reopened Notes menu (spec/app/assistant/context.md, "Story: Let my agent see the screen in front and work its controls")', async () => {
+  const world = { ...scene(), phone: true, image: true };
+  const review = textReview(world.notes.owner, "open-new-folder", { type: "screen_press", label: "New folder" });
+  world.telephony.textReview = review;
+  world.ask.metadata = [];
+  const { heir } = await open(world, only("assistant", "home", "view:Notes"));
+  const runtime = assistant.runtime(heir);
+  await until(heir, runtime, Conversation, (state) => state.ready);
+  await vi.waitFor(() => expect(button("Notes")).toBeDefined());
+  await press("Notes");
+  await until(heir, runtime, Conversation, (state) => state.context.showing.tag === "App" && state.context.showing.view === "Notes");
+  await vi.waitFor(() => expect(button("Notes options")).toBeDefined());
+  if (button("Send") === undefined) await press("Open conversation");
+  const menu = () => [...document.querySelectorAll('[role="menu"]')].find((one) => one.textContent?.includes("New folder"));
+  const openOptions = async () => {
+    await drawn(() => button("Notes options")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await vi.waitFor(() => expect(menu()).toBeDefined());
+  };
+  const propose = () => {
+    review.proposal.payload.requestMessageId = `m${world.ask.said.length}u`;
+    return [{ action: "PROPOSE_DEVICE_ACTION", data: { proposalId: review.proposal.id, state: "pending", executed: false, approvalRequired: false, awaitingDeviceExecution: true, directRequest: true } }];
+  };
+  write("Press New folder");
+  await until(heir, runtime, Composer, (state) => state.draft.sync === "Kept" && state.editor.text);
+  await openOptions();
+  const firstMenu = menu();
+  const revision = (await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.get()))).context.revision;
+  world.ask.holdAfterTools = true;
+  world.ask.nextReplyChunks = ["Opening the folder editor."];
+  world.ask.nextActions = propose;
+  await press("Send");
+  await vi.waitFor(() => expect(world.ask.turns.size).toBe(1));
+  const metadata = world.ask.metadata?.at(-1);
+  expect(metadata).toMatchObject({ screen: { view: "notes", revision } });
+  expect(metadata).toHaveProperty("screen.controls", expect.arrayContaining([expect.objectContaining({ label: "New folder" })]));
+  await drawn(() => firstMenu?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  await vi.waitFor(() => expect(menu()).toBeUndefined());
+  await openOptions();
+  expect(menu()).not.toBe(firstMenu);
+  expect((await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.get()))).context.revision).toBe(revision);
+  await drawn(() => { for (const resolve of world.ask.turns.values()) resolve(); });
+  await until(heir, runtime, Conversation, (state) => state.turn.send.id === 1 && state.turn.reply === "Complete");
+  expect(review.receipts).toEqual([]);
+  expect(document.querySelector('[aria-label="Folder name"]')).toBeNull();
+  expect(menu()).toBeDefined();
+});
+
+it('Read aloud and New chat from here stay on every reply across chats (spec/app/assistant/chats.md, "Read aloud hands a message of Heir\'s in the conversation showing to the voice area"; spec/app/assistant/chats.md, "A fork is asked for from a message of the conversation showing")', async () => {
+  const world = { ...scene(), phone: true };
+  const opened = await openAssistant(world);
+
+  const expectReplyActions = async (replies: readonly string[]) => {
+    for (const replyText of replies) {
+      await vi.waitFor(() => {
+        const actions = messageActionLabels(replyText);
+        expect(actions).toContain("Read aloud");
+        expect(actions).toContain("New chat from here");
+      });
+    }
+  };
+
+  for (const prompt of firstChatPrompts) await sendTurn(opened, prompt);
+
+  for (const ownerText of firstChatPrompts) {
+    const actions = messageActionLabels(ownerText);
+    expect(actions).toContain("New chat from here");
+    expect(actions).not.toContain("Read aloud");
+  }
+  await expectReplyActions(["You said: First prompt", "You said: Second prompt", "You said: Third prompt"]);
+
+  await acrossChats(opened, ["Fresh chat first", "Fresh chat second"], async () => {
+    await expectReplyActions(["You said: Fresh chat first", "You said: Fresh chat second"]);
+    expect(messageActionLabels("Fresh chat first")).toContain("New chat from here");
+  }, "Fourth prompt back in chat one");
+
+  await expectReplyActions([
+    "You said: First prompt",
+    "You said: Second prompt",
+    "You said: Third prompt",
+    "You said: Fourth prompt back in chat one",
+  ]);
+
+  expect(await readAloudInTurn(opened, world, readAcrossChats)).toEqual(spokenAcrossChats);
+});
+
+// spec/app/platform/index.md, "Story: Hear what my agent tells me on my phone"
+it('Tap the notice of what a scheduled prompt found while another chat shows, and read it in its own chat (spec/app/platform/index.md, "A tap opens what its notice is about only when the phone showed that notice for the account signed in now"; spec/app/assistant/chats.md, "A hit opens its conversation around its message, and another conversation only while the turn and the composer are free")', async () => {
+  const world = { ...scene(), phone: true };
+  const recap = "5f0c2b7e-3d1a-4c8e-9b2f-6a7d8e9f0a1b";
+  const found = "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+  const dinner = "57cae15e-6352-4cc6-b258-635e14ffbf3b";
+  const dinnerMessage = "6e00d653-54d2-4f51-a152-56d3145de4ab";
+  world.ask.kept.set(dinner, { roomId: "r-dinner", title: "Dinner", messages: [{ id: dinnerMessage, role: "user", text: "Dinner plans?" }] });
+  const { heir, runtime } = await openAssistant(world);
+  await chatsList(heir);
+  await restore("Dinner");
+  await drawn(() => vi.waitFor(() => expect(lines()).toEqual(["Dinner plans?"])));
+  await leaveSettings(heir, "Full");
+  onMessage("Dinner plans?", "Reply");
+  await until(heir, runtime, Composer, (s) => s.editor.quote > 0);
+  tapNotice(world.noticeTaps, `heiros://chat?conversationId=${dinner}&messageId=${dinnerMessage}`);
+  await until(heir, runtime, Chats, (s) => s.around > 0 && s.page.status === "Loaded");
+  await vi.waitFor(() => expect(world.noticeTaps.pending).toBeUndefined());
+  expect(button("Remove quote")).toBeDefined();
+  await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "goBack" }))));
+  await until(heir, heir.runtime, Shell, (s) => s.assistant === "Sheet");
+  const earlier = "84feb21f-4bc6-422d-9875-64e62cc0c2a0";
+  world.ask.kept.set(earlier, { roomId: "r-earlier", title: "Earlier notice", messages: [{ id: "e1", role: "assistant", text: "Earlier result" }] });
+  world.ask.kept.set(recap, { roomId: "r-recap", title: "Daily recap", messages: [{ id: found, role: "assistant", text: "Tonight's recap: two meetings tomorrow." }] });
+  world.ask.holdLists = true;
+  tapNotice(world.noticeTaps, `heiros://chat?conversationId=${earlier}`);
+  await vi.waitFor(() => expect(world.ask.heldLists).toHaveLength(1));
+  const latest = `heiros://chat?conversationId=${recap}&messageId=${found}`;
+  tapNotice(world.noticeTaps, latest);
+  world.ask.holdLists = false;
+  await drawn(() => { for (const release of world.ask.heldLists.splice(0)) release(); });
+  await until(heir, heir.runtime, Shell, (s) => s.assistant === "Full");
+  await vi.waitFor(() => expect(button("Remove quote")).toBeDefined());
+  expect([lines(), world.noticeTaps.pending?.link]).toEqual([["Dinner plans?"], latest]);
+  await press("Remove quote");
+  await until(heir, runtime, Chats, (s) => s.around > 0 && s.page.status === "Loaded");
+  await until(heir, heir.runtime, Shell, (s) => s.assistant === "Full");
+  await drawn(() => vi.waitFor(() => expect({ lines: lines(), waiting: world.noticeTaps.pending }).toEqual({ lines: ["Tonight's recap: two meetings tomorrow."], waiting: undefined })));
+});
+
+describe.each([["a browser", false], ["a phone", true]])("in %s", (_where, phone) => {
+  // spec/app/assistant/index.md, "Story: Ask Heir something"; spec/app/assistant/composer.md, "Story: Send what I wrote"; spec/app/assistant/chats.md, "Story: Start a conversation, or fork one"
+  it("Ask Arthur something, in a conversation made for it (spec/app/assistant/index.md, \"Story: Ask Arthur something\")", async () => {
+    const world = { ...scene(), phone };
+    // spec/app/assistant/composer.md, "The slot is opened when the composer is shown, and opened again after it could not be read"
+    const { heir, runtime } = await openAssistantWithPreferences(world);
+
+    // spec/app/assistant/composer.md, "A message written before its conversation existed moves into the new one, then its old slot is cleared on the exact revision read"
+    world.ask.metadata = [];
+    const draftSlot = (conversation?: string, room?: string) => {
+      const key = draftKey(world.notes.ownerIdentity, world.notes.owner, conversation, room);
+      return phone ? world.ask.drafts.get(key) ?? null : localStorage.getItem(`heir/assistant/slot-v2/${encodeURIComponent(key)}`);
+    };
+    // spec/app/assistant/chats.md, "A conversation made new here shows what it holds while its page is read": the first send stays in place, never loading rows, while the page of the conversation made for it is read.
+    world.ask.holdPages = true;
+    world.ask.holdAfterTools = true;
+    const loadingRows = () => document.querySelector("section[aria-label='Ask Arthur'] [role=log] [aria-busy]");
+    if (phone) await until(heir, runtime, Locator, (s) => s.gpsAt >= 0);
+    write("Hello ");
+    await press("Send");
+    await until(heir, runtime, Chats, (s) => s.chosen > 0 && s.page.status === "Loading");
+    expect(loadingRows()).toBeNull();
+    await until(heir, runtime, Conversation, (s) => s.turn.send.id === 1);
+    await drawn(() => vi.waitFor(() => expect([world.ask.heldPages.length, world.ask.turns.size]).toEqual([1, 1])));
+    expect(lines()).toEqual(["Hello"]);
+    expect(loadingRows()).toBeNull();
+    await drawn(() => { for (const answer of world.ask.turns.values()) answer(); });
+    // spec/app/assistant/index.md, "A reply completes, streamed or all at once, even after the owner asked to stop it"
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Complete");
+    // spec/app/assistant/reply.md, "The settled reply is the whole final answer, shown and spoken, never the acknowledgment"
+    await until(heir, runtime, Reply, (s) => s.status === "Settled" && s.final === "You said: Hello".length);
+    expect([world.ask.heldPages.length, lines(), loadingRows()]).toEqual([1, ["Hello", "You said: Hello"], null]);
+    world.ask.holdPages = false;
+    for (const release of world.ask.heldPages.splice(0)) release();
+    await until(heir, runtime, Chats, (s) => s.page.status === "Loaded");
+    // spec/app/assistant/index.md, "The agent is told the view, the time zone, the day only from Calendar, and whether something is selected"
+    expect(world.ask.metadata).toMatchObject([{ observation: { view: "home", sensitive: false } }]);
+    // spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant's own chat or a review card": Home's own controls are named, and the composer's Send is not.
+    const described = (world.ask.metadata[0] as { screen?: { view: string; revision: number; controls: ReadonlyArray<{ role: string; label: string }> } }).screen;
+    expect([described?.view, described?.controls.some(({ label }) => label === "Send" || label === "Message Arthur")]).toEqual(["home", false]);
+    // spec/app/browser/reading.md, "Only the committed page of a normal tab in front, while Browser is the open screen and Browser page for Heir is on, is ever handed over": a turn asked on Home takes no page.
+    expect(world.ask.metadata[0]).not.toHaveProperty("browserPage");
+    // spec/app/assistant/context.md, "A turn carries the location only while the owner allows it, from a screen that is not sensitive, to a peer that declares it, and only a GPS fix at most thirty minutes old or a network answer that still stands"
+    // spec/app/assistant/context.md, "The network is looked up only when GPS has nothing current, and its answer is reused before it is asked again": Heir reads the position as it warms the agent at launch, so the first turn after it starts carries the phone's fix.
+    const firstFix = locationIn(world.ask.metadata[0]);
+    if (phone) expect(firstFix).toMatchObject({ latitude: 43.73, longitude: 7.42, accuracyMeters: 8 });
+    else expect(firstFix).toBeUndefined();
+    await until(heir, runtime, Composer, (s) => s.away === "Free" && s.clear.outcome === "Confirmed" && s.draft.sync === "Kept");
+    expect([lines(), world.ask.said, world.ask.opened]).toEqual([["Hello", "You said: Hello"], ["Hello"], 1]);
+    expect(draftSlot()).toBe(null);
+    expect(JSON.parse(draftSlot("c1", "r1") ?? "{}")).toMatchObject({ text: "", sending: false });
+
+    // spec/app/assistant/composer.md, "Story: Keep what I am writing": a draft is kept in its conversation's slot.
+    write("Not yet");
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text);
+    expect(JSON.parse(draftSlot("c1", "r1") ?? "{}")).toMatchObject({ text: "Not yet", sending: false });
+    // spec/app/assistant/composer.md, "A message longer than a message may hold is kept as a draft and never sent"
+    write("x".repeat(64_001));
+    await until(heir, runtime, Composer, (s) => s.long);
+    expect(button("Send")?.disabled).toBe(true);
+    // spec/app/assistant/reply.md, "A turn accepts one brief acknowledgment before its first tool"
+    world.ask.acknowledgment = "Let me look";
+    write("Again");
+    await until(heir, runtime, Composer, (s) => !s.long && s.draft.sync === "Kept");
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.send.id === 2 && s.turn.reply === "Complete");
+    await until(heir, runtime, Reply, (s) => s.turn === 2 && s.status === "Settled");
+    await until(heir, runtime, Composer, (s) => s.hold === 2 && !s.held.text && s.draft.sync === "Kept");
+    const said = await runtime.runPromise(Effect.flatMap(Reply, (machine) => machine.get()));
+    expect([said.acks, said.ackUnits, said.final]).toEqual([1, "Let me look".length, "You said: Again".length]);
+    expect(lines()).toEqual(["Hello", "You said: Hello", "Again", "You said: Again"]);
+
+    // spec/app/assistant/chats.md, "A fork is asked for from a message of the conversation showing"
+    // spec/app/assistant/chats.md, "A conversation made new here shows what it holds while its page is read": a fork shows as loading until its page answers.
+    world.ask.holdPages = true;
+    onMessage("Hello", "More message actions", "New chat from here");
+    await until(heir, runtime, Chats, (s) => s.origin === 1 && s.page.status === "Loading");
+    expect(loadingRows()).not.toBeNull();
+    world.ask.holdPages = false;
+    for (const release of world.ask.heldPages.splice(0)) release();
+    await until(heir, runtime, Chats, (s) => s.origin === 1 && s.page.status === "Loaded");
+    expect(lines()).toEqual(["Hello"]);
+    // spec/app/assistant/chats.md, "Back to the original leaves the fork for the conversation it came from"
+    await press("Original chat");
+    await until(heir, runtime, Chats, (s) => s.chosen === 1 && s.page.status === "Loaded");
+    expect(lines()).toEqual(["Hello", "You said: Hello", "Again", "You said: Again"]);
+
+    // spec/app/assistant/chats.md, "The newest list says which conversations there are, and a conversation no longer listed stops showing"
+    const raised = (await heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.get()))).assistant;
+    await chatsList(heir);
+    await until(heir, runtime, Chats, (s) => s.list.status === "Loaded");
+    await drawn(() => vi.waitFor(() => expect(restorable()).toHaveLength(2)));
+    await leaveSettings(heir, raised);
+
+    // spec/app/assistant/index.md, "A sensitive screen is never sent, and no reply is awaited over one": Settings showing carrier identifiers is a sensitive screen (on a phone).
+    if (phone) {
+      await leaveSettings(heir, "Bar");
+      await heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Settings" })));
+      await heir.runtime.runPromise(Effect.flatMap(Pages.Machine, (pages) => pages.send({ type: "open", page: "General" })));
+      await heir.runtime.runPromise(Effect.flatMap(Pages.Machine, (pages) => pages.send({ type: "open", page: "CarrierPage" })));
+      await until(heir, runtime, Conversation, (s) => s.context.sensitive && s.context.showing.tag === "App");
+      await press("Type");
+      await until(heir, heir.runtime, Shell, (s) => s.assistant === "Typing");
+      await fill("Message Arthur", "my password is hunter2");
+      expect([button("Send")?.disabled, world.ask.said.length]).toEqual([true, 2]);
+      // spec/app/assistant/index.md, "A sensitive screen says only that it is sensitive: no selection and no day"
+      await heir.runtime.runPromise(Effect.flatMap(Pages.Machine, (pages) => pages.send({ type: "goBack" })));
+      await until(heir, runtime, Conversation, (s) => !s.context.sensitive);
+      // spec/app/assistant/index.md, "A sensitive screen says only that it is sensitive: no selection and no day": General, drawn again, focuses the row the owner left, which ends typing; the draft stays for the next Type.
+      await until(heir, heir.runtime, Shell, (s) => s.assistant === "Bar");
+      await press("Type");
+      await until(heir, heir.runtime, Shell, (s) => s.assistant === "Typing");
+      expect([button("Send")?.disabled, composerText()]).toEqual([false, "my password is hunter2"]);
+      await hardware("home");
+      await until(heir, runtime, Conversation, (s) => s.context.showing.tag === "Home");
+      // spec/app/shell/index.md, "Home leaves every app and the drawer at once, and keeps Ask Heir's sheet or typing over Home"
+      await until(heir, heir.runtime, Shell, (s) => s.assistant === "Typing");
+    }
+
+    // spec/app/assistant/reply.md, "A failure refused before any output replaces the streamed text; any other failure is added after it": a reply the agent chose not to give leaves no bubble.
+    world.ask.silent = true;
+    write("Shh");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.turn === 3 && s.status === "Ignored");
+    await until(heir, runtime, Composer, (s) => s.away === "Free");
+    expect(lines().slice(-2)).toEqual(["You said: Again", "Shh"]);
+    world.ask.silent = undefined;
+
+    // spec/app/assistant/reply.md, "Out of funds is refused before any output, is never spoken, and offers only Manage plan"
+    world.ask.refusal = { failureKind: "insufficient_credits", cloudCode: "allowance_exhausted", planAction: "funding" };
+    write("Hi");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.turn === 4 && s.status === "Interrupted");
+    expect([(document.querySelector("section[aria-label='Ask Arthur'] [role=log]")?.textContent ?? "").includes("You’re out of plan allowance and credits, so I couldn’t reply."), Boolean(button("Manage plan"))]).toEqual([true, true]);
+    world.ask.refusal = undefined;
+
+    // spec/app/assistant/reply.md, "At most five reply notices of at most 500 units reach the conversation, and only the latest system notice stays, until a real reply follows it": a runtime error the agent stored in answer to the owner's message is v119's one line, "Agent error · Send again", with no control of its own.
+    world.ask.kept.get("c1")?.messages.push({ id: "n1u", role: "user", text: "Ping" }, { id: "n1a", role: "assistant", text: systemNoticeText("runtime-error") });
+    // spec/app/assistant/chats.md, "Older or newer messages are read around a message of the conversation showing": with no Earlier, read around the first message directly.
+    expect(button("Earlier")).toBeUndefined();
+    await runtime.runPromise(Effect.flatMap(Chats, (chats) => chats.send({ type: "scroll", around: 1 })));
+    await until(heir, runtime, Chats, (s) => s.around > 0 && s.page.status === "Loaded");
+    expect(lines().slice(0, 2)).toEqual(["Hello", "You said: Hello"]);
+    const log = () => document.querySelector("section[aria-label='Ask Arthur'] [role=log]")?.textContent ?? "";
+    expect([log().includes("Agent error · Send again"), log().includes(systemNoticeText("runtime-error")), button("Send again")]).toEqual([true, false, undefined]);
+    // spec/app/assistant/reply.md, "Out of funds is refused before any output, is never spoken, and offers only Manage plan": read again from history, the refused reply is the same one line, never "Out of credits".
+    const reopened = document.querySelector("[role=log] [data-heir-message-id='m4a']");
+    const fundingLine = "You’re out of plan allowance and credits, so I couldn’t reply.";
+    const refusedRows = [...document.querySelectorAll("[role=log] article")].filter((line) => line.textContent?.includes(fundingLine));
+    const managePlan = [...(reopened?.querySelectorAll("button") ?? [])].some((control) => control.textContent === "Manage plan");
+    expect([reopened?.textContent?.includes(fundingLine), managePlan, refusedRows.length]).toEqual([true, true, 1]);
+
+    // spec/app/assistant/composer.md, "A quoted message goes with the next send, until the owner removes the quote"
+    onMessage("You said: Hello", "Reply");
+    await until(heir, runtime, Composer, (s) => s.editor.quote === 2);
+    write("Why?");
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.send.id === 5 && s.turn.reply === "Complete");
+    expect([world.ask.metadata?.at(-1), world.ask.said.at(-1)]).toEqual([expect.objectContaining({ replyToMessageId: "m1a" }), "Why?"]);
+    // spec/app/assistant/composer.md, "Edit and resend puts a message the owner sent in an empty composer, to be sent as a new message"
+    write("");
+    onMessage("Why?", "Edit and resend");
+    await until(heir, runtime, Composer, (s) => s.editor.editing > 0);
+    // spec/app/assistant/index.md, "Back closes a review, then search, then a quote or an edit, one at a time; with none of them open Back is the shell's"; spec/app/assistant/composer.md, "Back, or removing the mark, leaves an edit as an ordinary draft"
+    if (phone) await hardware("back");
+    else await press("Stop editing");
+    await until(heir, runtime, Composer, (s) => s.editor.editing === 0 && s.editor.text);
+    expect(composerText()).toBe("Why?");
+    // spec/app/assistant/context.md, "A turn carries the location only while the owner allows it, from a screen that is not sensitive, to a peer that declares it, and only a GPS fix at most thirty minutes old or a network answer that still stands": the phone's last fix, read behind an earlier turn, goes with this one.
+    const carried = locationIn(world.ask.metadata?.at(-1));
+    expect(phone ? { latitude: carried?.latitude, longitude: carried?.longitude, accuracyMeters: carried?.accuracyMeters, timed: typeof carried?.capturedAt === "number" } : carried)
+      .toEqual(phone ? { latitude: 43.73, longitude: 7.42, accuracyMeters: 8, timed: true } : undefined);
+
+    if (phone) {
+      // spec/app/assistant/context.md, "Turning Location for Heir off, or Android taking the permission away, forgets every fix and answer, and leaves what was being read behind"
+      await heir.runtime.runPromise(Effect.flatMap(Prefs.Machine, (prefs) => prefs.send({ type: "setShare", share: "AgentLocation", on: false, at: untimed }, From.owner)));
+      await until(heir, heir.runtime, Prefs.Machine, (s) => !Prefs.allows(s, "AgentLocation"));
+      await until(heir, runtime, Locator, (s) => !s.enabled && s.gpsAt === -1);
+      write("Where am I?");
+      await press("Send");
+      await until(heir, runtime, Conversation, (s) => s.turn.send.id === 6 && s.turn.reply === "Complete");
+      expect(locationIn(world.ask.metadata?.at(-1))).toBe(undefined);
+
+      // spec/app/assistant/context.md, "A turn carries the location only while the owner allows it, from a screen that is not sensitive, to a peer that declares it, and only a GPS fix at most thirty minutes old or a network answer that still stands": a fix older than thirty minutes is never sent.
+      world.platform.network.failing = true;
+      await heir.runtime.runPromise(Effect.flatMap(Prefs.Machine, (prefs) => prefs.send({ type: "setShare", share: "AgentLocation", on: true, at: untimed }, From.owner)));
+      await until(heir, heir.runtime, Prefs.Machine, (s) => Prefs.allows(s, "AgentLocation"));
+      await until(heir, runtime, Locator, (s) => s.enabled);
+      write("Refresh");
+      await press("Send");
+      await until(heir, runtime, Conversation, (s) => s.turn.send.id === 7 && s.turn.reply === "Complete");
+      // spec/app/assistant/context.md, "A turn the locator holds no position for waits at most a second and a half for the reads under way, and never while the owner or Android withholds the location": turned on again, the locator holds nothing, and the turn waits for the read it started and carries its fix.
+      expect(locationIn(world.ask.metadata?.at(-1))?.latitude).toBe(43.73);
+      world.maps.here = undefined;
+      await later(heir, 1_800_001);
+      write("Too old");
+      await press("Send");
+      await until(heir, runtime, Conversation, (s) => s.turn.send.id === 8 && s.turn.reply === "Complete");
+      expect(locationIn(world.ask.metadata?.at(-1))).toBe(undefined);
+    }
+
+    // spec/app/assistant/reply.md, "A recognized tool block outside a fence becomes its card; inside a fence every line stays code": a tool call written out as text is hidden from Heir's words, never from the owner's.
+    const written = "Open Maps <tool_call>\n<function=phone_use() {}</function>\n</tool_call>";
+    write(written);
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.send.id === (phone ? 9 : 6) && s.turn.reply === "Complete");
+    expect(lines().slice(-2)).toEqual([written, "You said: Open Maps"]);
+    // spec/app/assistant/reply.md, "Prose is drawn with its Markdown: bold, italics, code, headings, lists and quotes; a link is a link only to an https address, and HTML reads as text"
+    const marked = "**Limes** tonight?\n> Ask [Ana](https://ana.example/) <b>now</b>\n- [one](javascript:alert(1))";
+    write(marked);
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.status === "Settled" && s.final === `You said: ${marked}`.length);
+    await vi.waitFor(() => expect([...document.querySelectorAll("[role=log] article")].at(-1)?.querySelector("strong")).toBeTruthy());
+    const reply = [...document.querySelectorAll("[role=log] article")].at(-1);
+    expect([reply?.querySelector("strong")?.textContent, reply?.querySelector("blockquote a")?.getAttribute("href"), reply?.querySelectorAll("a").length, reply?.querySelector("b"), reply?.querySelector("li")?.textContent, lines().at(-1)])
+      .toEqual(["Limes", "https://ana.example/", 1, null, "one", "You said: Limes tonight?Ask Ana <b>now</b>one"]);
+    // spec/app/assistant/reply.md, "Prose is drawn with its Markdown: bold, italics, code, headings, lists and quotes; a link is a link only to an https address, and HTML reads as text": Enter on the link is the link's own, and the message's press still opens its actions.
+    const link = reply?.querySelector("a");
+    act(() => { link?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    expect([link?.closest("button"), document.querySelector("[role=menu]")]).toEqual([null, null]);
+    const messagePress = reply?.querySelector<HTMLButtonElement>("button[aria-haspopup=menu]");
+    expect([messagePress?.getAttribute("aria-label"), messagePress?.textContent, messagePress?.hasAttribute("aria-labelledby"), messagePress?.nextElementSibling?.textContent]).toEqual(["Message actions", "", false, "You said: Limes tonight?Ask Ana <b>now</b>one"]);
+    act(() => { messagePress?.click(); });
+    expect(document.querySelector("[role=menu]")?.getAttribute("aria-label")).toBe("Message actions");
+    act(() => { reply?.querySelector<HTMLButtonElement>("button[aria-haspopup=menu]")?.click(); });
+    // spec/app/assistant/reply.md, "Copy, quote, read aloud, use in email and Talk take the reply's plain words, without its marks"
+    if (phone) {
+      await vi.waitFor(() => onMessage("You said: Limes tonight?Ask Ana <b>now</b>one", "Copy"));
+      await vi.waitFor(() => expect(world.settings.copied.at(-1)).toBe("You said: Limes tonight?\n\nAsk Ana (https://ana.example/) <b>now</b>\n\n• one"));
+    }
+
+    // spec/app/assistant/reply.md, "The agent's turn tag is never drawn, copied, quoted, emailed or spoken, and a reply still being written holds back what may become one": the owner's own words keep it, and a link's words stay.
+    const tagged = [[["Sure.\n[answer] Paris"], "Sure.Paris", "Sure.\nParis"], [["Paris. [answer]"], "Paris.", "Paris."], [["<promise> One sec."], "One sec.", "One sec."], [["[ans", "wer] Paris"], "Paris", "Paris"], [["[answer", "](https://example.com)"], "answer", "answer (https://example.com/)"]] as const;
+    for (const [said, drawn, plain] of tagged) {
+      const { turn } = await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.get()));
+      world.ask.nextReplyChunks = said;
+      write("Capital of France? [answer]");
+      await press("Send");
+      await until(heir, runtime, Conversation, (s) => s.turn.send.id === turn.send.id + 1 && s.turn.reply === "Complete");
+      await until(heir, runtime, Reply, (s) => s.status === "Settled");
+      await vi.waitFor(() => expect(lines().slice(-2)).toEqual(["Capital of France? [answer]", drawn]));
+      if (phone) {
+        await vi.waitFor(() => onMessage(drawn, "Copy"));
+        await vi.waitFor(() => expect(world.settings.copied.at(-1)).toBe(plain));
+      }
+    }
+
+    // spec/app/assistant/chats.md, "A question of Heir's is answered once, and again only when its answer could not be sent": an answer tapped twice is sent as the owner's words once.
+    const asked = (await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.get()))).turn.send.id;
+    world.ask.nextReplyChunks = ["It is a short walk.\n[CHOICE:maps-share id=maps-share-1]\nYes, share the location of Blue Bottle.=Share location\nNo, do not share it.=Don't share\n[/CHOICE]"];
+    write("How far is Blue Bottle?");
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.send.id === asked + 1 && s.turn.reply === "Complete");
+    await until(heir, runtime, Reply, (s) => s.status === "Settled");
+    await drawn(() => vi.waitFor(() => expect(button("Share location")).toBeDefined()));
+    const share = button("Share location");
+    act(() => { share?.click(); share?.click(); });
+    await until(heir, runtime, Conversation, (s) => s.turn.send.id === asked + 2 && s.turn.reply === "Complete");
+    await until(heir, runtime, Chats, (s) => s.answered.includes("maps-share-1"));
+    expect(world.ask.said.filter((words) => words === "Yes, share the location of Blue Bottle.")).toHaveLength(1);
+  });
+
+  // spec/app/assistant/search.md, "Story: Search my conversations"; spec/app/assistant/chats.md, "Story: Open a message that search found"
+  it("Hear a brief acknowledgment and still get the whole answer: the acknowledgment and then the next step stay visible while tools run (spec/app/assistant/reply.md, \"Story: Hear a brief acknowledgment and still get the whole answer\")", async () => {
+    const world = { ...scene(), phone };
+    const { heir, runtime } = await openAssistantWithPreferences(world);
+    // spec/app/assistant/reply.md, "The planning label shows until the first settled text, and provisional text is neither shown nor spoken": once taken, the acknowledgment stays the label through a later tool label and status, until text arrives.
+    world.ask.acknowledgment = "Let me look";
+    world.ask.holdAfterTools = true;
+    write("What's on today?");
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+    await press("Send");
+    await vi.waitFor(() => expect(world.ask.turns.size).toBe(1));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Let me look"));
+    expect([document.body.textContent?.includes("Using Calendar"), document.body.textContent?.includes("Working")]).toEqual([false, false]);
+    const next = "I’ve finished that step in Calendar. Next I’ll check your reminders.";
+    await drawn(() => { for (const progress of world.ask.turns.values()) { progress(calendarThenReminders); progress(calendarThenReminders); } });
+    await vi.waitFor(() => expect(document.body.textContent).toContain(next));
+    expect(document.body.textContent?.includes("Let me look")).toBe(false);
+    await drawn(() => { for (const release of [...world.ask.turns.values()]) release(); });
+    await until(heir, runtime, Reply, (s) => s.status === "Settled" && s.final === "You said: What's on today?".length);
+    const said = await runtime.runPromise(Effect.flatMap(Reply, (machine) => machine.get()));
+    expect([said.acks, lines()]).toEqual([1, ["What's on today?", "You said: What's on today?"]]);
+    expect(document.body.textContent?.includes("Let me look")).toBe(false);
+  });
+
+  it('acknowledges an app opening while the first conversation is still being created (spec/app/assistant/reply.md, "Story: Hear a brief acknowledgment and still get the whole answer")', async () => {
+    const world = { ...scene(), phone };
+    const prompt = phone ? "Open Spotify" : "Open Notes";
+    if (phone) {
+      world.launcher.apps.push(
+        { packageName: "org.fixture.music", activityName: "Player", label: "Spotify" },
+        { packageName: "org.fixture.private", activityName: "Player", label: "Private Player", profile: "private", locked: true },
+      );
+      localStorage.setItem(savedKey, written([{ tag: "Installed", app: "org.fixture.music/Player" }]));
+    }
+    const { heir, runtime } = await openAssistant(world, true, true, phone ? [...mounts, ...only("home")] : mounts);
+    if (phone) await until(heir, home.runtime(heir), Home, (state) => state.installed.read.status === "Loaded");
+    world.ask.metadata = [];
+    world.ask.holdCreates = true;
+    write(prompt);
+    await until(heir, runtime, Composer, (state) => state.draft.sync === "Kept");
+    await press("Send");
+    try {
+      await vi.waitFor(() => expect(world.ask.heldCreates).toHaveLength(1));
+      expect(world.ask.said).toEqual([]);
+      await vi.waitFor(() => expect([...document.querySelectorAll('[role="status"]')].some((status) => status.textContent === "Sure.")).toBe(true));
+    } finally {
+      world.ask.holdCreates = false;
+      await drawn(() => { for (const release of world.ask.heldCreates.splice(0)) release(); });
+    }
+    await until(heir, runtime, Conversation, (state) => state.turn.reply === "Complete");
+    expect(lines()).toEqual([prompt, `You said: ${prompt}`]);
+    if (phone) {
+      const declared = world.ask.metadata.at(-1);
+      expect(declared).toHaveProperty("voiceUi.uiViews", expect.arrayContaining(["notes"]));
+      for (const label of ["Spotify", "Private Player"]) {
+        expect(declared).not.toHaveProperty("voiceUi.uiViews", expect.arrayContaining([expect.stringMatching(new RegExp(label, "i"))]));
+      }
+      world.ask.stalled = true;
+      world.ask.noStatus = true;
+      write("Open Private Player");
+      await until(heir, runtime, Composer, (state) => state.draft.sync === "Kept");
+      await press("Send");
+      try {
+        await vi.waitFor(() => expect(world.ask.turns.size).toBe(1));
+        expect((await runtime.runPromise(Reply.use((machine) => machine.get()))).acks).toBe(0);
+      } finally {
+        await drawn(() => { for (const release of world.ask.turns.values()) release(); });
+      }
+    }
+  });
+
+  // spec/app/assistant/reply.md, "A turn accepts one brief acknowledgment before its first tool"
+  it("replaces pre-acknowledgment streamed text with the acknowledgment label and refuses over-limit acknowledgments", async () => {
+    const world = { ...scene(), phone };
+    const { heir, runtime } = await openAssistantWithPreferences(world);
+    world.ask.streamedBeforeAcknowledgment = "Checking your schedule";
+    world.ask.acknowledgment = "Let me look";
+    world.ask.holdAfterTools = true;
+    write("What is on today?");
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+    await press("Send");
+    await vi.waitFor(() => expect(world.ask.turns.size).toBe(1));
+    await until(heir, runtime, Reply, (s) => s.status === "Working" && s.acks === 1 && s.shown === 0);
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Let me look"));
+    expect(writingReply()).toBeUndefined();
+    await drawn(() => { for (const release of [...world.ask.turns.values()]) release(); });
+    await until(heir, runtime, Reply, (s) => s.status === "Settled" && s.final === "You said: What is on today?".length);
+    expect(lines()).toEqual(["What is on today?", "You said: What is on today?"]);
+
+    const overLimit = "a".repeat(121);
+    world.ask.streamedBeforeAcknowledgment = undefined;
+    world.ask.acknowledgment = overLimit;
+    world.ask.holdAfterTools = true;
+    write("And tomorrow?");
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+    await press("Send");
+    await vi.waitFor(() => expect(world.ask.turns.size).toBe(1));
+    await until(heir, runtime, Reply, (s) => s.status === "Working" && s.acks === 0);
+    expect(document.body.textContent?.includes(overLimit)).toBe(false);
+    await drawn(() => { for (const release of [...world.ask.turns.values()]) release(); });
+    await until(heir, runtime, Reply, (s) => s.status === "Settled" && s.final === "You said: And tomorrow?".length);
+  });
+
+  // spec/app/assistant/reply.md, "The planning label shows until the first settled text, and provisional text is neither shown nor spoken"
+  it("Hear a brief acknowledgment and still get the whole answer: text that may still be taken back is never shown, the dots say Heir is replying, and the settled reply is shown (spec/app/assistant/reply.md, \"Story: Hear a brief acknowledgment and still get the whole answer\")", async () => {
+    const world = { ...scene(), phone };
+    const { heir, runtime } = await openAssistantWithPreferences(world);
+    const ready = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    world.ask.nextReplyChunks = ["I can't open the Camera", " for you."];
+    world.ask.nextReplyProvisional = true;
+    world.ask.acknowledgeWithReady = "Let me check";
+    world.ask.holdReady = ready.promise;
+    world.ask.holdDoneAfterReady = done.promise;
+    world.ask.noStatus = true;
+    try {
+      write("Is the camera available here?");
+      await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+      await press("Send");
+      await until(heir, runtime, Reply, (s) => s.status === "Streaming" && s.provisional && s.shown === 0);
+      expect(document.body.textContent?.includes("I can't open the Camera")).toBe(false);
+      await vi.waitFor(() => expect(replying()).toBe(true));
+      // spec/app/assistant/reply.md, "The planning label shows until the first settled text, and provisional text is neither shown nor spoken": the reply the agent stored is settled text, shown before its last frame.
+      ready.resolve();
+      await until(heir, runtime, Reply, (s) => s.status === "Working" && s.acks === 1 && !s.provisional && s.shown === "I can't open the Camera for you.".length);
+      await vi.waitFor(() => expect(writingReply()).toBe("I can't open the Camera for you."));
+      expect(replying()).toBe(false);
+    } finally {
+      ready.resolve();
+      done.resolve();
+    }
+    await until(heir, runtime, Reply, (s) => s.status === "Settled" && s.final === "I can't open the Camera for you.".length);
+    await vi.waitFor(() => expect(lines()).toEqual(["Is the camera available here?", "I can't open the Camera for you."]));
+  });
+
+  // spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined"
+  it("Understand why a reply did not finish: each step the agent marked untold shows Heir's notice under its reply, from the stored reply's announcement, its last frame, a resend and history, and a reply with no text that marks nothing still leaves no bubble (spec/app/assistant/reply.md, \"Story: Understand why a reply did not finish\"; spec/app/assistant/reply.md, \"Each step the agent takes shows in the order it started, running until the agent says it was done, proposed or not done\")", async () => {
+    const world = { ...scene(), phone };
+    const { heir, runtime } = await openAssistantWithPreferences(world);
+    const bubbles = () => [...document.querySelectorAll("section[aria-label='Ask Arthur'] [role=log] article")].map((line) => line.textContent ?? "");
+    const ask = async (text: string) => {
+      write(text);
+      await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+      await press("Send");
+    };
+    const ready = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    world.ask.nextReplyChunks = ["Your table ", "is booked."];
+    world.ask.nextReplyProvisional = true;
+    world.ask.nextReplySettledAs = "";
+    world.ask.nextActions = () => [{ action: "CALENDAR", data: { actionName: "CALENDAR" } }, untoldStep("BOOK_TABLE")];
+    const calendar = { name: "CALENDAR", label: "Using Calendar" } as const;
+    const booking = { name: "BOOK_TABLE", label: "Working" } as const;
+    world.ask.nextSteps = [
+      [{ ...calendar, status: "running" }],
+      [{ ...calendar, status: "done" }, { ...booking, status: "running" }],
+      [{ ...calendar, status: "done" }],
+      [{ ...calendar, status: "done" }, { ...booking, status: "not_done" }],
+    ];
+    world.ask.holdReady = ready.promise;
+    world.ask.holdDoneAfterReady = done.promise;
+    try {
+      await ask("Book a table at Nopa");
+      await until(heir, runtime, Reply, (s) => s.provisional && s.shown === 0);
+      // spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined": the stored reply's announcement draws the notice at once, and the provisional text it settled away from never shows.
+      ready.resolve();
+      await vi.waitFor(() => expect(writingReply()).toBe("Book table did not complete"));
+      // spec/app/assistant/reply.md, "Each step the agent takes shows in the order it started, running until the agent says it was done, proposed or not done": a step the agent took back leaves the list until it tries again, and both steps show with the one that did not work.
+      await until(heir, runtime, Reply, (s) => s.steps === 2);
+      await vi.waitFor(() => expect(stepsShown()).toEqual({ name: "2 of 2 steps finished", steps: ["Done Using Calendar", "Not done Working"] }));
+    } finally {
+      ready.resolve();
+      done.resolve();
+    }
+    await until(heir, runtime, Reply, (s) => s.status === "Settled" && s.final === 0);
+    const booked = ["Book a table at Nopa", "Book table did not complete"];
+    await vi.waitFor(() => expect(bubbles()).toEqual(booked));
+
+    world.ask.nextDropsWith = { text: "", untold: ["HOLD_SEAT"] };
+    await ask("Hold me a seat");
+    const held = [...booked, "Hold me a seat", "Hold seat did not complete"];
+    await vi.waitFor(() => expect(bubbles()).toEqual(held));
+
+    world.ask.nextReplyChunks = ["Hmm."];
+    world.ask.nextReplyProvisional = true;
+    world.ask.nextReplySettledAs = "";
+    await ask("Say nothing");
+    await until(heir, runtime, Reply, (s) => s.status === "Ignored");
+    await vi.waitFor(() => expect(bubbles()).toEqual([...held, "Say nothing"]));
+
+    const before = await runtime.runPromise(Effect.flatMap(Chats, (chats) => chats.get()));
+    const reads = world.ask.pageReads;
+    await runtime.runPromise(Effect.flatMap(Chats, (chats) => chats.send({ type: "reread" })));
+    await until(heir, runtime, Chats, (s) => s.page.ticket > before.page.ticket && s.page.status === "Loaded");
+    await vi.waitFor(() => expect([world.ask.pageReads > reads, bubbles()]).toEqual([true, [...held, "Say nothing"]]));
+    expect(["booked", "Hmm", "did not finish", "Reply failed", "Agent error"].filter((words) => document.body.textContent?.includes(words))).toEqual([]);
+
+    // spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined": a streamed reply that marks nothing makes no read of its history row.
+    const plainReads = world.ask.pageReads;
+    world.ask.nextReplyChunks = ["Nopa opens ", "at five."];
+    await ask("When does Nopa open");
+    const opens = [...held, "Say nothing", "When does Nopa open", "Nopa opens at five."];
+    await vi.waitFor(() => expect(bubbles()).toEqual(opens));
+    await until(heir, runtime, Composer, (s) => s.slot === "Open" && s.away === "Free" && !s.unsettled);
+    expect(world.ask.pageReads).toBe(plainReads);
+
+    // spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined": the resend of a dropped turn whose stored reply has words answers those words alone, so the chat shows them and takes the untold step from the reply's history row, read once more when the first read fails.
+    world.ask.nextDropsWith = { text: "Here are two cafes near Nopa.", untold: ["BOOK_TABLE"] };
+    await ask("Book Nopa and find cafes");
+    const cafes = [...opens, "Book Nopa and find cafes", "Here are two cafes near Nopa.Book table did not complete"];
+    await vi.waitFor(() => expect(bubbles()).toEqual(cafes));
+    const retryReads = world.ask.pageReads;
+    world.ask.aroundDown = 1;
+    world.ask.nextDropsWith = { text: "I found one cafe.", untold: ["BOOK_TABLE"] };
+    await ask("Book it and find one more");
+    await vi.waitFor(() => expect(bubbles()).toEqual([...cafes, "Book it and find one more", "I found one cafe.Book table did not complete"]));
+    expect([world.ask.aroundDown, world.ask.pageReads - retryReads]).toEqual([0, 2]);
+
+    const asked = "I asked for a table.Book table did not complete";
+    const stopAfterNotice = async (text: string) => {
+      const held = Promise.withResolvers<void>();
+      world.ask.nextReplyChunks = ["I asked ", "for a table."];
+      world.ask.nextReplyProvisional = true;
+      world.ask.nextReplySettledAs = "I asked for a table.";
+      world.ask.nextActions = () => [untoldStep("BOOK_TABLE")];
+      world.ask.holdDoneAfterReady = held.promise;
+      try {
+        await until(heir, runtime, Composer, (s) => s.slot === "Open" && s.away === "Free" && !s.unsettled);
+        await ask(text);
+        await vi.waitFor(() => expect(writingReply()).toBe(asked));
+        await press("Stop reply");
+        await until(heir, runtime, Conversation, (s) => s.turn.reply === "Stopped" && s.check !== "Aborting" && s.recheck.status !== "Loading");
+      } finally {
+        held.resolve();
+      }
+      expect(writingReply()).toBe(asked);
+    };
+    // spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined": a reply stopped after its notice keeps it, and the next message's reply starts without it.
+    await stopAfterNotice("Book it again");
+    world.ask.stalled = true;
+    world.ask.nextReplyChunks = ["Thinking"];
+    world.ask.nextReplyProvisional = true;
+    await until(heir, runtime, Composer, (s) => s.slot === "Open" && s.away === "Free" && !s.unsettled);
+    await ask("Try once more");
+    await until(heir, runtime, Reply, (s) => s.provisional && s.shown === 0);
+    expect(writingReply()).toBeUndefined();
+    await press("Stop reply");
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Stopped" && s.check !== "Aborting" && s.recheck.status !== "Loading");
+    world.ask.stalled = false;
+
+    // spec/app/assistant/reply.md, "Each step the agent marked untold draws Heir's step notice under its reply, live and read again, and a reply with no text that marks one is answered, never declined": another chat shows without the notice of a reply written in this one.
+    await stopAfterNotice("Book it once more");
+    const left = (await runtime.runPromise(Effect.flatMap(Chats, (chats) => chats.get()))).chosen;
+    await chatsList(heir);
+    await press("New conversation");
+    await until(heir, runtime, Chats, (s) => s.chosen > 0 && s.chosen !== left && s.page.status === "Loaded");
+    await until(heir, runtime, Composer, (s) => s.binding.conversation !== left);
+    await vi.waitFor(() => expect(writingReply()).toBeUndefined());
+  });
+
+  // spec/app/assistant/index.md, "Heir asks the agent to warm up at launch, on return to the foreground, after a sign-in and when Ask Heir is raised from its bar, only while the agent can answer, and shows nothing of it"
+  it("Warm the agent before my first message: at launch, on return, after a sign-in and when Ask Arthur is raised, never while it cannot answer, and without a word (spec/app/assistant/index.md, \"Heir asks the agent to warm up at launch, on return to the foreground, after a sign-in and when Ask Arthur is raised from its bar, only while the agent can answer, and shows nothing of it\")", async () => {
+    const world = { ...scene(), phone };
+    const { heir, runtime } = await openAssistant(world);
+    const asked = () => world.ask.warmUps.length;
+    await settled(heir, () => asked() === 1, asked);
+    await seen(false);
+    await seen(true);
+    await settled(heir, () => asked() === 2, asked);
+    await heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "raise", detent: "Sheet" })));
+    await settled(heir, () => asked() === 3, asked);
+    await heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "raise", detent: "Full" })));
+    /** Only the phone's sign-in settles; Talk warming speech for the new account asks the agent for nothing more. */
+    const signedIn = phone ? 1 : 0;
+    await drawn(() => world.voice.signedInHere?.());
+    await settled(heir, () => asked() === 3 + signedIn, asked);
+    world.ask.warmUpFails = true;
+    await seen(false);
+    await seen(true);
+    await settled(heir, () => asked() === 4 + signedIn, asked);
+    world.ask.canRespond = false;
+    const reads = world.ask.statusReads;
+    await seen(false);
+    await seen(true);
+    await settled(heir, () => world.ask.statusReads > reads, () => world.ask.statusReads);
+    await later(heir, 10);
+    expect([asked(), world.ask.opened, world.ask.said, lines(), document.body.textContent?.toLowerCase().includes("warm"), new Set(world.ask.warmUps.map((headers) => JSON.stringify(headers))).size]).toEqual([4 + signedIn, 0, [], [], false, 1]);
+    world.ask.canRespond = true;
+    write("Hello");
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Complete");
+    expect([lines(), world.ask.said]).toEqual([["Hello", "You said: Hello"], ["Hello"]]);
+  });
+
+  it("Search my conversations, and open a hit where it was said (spec/app/assistant/search.md, \"Story: Search my conversations\")", async () => {
+    const world = { ...scene(), phone };
+    world.ask.kept.set("c7", { roomId: "r7", title: "Lunch", messages: [
+      { id: "m1", role: "user", text: "Lunch on Friday?" },
+      { id: "m2", role: "assistant", text: "Friday at noon works." },
+      { id: "m3", role: "assistant", text: "", failureKind: "limit_reached" },
+      { id: "m4", role: "assistant", text: "", failureKind: "insufficient_credits" },
+      { id: "m5", role: "assistant", text: "", failureKind: "insufficient_credits", cloudCode: "allowance_exhausted" },
+      { id: "m6", role: "assistant", text: "<promise> Friday is free." },
+      { id: "m7", role: "user", text: "Friday [answer] again?" },
+      { id: "m8", role: "assistant", text: "Yes." },
+      { id: "m9", role: "assistant", text: systemNoticeText("runtime-error") },
+    ] });
+    const { heir, runtime } = await openAssistant(world, false);
+
+    await press("Open conversation");
+    await until(heir, runtime, Shell, (s) => s.assistant === "Sheet");
+
+    // spec/app/assistant/search.md, "Story: Search my conversations": a hit returns to the full conversation.
+    const openSearch = async () => {
+      chatAction("Search chat");
+      await drawn(() => vi.waitFor(() => expect(document.querySelector("input[aria-label='Search chats']")).not.toBeNull()));
+    };
+    await openSearch();
+    await fill("Search chats", "friday");
+    await until(heir, runtime, Search, (s) => s.hits.status === "Loaded" && s.words === "friday");
+    expect(rows("Results")).toBe(4);
+    // spec/app/assistant/reply.md, "The agent's turn tag is never drawn, copied, quoted, emailed or spoken, and a reply still being written holds back what may become one": a hit of the agent's loses the tag, the owner's keeps it.
+    const results = document.querySelector("section[aria-label='Results']")?.textContent ?? "";
+    expect([results.includes("Friday is free."), results.includes("<promise>"), results.includes("Friday [answer] again?")]).toEqual([true, false, true]);
+    // spec/app/assistant/search.md, "Opening a hit closes search and opens its conversation around its message, and another conversation only while the turn and the composer are free"
+    row("Results", "Friday at noon");
+    await until(heir, runtime, Chats, (s) => s.chosen > 0 && s.around > 0 && s.page.status === "Loaded");
+    const askDetent = () => document.querySelector("section[aria-label='Ask Arthur']")?.getAttribute("data-heir-detent");
+    expect([lines().slice(0, 2), document.querySelector("section[aria-label='Results']"), askDetent()]).toEqual([["Lunch on Friday?", "Friday at noon works."], null, "full"]);
+    // spec/app/assistant/reply.md, "A failed reply offers the fix the agent named, and a limit reached shows its live wait, never sending the message again": a reply read again from history says why it did not finish, and to wait a moment.
+    expect(document.querySelector("[role=log]")?.textContent).toContain("Too many requests. Wait a moment, then try again");
+    // spec/app/assistant/reply.md, "Out of funds is refused before any output, is never spoken, and offers only Manage plan"; spec/app/assistant/reply.md, "A failure refused before any output replaces the streamed text; any other failure is added after it": spent credits stored without Cloud's code keep their own words, and only the reply stored with it reads as the one out-of-funds line.
+    const kept = [...document.querySelectorAll("[role=log] article")].map((line) => line.textContent ?? "");
+    expect([kept.filter((text) => text.includes("Out of credits")).length, kept.filter((text) => text.includes("You’re out of plan allowance and credits, so I couldn’t reply.")).length]).toEqual([1, 1]);
+    // spec/app/assistant/reply.md, "At most five reply notices of at most 500 units reach the conversation, and only the latest system notice stays, until a real reply follows it": a runtime error stored after the agent's own reply, with nothing of the owner's waiting, is v119's "Agent degraded".
+    expect([kept.filter((text) => text.includes("Agent degraded")).length, kept.some((text) => text.includes("Agent error"))]).toEqual([1, false]);
+
+    // spec/app/assistant/search.md, "Only the newest asking's hits are shown, a page at a time, after those already shown": a search that fails says so.
+    world.ask.searchDown = true;
+    await openSearch();
+    await fill("Search chats", "noon");
+    await until(heir, runtime, Search, (s) => s.hits.status === "Failed");
+    expect(document.body.textContent).toContain("Search did not finish");
+    // spec/app/assistant/index.md, "Back closes a review, then search, then a quote or an edit, one at a time; with none of them open Back is the shell's"
+    await hardware("back");
+    await until(heir, runtime, Search, (s) => !s.open);
+    expect(askDetent()).toBe("full");
+  });
+
+  // spec/app/assistant/chats.md, "Story: Find my conversations"
+  it("Find the conversation I was in after a restart, or the agent's newest, or a new chat once it has none (spec/app/assistant/chats.md, \"Story: Find my conversations\")", async () => {
+    const world = { ...scene(), phone };
+    const first = await open(world, mounts);
+    let runtime = assistant.runtime(first.heir);
+    await until(first.heir, runtime, Composer, (s) => s.slot === "Open");
+    await until(first.heir, runtime, Conversation, (s) => s.ready);
+    write("Hello before restart");
+    await press("Send");
+    await until(first.heir, runtime, Chats, (s) => s.chosen === 1 && s.page.status === "Loaded");
+    await until(first.heir, runtime, Conversation, (s) => s.turn.reply === "Complete");
+    await first.close();
+
+    // spec/app/assistant/chats.md, "The conversation showing, and the one a fork came from, are remembered through a restart and read again": a read that fails offers Try again.
+    world.ask.pagesDown = true;
+    const second = await open(world, mounts);
+    runtime = assistant.runtime(second.heir);
+    await until(second.heir, runtime, Chats, (s) => s.chosen === 1 && s.page.status === "Failed");
+    expect(document.body.textContent).toContain("Messages did not load");
+    world.ask.pagesDown = false;
+    await press("Try again");
+    await until(second.heir, runtime, Chats, (s) => s.chosen === 1 && s.page.status === "Loaded");
+    expect(lines()).toEqual(["Hello before restart", "You said: Hello before restart"]);
+    await second.close();
+
+    // spec/app/assistant/chats.md, "A read of the latest messages answered 404 asks the agent's list whether the conversation is still there": a conversation the agent still lists is a read that failed, read once and never again by itself.
+    world.ask.pagesMissing = true;
+    world.ask.pageReads = 0;
+    world.ask.listReads = 0;
+    const listedYetMissing = await open(world, mounts);
+    runtime = assistant.runtime(listedYetMissing.heir);
+    await until(listedYetMissing.heir, runtime, Chats, (s) => s.chosen === 1 && s.page.status === "Failed");
+    await until(listedYetMissing.heir, runtime, Conversation, (s) => s.ready);
+    expect([document.body.textContent?.includes("Messages did not load"), world.ask.pageReads, world.ask.listReads]).toEqual([true, 1, 1]);
+    world.ask.pagesMissing = false;
+    await press("Try again");
+    await until(listedYetMissing.heir, runtime, Chats, (s) => s.chosen === 1 && s.page.status === "Loaded");
+    expect([lines(), world.ask.pageReads]).toEqual([["Hello before restart", "You said: Hello before restart"], 2]);
+    await listedYetMissing.close();
+
+    // spec/app/assistant/chats.md, "A conversation the list no longer has is forgotten, and the first it lists, the most recently used, shows in its place, or a new chat when there is none"
+    world.ask.kept.clear();
+    world.ask.kept.set("c8", { roomId: "r8", title: "Dinner", messages: [{ id: "m8", role: "user", text: "Dinner at eight?" }] });
+    world.ask.kept.set("c7", { roomId: "r7", title: "Lunch", messages: [{ id: "m7", role: "user", text: "Lunch on Friday?" }] });
+    const third = await open(world, mounts);
+    runtime = assistant.runtime(third.heir);
+    await until(third.heir, runtime, Chats, (s) => s.chosen > 1 && s.ids.length === 2 && s.page.status === "Loaded");
+    expect([document.body.textContent?.includes("Messages did not load"), button("Try again"), lines()]).toEqual([false, undefined, ["Dinner at eight?"]]);
+
+    // spec/app/assistant/chats.md, "The list of conversations is read whenever it is shown": Back from Agent activity keeps the current conversation and draft.
+    const showing = (await runtime.runPromise(Effect.flatMap(Chats, (machine) => machine.get()))).chosen;
+    await until(third.heir, runtime, Composer, (s) => s.binding.conversation === showing && s.slot === "Open");
+    write("Ideas for dinner");
+    await until(third.heir, runtime, Composer, (s) => s.editor.text && s.draft.sync === "Kept");
+    const chosen = (await runtime.runPromise(Effect.flatMap(Chats, (machine) => machine.get()))).chosen;
+    const detent = (await third.heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.get()))).assistant;
+    await chatsList(third.heir);
+    await until(third.heir, runtime, Chats, (s) => s.list.status === "Loaded");
+    await drawn(() => vi.waitFor(() => expect(restorable()).toEqual(["Dinner", "Lunch"])));
+    await hardware("back");
+    await until(third.heir, third.heir.runtime, Pages.Machine, (s) => s.page === "About");
+    const kept = await runtime.runPromise(Effect.flatMap(Chats, (machine) => machine.get()));
+    expect([kept.chosen, composerText(), lines()]).toEqual([chosen, "Ideas for dinner", ["Dinner at eight?"]]);
+    write("");
+    await leaveSettings(third.heir, detent);
+    await third.close();
+
+    // spec/app/assistant/chats.md, "Older or newer messages are read around a message of the conversation showing"
+    world.ask.kept.set("c8", { roomId: "r8", title: "Dinner", messages: Array.from({ length: 205 }, (_, at) => ({
+      id: `history-${at + 1}`, role: "user", text: `History ${at + 1}`,
+    })) });
+    const long = await open(world, mounts);
+    runtime = assistant.runtime(long.heir);
+    await until(long.heir, runtime, Chats, (s) => s.page.status === "Loaded");
+    await press("Open conversation");
+    await until(long.heir, runtime, Shell, (s) => s.assistant === "Sheet");
+    expect([lines().length, lines()[0], lines().at(-1), button("Later")]).toEqual([200, "History 6", "History 205", undefined]);
+    await until(long.heir, runtime, Composer, (s) => s.slot === "Open");
+    onMessage("History 205", "Reply");
+    await until(long.heir, runtime, Composer, (s) => s.editor.quote > 0);
+    const currentPage = () => runtime.runSync(Effect.flatMap(Chats, (machine) => machine.get())).page.ticket;
+    for (let visit = 0; visit < 3; visit++) {
+      const laterPage = currentPage();
+      await press("Earlier");
+      await until(long.heir, runtime, Chats, (s) => s.page.status === "Loaded" && s.page.ticket > laterPage);
+      expect([lines()[0], lines().at(-1), button("Earlier")]).toEqual(["History 1", "History 106", undefined]);
+      expect(button("Remove quote")?.parentElement?.textContent).toContain("History 205");
+
+      const earlierPage = currentPage();
+      await press("Later");
+      await until(long.heir, runtime, Chats, (s) => s.page.status === "Loaded" && s.page.ticket > earlierPage);
+      expect([lines()[0], lines().at(-1), Boolean(button("Earlier")), button("Later")]).toEqual(["History 6", "History 205", true, undefined]);
+    }
+    const laterPage = currentPage();
+    await press("Earlier");
+    await until(long.heir, runtime, Chats, (s) => s.page.status === "Loaded" && s.page.ticket > laterPage);
+    world.ask.metadata = [];
+    write("Reply to a message outside this window");
+    await press("Send");
+    await until(long.heir, runtime, Conversation, (s) => s.turn.reply === "Complete");
+    expect(world.ask.metadata?.at(-1)).toMatchObject({ replyToMessageId: "history-205" });
+    await long.close();
+
+    world.ask.kept.clear();
+    const fourth = await open(world, mounts);
+    runtime = assistant.runtime(fourth.heir);
+    await until(fourth.heir, runtime, Chats, (s) => s.chosen === 0 && s.ids.length === 0 && s.page.status === "Idle");
+    await until(fourth.heir, runtime, Composer, (s) => s.binding.conversation === 0 && s.slot === "Open");
+    await until(fourth.heir, runtime, Conversation, (s) => s.ready);
+    expect([document.body.textContent?.includes("Messages did not load"), button("Try again"), lines()]).toEqual([false, undefined, []]);
+    write("Hello after restart");
+    await press("Send");
+    await until(fourth.heir, runtime, Chats, (s) => s.chosen > 0 && s.page.status === "Loaded");
+    await until(fourth.heir, runtime, Conversation, (s) => s.turn.reply === "Complete");
+    expect([lines(), world.ask.said.at(-1), world.ask.opened]).toEqual([["Hello after restart", "You said: Hello after restart"], "Hello after restart", 2]);
+    await fourth.close();
+
+    // spec/app/assistant/chats.md, "The newest list says which conversations there are, and a conversation no longer listed stops showing"; spec/app/assistant/chats.md, "A new chat holds no conversation's page": a list without the conversation that lands while its 404 is being checked leaves its page behind, and the new chat settles.
+    world.ask.kept.clear();
+    world.ask.kept.set("c7", { roomId: "r7", title: "Lunch", messages: [{ id: "m7", role: "user", text: "Lunch on Friday?" }] });
+    world.ask.holdLists = true;
+    const fifth = await open(world, mounts);
+    runtime = assistant.runtime(fifth.heir);
+    await vi.waitFor(() => expect(world.ask.heldLists.length).toBe(1));
+    world.ask.holdLists = false;
+    await chatsList(fifth.heir);
+    await until(fifth.heir, runtime, Chats, (s) => s.chosen === 0 && s.list.status === "Loaded" && s.page.status === "Idle");
+    expect([document.querySelector("[role=log] [aria-busy]"), document.body.textContent?.includes("Messages did not load")]).toEqual([null, false]);
+    for (const release of world.ask.heldLists.splice(0)) release();
+    await hardware("back");
+    await until(fifth.heir, fifth.heir.runtime, Pages.Machine, (s) => s.page === "About");
+
+    // spec/app/assistant/chats.md, "A list asked before a conversation was made is left behind, so its answer never takes that conversation away": the list read asked before New chat answers after the conversation was made.
+    world.ask.holdLists = true;
+    await chatsList(fifth.heir);
+    await vi.waitFor(() => expect(world.ask.heldLists.length).toBe(1));
+    await press("New conversation");
+    await until(fifth.heir, runtime, Chats, (s) => s.chosen > 0 && s.make.outcome === "Confirmed" && s.page.status === "Loaded");
+    const chats = () => runtime.runPromise(Effect.flatMap(Chats, (machine) => machine.get()));
+    const made = (await chats()).chosen;
+    world.ask.holdLists = false;
+    for (const release of world.ask.heldLists.splice(0)) release();
+    await until(fifth.heir, runtime, Chats, (s) => s.list.status === "Loaded");
+    const after = await chats();
+    expect([after.chosen, after.ids.includes(made)]).toEqual([made, true]);
+
+    // spec/app/assistant/composer.md, "A typed draft in a conversation that vanished moves into the new chat"
+    const carried = "Carry this draft into the new chat";
+    write(carried);
+    await until(fifth.heir, runtime, Composer, (s) => s.binding.conversation === made && s.editor.text && s.draft.sync === "Kept");
+    world.ask.kept.clear();
+    await chatsList(fifth.heir);
+    await until(fifth.heir, runtime, Chats, (s) => s.chosen === 0 && s.ids.length === 0 && s.list.status === "Loaded");
+    await until(fifth.heir, runtime, Composer, (s) => s.binding.conversation === 0 && s.slot === "Open" && s.editor.text && s.draft.sync === "Kept");
+    expect(composerText()).toBe(carried);
+    await press("Send");
+    await until(fifth.heir, runtime, Chats, (s) => s.chosen > 0 && s.page.status === "Loaded");
+    await until(fifth.heir, runtime, Conversation, (s) => s.turn.reply === "Complete");
+    expect(world.ask.said.at(-1)).toBe(carried);
+  });
+
+  it('Keeps the Later boundary ahead of my new turn when I send while reading older messages (spec/app/assistant/chats.md, "Older or newer messages are read around a message of the conversation showing")', async () => {
+    const world = { ...scene(), phone };
+    world.ask.kept.set("c1", { roomId: "r1", title: "Earlier history", messages: Array.from({ length: 205 }, (_, at) => ({
+      id: `history-${at + 1}`, role: "user", text: `History ${at + 1}`,
+    })) });
+    const { heir, runtime } = await openAssistant(world);
+    await press("Open conversation");
+    await until(heir, runtime, Shell, (state) => state.assistant === "Sheet");
+    await chatsList(heir);
+    await until(heir, runtime, Chats, (state) => state.list.status === "Loaded");
+    await restore("Earlier history");
+    await until(heir, runtime, Chats, (state) => state.chosen > 0 && state.page.status === "Loaded");
+    await until(heir, runtime, Composer, (state) => state.binding.conversation > 0 && state.slot === "Open");
+    await press("Earlier");
+    await until(heir, runtime, Chats, (state) => state.around > 0 && state.page.status === "Loaded");
+
+    const transcriptOrder = () => [...document.querySelectorAll("[role=log] [data-heir-message-text], [role=log] button")].flatMap((element) =>
+      element.hasAttribute("data-heir-message-text") || element.textContent === "Later" ? [element.textContent] : []);
+    const lastFour = ["History 106", "Later", "Question from here", "Reply from the current turn"];
+    const done = Promise.withResolvers<void>();
+    world.ask.nextReplyChunks = ["Reply from the current turn"];
+    world.ask.holdDoneAfterReady = done.promise;
+    try {
+      write("Question from here");
+      await press("Send");
+      await vi.waitFor(() => expect(transcriptOrder().slice(-4)).toEqual(lastFour));
+    } finally {
+      done.resolve();
+    }
+    await until(heir, runtime, Conversation, (state) => state.turn.reply === "Complete");
+    expect(transcriptOrder().slice(-4)).toEqual(lastFour);
+    expect(lines()[0]).toBe("History 1");
+    expect(lines().slice(-2)).toEqual(["Question from here", "Reply from the current turn"]);
+  });
+
+  // spec/app/assistant/reply.md, "A failure refused before any output replaces the streamed text; any other failure is added after it"
+  it("Stop a reply: it keeps the settled text it reached, and never text that might still be taken back (spec/app/assistant/index.md, \"Story: Stop a reply\")", async () => {
+    const world = { ...scene(), phone };
+    const { heir, runtime } = await openAssistantWithPreferences(world);
+    world.ask.stalled = true;
+    world.ask.nextReplyChunks = ["I can't open", " the Camera"];
+    world.ask.nextReplyProvisional = true;
+    write("Open the camera");
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.provisional && s.shown === 0);
+    await press("Stop reply");
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Stopped" && s.check !== "Aborting" && s.recheck.status !== "Loading");
+    const nothingSettled = await runtime.runPromise(Effect.flatMap(Reply, (machine) => machine.get()));
+    expect([nothingSettled.stopped, nothingSettled.shown, writingReply(), lines()]).toEqual([true, 0, undefined, ["Open the camera"]]);
+    expect(document.body.textContent?.includes("I can't open")).toBe(false);
+
+    world.ask.stalled = false;
+    const done = Promise.withResolvers<void>();
+    world.ask.nextReplyChunks = ["I can't open the Camera", " for you."];
+    world.ask.nextReplyProvisional = true;
+    world.ask.holdDoneAfterReady = done.promise;
+    try {
+      await until(heir, runtime, Composer, (s) => s.slot === "Open" && s.away === "Free" && !s.unsettled);
+      write("Open the camera now");
+      await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+      await press("Send");
+      await until(heir, runtime, Reply, (s) => s.status === "Streaming" && !s.provisional && s.shown === "I can't open the Camera for you.".length);
+      await press("Stop reply");
+      await until(heir, runtime, Conversation, (s) => s.turn.reply === "Stopped" && s.check !== "Aborting" && s.recheck.status !== "Loading");
+      const settled = await runtime.runPromise(Effect.flatMap(Reply, (machine) => machine.get()));
+      expect([settled.stopped, settled.shown]).toEqual([true, "I can't open the Camera for you.".length]);
+      await vi.waitFor(() => expect([writingReply(), lines()]).toEqual(["I can't open the Camera for you.", ["Open the camera", "Open the camera now", "I can't open the Camera for you."]]));
+    } finally {
+      done.resolve();
+    }
+  });
+
+  // spec/app/assistant/reply.md, "The planning label shows until the first settled text, and provisional text is neither shown nor spoken"
+  it("See the reply as soon as the agent decides it, before it is stored, and keep exactly that text on Stop (spec/app/assistant/reply.md, \"The planning label shows until the first settled text, and provisional text is neither shown nor spoken\"; spec/app/assistant/index.md, \"Story: Stop a reply\")", async () => {
+    const world = { ...scene(), phone };
+    const { heir, runtime } = await openAssistantWithPreferences(world);
+    world.ask.stalled = true;
+    world.ask.noStatus = true;
+    world.ask.nextReplyChunks = ["I can't open", " the Camera from here."];
+    world.ask.nextReplyProvisional = true;
+    world.ask.nextReplySettled = true;
+    write("Open the camera");
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.status === "Working" && s.acks === 1 && !s.provisional && s.shown === "I can't open the Camera from here.".length);
+    await vi.waitFor(() => expect(writingReply()).toBe("I can't open the Camera from here."));
+    expect([replying(), (await runtime.runPromise(Effect.flatMap(Reply, (machine) => machine.get()))).final]).toEqual([false, 0]);
+    await press("Stop reply");
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Stopped" && s.check !== "Aborting" && s.recheck.status !== "Loading");
+    const stopped = await runtime.runPromise(Effect.flatMap(Reply, (machine) => machine.get()));
+    expect([stopped.stopped, stopped.shown]).toEqual([true, "I can't open the Camera from here.".length]);
+    expect([writingReply(), lines()]).toEqual(["I can't open the Camera from here.", ["Open the camera", "I can't open the Camera from here."]]);
+  });
+
+  // spec/app/assistant/index.md, "Story: Stop a reply"
+  it("Stop a reply, and learn how it ended (spec/app/assistant/index.md, \"Story: Stop a reply\")", async () => {
+    const world = { ...scene(), phone };
+    world.ask.kept.set("c1", { roomId: "r1", title: "Ask Arthur", messages: [] });
+    world.ask.opened = 1;
+    const { heir, runtime } = await openAssistant(world);
+    await chatsList(heir);
+    await until(heir, runtime, Chats, (s) => s.list.status === "Loaded");
+    await restore("Ask Arthur");
+    await until(heir, runtime, Composer, (s) => s.binding.conversation === 1 && s.slot === "Open");
+
+    // spec/app/assistant/index.md, "Stop reply ends a streaming reply, and takes back a message nothing was heard of"
+    world.ask.stalled = true;
+    world.ask.nextReplyChunks = ["Read [Octopus](https://en.wikipedia.org/wiki/Octopus) and **Lim", " [ans"];
+    write("Take your time");
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Streaming");
+    expect(button("Send")).toBe(undefined);
+    // spec/app/assistant/reply.md, "Prose is drawn with its Markdown: bold, italics, code, headings, lists and quotes; a link is a link only to an https address, and HTML reads as text": the reply still being written holds back its open mark, and its link opens through the phone's link path.
+    // spec/app/assistant/reply.md, "The agent's turn tag is never drawn, copied, quoted, emailed or spoken, and a reply still being written holds back what may become one": the "[ans" it ends in is held back too.
+    const writing = await vi.waitFor(() => {
+      const found = document.querySelector("[data-heir-message-id='reply'] a");
+      if (!found) throw new Error("no link in the reply being written");
+      return found;
+    });
+    const tap = new MouseEvent("click", { bubbles: true, cancelable: true });
+    act(() => { writing.dispatchEvent(tap); });
+    expect([writing.getAttribute("href"), writing.closest("[data-heir-message-id]")?.textContent, tap.defaultPrevented]).toEqual(["https://en.wikipedia.org/wiki/Octopus", "Read Octopus and Lim", phone]);
+    await press("Stop reply");
+    // spec/app/assistant/index.md, "The agent's answer to the abort starts the one read of the conversation"; spec/app/assistant/index.md, "The read says the reply finished anyway, was stopped for sure, was never recorded, or to look later"
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Stopped" && s.check !== "Aborting" && s.recheck.status !== "Loading");
+    const first = await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.get()));
+    expect([world.ask.turns.size, lines()[0], first.check]).toEqual([0, "Take your time", "StoppedForSure"]);
+
+    await until(heir, runtime, Composer, (s) => s.slot === "Open" && s.away === "Free" && !s.unsettled);
+    write("Take your time");
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Streaming");
+    world.ask.afterStop = [{ id: "scheduled-reminder", role: "assistant", text: "Your review starts now." }];
+    await press("Stop reply");
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Stopped" && s.recheck.ticket > first.recheck.ticket && s.recheck.status !== "Loading");
+    const second = await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.get()));
+    expect([world.ask.turns.size, world.ask.said, second.check]).toEqual([0, ["Take your time", "Take your time"], "LookLater"]);
+  });
+
+  // spec/app/assistant/context.md, "Story: Let my agent see the Telegram or Slack chat I have open"; spec/app/assistant/context.md, "A turn carries bounded Telegram or Slack context only while that app is in front, authenticated, non-sensitive, allowed by Settings' privacy share, and taken by the peer"
+  it("Carries bounded Telegram or Slack context only when authenticated, non-sensitive and allowed (spec/app/assistant/context.md, \"Story: Let my agent see the Telegram or Slack chat I have open\")", async () => {
+    const world = { ...scene(), phone };
+    const { heir } = await open(world, mounts);
+    const runtime = assistant.runtime(heir);
+    const bridge = heir.runtime.runSync(MessagingBridge);
+    await until(heir, runtime, Conversation, (s) => s.ready);
+    await until(heir, runtime, Composer, (s) => s.binding.owner > 0 && s.slot === "Open");
+    await until(heir, heir.runtime, Prefs.Machine, (s) => s.document.read.status === "Loaded");
+
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Telegram" }))));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "raise", detent: "Sheet" }))));
+    await drawn(() => {
+      bridge.publishContext("Telegram", {
+        platform: "telegram",
+        authenticated: false,
+        sensitive: true,
+        pane: "auth",
+        accountLabel: "",
+        recentMessages: [],
+      });
+    });
+    await until(heir, runtime, Conversation, (s) => s.context.sensitive && s.context.showing.tag === "App");
+    const sheetHeader = () => document.querySelector("[data-heir-chat-header]");
+    expect([sheetHeader()?.textContent, sheetHeader()?.querySelector("[aria-label='Private screen']") !== null]).toEqual(["Telegram", true]);
+    write("read my code");
+    expect(button("Send")?.disabled).toBe(true);
+
+    await drawn(() => {
+      bridge.publishContext("Telegram", {
+        platform: "telegram",
+        authenticated: true,
+        sensitive: false,
+        pane: "conversation",
+        accountLabel: "@owner",
+        conversation: { id: "chat-1", title: "Alex", kind: "direct", muted: false, unreadCount: 1 },
+        recentMessages: [{ id: "m1", sender: "Alex", at: 1000, text: "See you at 5", isOwn: false }],
+      });
+    });
+    await until(heir, runtime, Conversation, (s) => !s.context.sensitive && s.context.selected);
+    await vi.waitFor(() => expect(sheetHeader()?.textContent).toBe(""));
+    world.ask.metadata = [];
+    write("Summarize this chat");
+    await vi.waitFor(() => expect(button("Send")?.disabled).toBe(false));
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Complete");
+    expect(world.ask.metadata?.at(-1)).toMatchObject({
+      observation: { view: "telegram", sensitive: false },
+      messagingContext: { platform: "telegram", accountLabel: "@owner", conversation: { id: "chat-1", title: "Alex" } },
+    });
+
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Prefs.Machine, (prefs) => prefs.send({ type: "setShare", share: "TelegramContext", on: false, at: 0 }, From.owner))));
+    await until(heir, heir.runtime, Prefs.Machine, (s) => !Prefs.allows(s, "TelegramContext"));
+    await until(heir, runtime, Conversation, (s) => !s.context.selected);
+    await until(heir, runtime, Composer, (s) => s.slot === "Open" && s.away === "Free");
+    write("Any update?");
+    await vi.waitFor(() => expect(button("Send")?.disabled).toBe(false));
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.send.id === 2 && s.turn.reply === "Complete");
+    expect(world.ask.metadata?.at(-1)).toMatchObject({ observation: { view: "telegram", sensitive: true } });
+    // spec/app/assistant/context.md, "A turn describes the view in front by its labeled controls and visible text, never a sensitive or withheld view, a secret field, the assistant's own chat or a review card": a sensitive screen sends no description.
+    expect(world.ask.metadata?.at(-1)).not.toHaveProperty("screen");
+    expect((world.ask.metadata?.at(-1) as Record<string, unknown> | undefined)?.messagingContext).toBeUndefined();
+  });
+
+  // spec/app/assistant/index.md, "A sensitive screen is never sent, and no reply is awaited over one"
+  it("marks screen context sensitive on a sensitive screen and hides pagination on a fresh 2-message chat", async () => {
+    const world = { ...scene(), phone };
+    const { heir, runtime } = await openAssistant(world);
+    const bridge = heir.runtime.runSync(MessagingBridge);
+    write("Hello");
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.reply === "Complete");
+    expect(lines()).toEqual(["Hello", "You said: Hello"]);
+    expect([button("Earlier"), button("Later")]).toEqual([undefined, undefined]);
+
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (shell) => shell.send({ type: "openView", view: "Slack" }))));
+    await drawn(() => bridge.publishContext("Slack", { platform: "slack", authenticated: false, sensitive: true, pane: "auth", accountLabel: "", recentMessages: [] }));
+    await until(heir, runtime, Conversation, (s) => s.context.sensitive);
+    await hardware("home");
+    await until(heir, runtime, Conversation, (s) => !s.context.sensitive);
+  });
+});
+
+describe("Ask Arthur edge flows", () => {
+  const openKeptChat = async (world: ReturnType<typeof scene>, title: string) => {
+    world.ask.kept.set("c1", { roomId: "r1", title, messages: [] });
+    const opened = await openAssistant(world);
+    await chatsList(opened.heir);
+    await until(opened.heir, opened.runtime, Chats, (s) => s.list.status === "Loaded");
+    await restore(title);
+    return opened;
+  };
+
+  // spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"
+  it("A message that may already have been sent is checked by itself: LookLater without a turn receipt, and an unrecorded unsettled draft restored into the editor and slot", async () => {
+    const world = { ...scene(), phone: true };
+    const key = draftKey(world.notes.ownerIdentity, world.notes.owner, "c1", "r1");
+    world.ask.drafts.set(key, JSON.stringify({ revision: 1, text: "Unsent important draft", sending: true }));
+    const { heir, runtime } = await openKeptChat(world, "Ask Arthur");
+    await until(heir, runtime, Composer, (s) => s.binding.conversation === 1 && s.slot === "Open" && s.unsettled);
+
+    await until(heir, runtime, Conversation, (s) => s.recheck.ticket > 0 && s.recheck.status !== "Loading" && s.check === "LookLater");
+    expect(byTheField()).toEqual([]);
+    await drawn(() => runtime.runPromise(Effect.flatMap(Conversation, (machine) => Effect.gen(function* () {
+      const checked = yield* machine.send({ type: "checkForReply" });
+      yield* machine.send({ type: "reconcile", ticket: checked.state.recheck.ticket, found: "Unrecorded" });
+    }))));
+    await until(heir, runtime, Composer, (s) => !s.unsettled && s.editor.text && s.draft.sync === "Kept");
+    expect(composerText()).toBe("Unsent important draft");
+    expect(JSON.parse(world.ask.drafts.get(key) ?? "{}")).toMatchObject({ text: "Unsent important draft", sending: false });
+  });
+
+  it('A provider error offers Try again, a button that puts my message back in the composer and sends nothing (spec/app/assistant/reply.md, "A failed reply offers the fix the agent named, and a limit reached shows its live wait, never sending the message again")', async () => {
+    const world = { ...scene(), phone: true };
+    const { heir, runtime } = await openKeptChat(world, "Ask Arthur");
+    await until(heir, runtime, Composer, (s) => s.binding.conversation === 1 && s.slot === "Open");
+    world.ask.refusal = { failureKind: "provider_issue", planAction: "retry" };
+    write("Close my tabs");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.status === "Interrupted");
+    const said = world.ask.said.length;
+    await drawn(() => vi.waitFor(() => expect(document.querySelector("[role=log]")?.textContent).toContain("Provider error")));
+    expect([button("Try again")?.tagName, composerText()]).toEqual(["BUTTON", ""]);
+    world.ask.refusal = undefined;
+    await press("Try again");
+    await vi.waitFor(() => expect(composerText()).toBe("Close my tabs"));
+    expect(world.ask.said.length).toBe(said);
+  });
+
+  // spec/app/assistant/chats.md, "Story: Start a conversation, or fork one"; spec/app/assistant/composer.md, "Story: Send what I wrote"
+  it("a failed first-send conversation creation does not auto-send when opening another chat", async () => {
+    const world = { ...scene(), phone: false };
+    world.ask.kept.set("c1", { roomId: "r1", title: "Earlier chat", messages: [] });
+    const { heir, runtime } = await openAssistant(world);
+    await until(heir, runtime, Composer, (s) => s.binding.conversation === 0 && s.slot === "Open");
+
+    world.ask.down = true;
+    write("First attempt");
+    await until(heir, runtime, Composer, (s) => s.editor.text && s.draft.sync === "Kept");
+    await press("Send");
+    await until(heir, runtime, Chats, (s) => s.make.id > 0 && s.make.outcome !== "Sent");
+
+    write("");
+    await until(heir, runtime, Composer, (s) => !s.editor.text && s.draft.sync === "Kept");
+    world.ask.down = false;
+    await chatsList(heir);
+    await until(heir, runtime, Chats, (s) => s.list.status === "Loaded");
+    await restore("Earlier chat");
+    await until(heir, runtime, Composer, (s) => s.binding.conversation === 1 && s.slot === "Open");
+
+    write("Draft only");
+    await until(heir, runtime, Composer, (s) => s.editor.text && s.draft.sync === "Kept");
+    for (let turn = 0; turn < 20; turn += 1) await drawn(() => heir.runtime.runPromise(Effect.yieldNow));
+    const box = document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message Arthur']");
+    expect([world.ask.said, box?.value]).toEqual([[], "Draft only"]);
+  });
+
+  // spec/app/assistant/search.md, "Only the newest asking's hits are shown, a page at a time, after those already shown"
+  it("closing search discards in-flight search hits instead of writing them to the board", async () => {
+    const world = { ...scene(), phone: false };
+    world.ask.kept.set("c1", { roomId: "r1", title: "Notes", messages: [{ id: "m1", role: "user", text: "secret phrase" }] });
+    const { heir, runtime } = await openAssistant(world);
+
+    await runtime.runPromise(Effect.flatMap(Search, (m) => Effect.all([
+      m.send({ type: "openSearch" }),
+      m.send({ type: "find", words: "secret" }),
+      m.send({ type: "closeSearch" }),
+    ])));
+    for (let turn = 0; turn < 40; turn += 1) await drawn(() => heir.runtime.runPromise(Effect.yieldNow));
+    expect(runtime.runSync(Talk).board.snapshot().hits).toEqual([]);
+  });
+
+  // spec/app/assistant/index.md, "Back closes a review, then search, then a quote or an edit, one at a time; with none of them open Back is the shell's"; spec/app/shell/layers.md, "A screen says when it has a step of its own to take Back, and when it has none left; its page stays usable"
+  it("Ask Arthur offers a Back step to Layers while an email question review is open", async () => {
+    const world = { ...scene(), phone: false };
+    const { heir, runtime } = await openAssistant(world);
+    const mail = runtime.runSync(MailQuestions);
+    const review = {
+      accountId: "g1", messageId: "msg-1", revision: "1", from: "Ada", to: ["Me"], subject: "Hello", bodyText: "Body",
+      destination: { kind: "assistant" as const },
+    };
+    await drawn(() => mail.show({
+      question: {
+        review: review as never,
+        current: () => Effect.succeed({ source: review, destination: review.destination } as never),
+      },
+    }));
+    for (let turn = 0; turn < 40; turn += 1) await drawn(() => heir.runtime.runPromise(Effect.yieldNow));
+    const offered = await heir.runtime.runPromise(Effect.flatMap(Layers, (m) => m.get()));
+    expect(offered.steps.includes("assistant")).toBe(true);
+    await drawn(() => heir.back());
+    for (let turn = 0; turn < 40; turn += 1) await drawn(() => heir.runtime.runPromise(Effect.yieldNow));
+    const after = await heir.runtime.runPromise(Effect.flatMap(Layers, (m) => m.get()));
+    expect([mail.snapshot().question, after.steps.includes("assistant")]).toEqual([undefined, false]);
+  });
+
+  // spec/app/assistant/composer.md, "Files chosen are added up to the upload limit of four"
+  it("Attach media opens with remaining file room when three files and an email are attached", async () => {
+    const world = { ...scene(), phone: false };
+    const { heir, runtime } = await openKeptChat(world, "Ask Arthur");
+    await until(heir, runtime, Composer, (s) => s.binding.conversation === 1 && s.slot === "Open");
+
+    await runtime.runPromise(Effect.flatMap(Composer, (m) => Effect.all([
+      m.send({ type: "attach", count: 3 }),
+      m.send({ type: "offer", kind: "Mail", revision: 1 }),
+    ])));
+    await drawn(() => undefined);
+    chatAction("Attach media");
+    for (let turn = 0; turn < 40; turn += 1) await drawn(() => heir.runtime.runPromise(Effect.yieldNow));
+    const picker = await runtime.runPromise(Effect.flatMap(Attachments, (m) => m.get()));
+    expect([picker.open, picker.room]).toEqual([true, 1]);
+  });
+});
+
+// spec/app/assistant/context.md, "Story: Let my agent know where I am when I allow it"
+it("Maps knows where I am on the first request after the warm-up (spec/app/assistant/context.md, \"Story: Let my agent know where I am when I allow it\")", async () => {
+  const world = { ...scene(), phone: true };
+  world.ask.metadata = [];
+  const { heir, runtime } = await openAssistantWithPreferences(world);
+  await until(heir, runtime, Conversation, (s) => s.observing);
+  await until(heir, runtime, Locator, (s) => s.gpsAt >= 0);
+  write("What city am I in?");
+  await press("Send");
+  await until(heir, runtime, Conversation, (s) => s.turn.send.id === 1 && s.turn.reply === "Complete");
+  expect(world.ask.said).toEqual(["What city am I in?"]);
+  expect(world.ask.metadata.map(locationIn)).toMatchObject([{ latitude: 43.73, longitude: 7.42, accuracyMeters: 8 }]);
+});
+
+it("A Maps request keeps going when the phone's position has not arrived yet (spec/app/assistant/context.md, \"Story: Let my agent know where I am when I allow it\")", async () => {
+  const world = { ...scene(), phone: true };
+  world.maps.here = undefined;
+  world.platform.network.failing = true;
+  world.maps.network = { latitude: 43.7311, longitude: 7.4222, accuracy: 900 };
+  const network = Promise.withResolvers<void>();
+  world.maps.networkAnswer = network.promise;
+  world.ask.metadata = [];
+  // spec/app/assistant/context.md, "A turn the locator holds no position for waits at most a second and a half for the reads under way, and never while the owner or Android withholds the location"; spec/app/assistant/context.md, "The network is looked up only when GPS has nothing current, and its answer is reused before it is asked again": with the network answer still pending the first turn goes without a position after its wait, and the next turn carries the answer.
+  const { heir, runtime } = await openAssistant(world);
+  write("Find coffee shops near me");
+  await press("Send");
+  await later(heir, 1_500);
+  await until(heir, runtime, Conversation, (s) => s.turn.send.id === 1 && s.turn.reply === "Complete");
+  expect(world.ask.metadata.map((one) => (one as { observation?: { location?: unknown } }).observation?.location)).toEqual([undefined]);
+
+  network.resolve();
+  await until(heir, runtime, Locator, (s) => s.networkAt >= 0 && s.gpsAt < 0 && s.network.status === "Loaded");
+  write("Find the nearest starbucks");
+  await press("Send");
+  await until(heir, runtime, Conversation, (s) => s.turn.send.id === 2 && s.turn.reply === "Complete");
+  expect(world.ask.metadata.at(-1)).toMatchObject({
+    observation: { location: { latitude: 43.7311, longitude: 7.4222, accuracyMeters: 900 } },
+  });
+});
+
+it('Carries HeirNetworkLocation indoors on a near-me turn when GPS is absent (spec/app/assistant/context.md, "The network is looked up only when GPS has nothing current, and its answer is reused before it is asked again")', async () => {
+  const world = { ...scene(), phone: true };
+  world.maps.here = undefined;
+  world.platform.network.lat = 37.329;
+  world.platform.network.lng = -121.889;
+  world.platform.network.accuracy = 45;
+  world.ask.metadata = [];
+  const { heir, runtime } = await openAssistant(world);
+  write("Find coffee shops near me");
+  await press("Send");
+  await until(heir, runtime, Conversation, (s) => s.turn.send.id === 1 && s.turn.reply === "Complete");
+  expect(world.platform.network.asked).toEqual([undefined]);
+  expect(world.ask.metadata.at(-1)).toMatchObject({
+    observation: { location: { latitude: 37.329, longitude: -121.889, accuracyMeters: 45 } },
+  });
+});
+
+// spec/app/assistant/composer.md, "Story: Keep what I am writing"
+it("Keep what I was writing in the earlier Heir: an unused slot takes its draft once, and a text it was sending waits for review (spec/app/assistant/composer.md, \"A draft the earlier Heir kept for the conversation is taken once into an unused slot, and one it was sending comes back for review\")", async () => {
+  const { createHash } = await import("node:crypto");
+  const binding = JSON.stringify(["https://device.heir.invalid", "agent-owner", "agent-owner", null]);
+  const slot = `assistant-draft:v1:${createHash("sha256").update(binding).digest("hex")}`;
+  const kept = (text: string, sending: boolean) => JSON.stringify(sending ? { version: 1, binding, revision: "r1", text, sending: true } : { version: 1, binding, revision: "r1", text });
+
+  const world = { ...scene(), phone: true };
+  world.platform.earlier.set(slot, kept("Half a thought", false));
+  const first = await open(world, mounts);
+  let runtime = assistant.runtime(first.heir);
+  await until(first.heir, runtime, Composer, (s) => s.slot === "Open" && s.editor.text);
+  expect([composerText(), world.platform.earlier.has(slot)]).toEqual(["Half a thought", false]);
+  expect(JSON.parse(world.ask.drafts.get(draftKey(world.notes.ownerIdentity, world.notes.owner)) ?? "{}")).toMatchObject({ text: "Half a thought", sending: false });
+  await first.close();
+
+  world.platform.earlier.set(slot, kept("Something else", false));
+  const second = await open(world, mounts);
+  runtime = assistant.runtime(second.heir);
+  await until(second.heir, runtime, Composer, (s) => s.slot === "Open" && s.editor.text);
+  expect([composerText(), world.platform.earlier.has(slot)]).toEqual(["Half a thought", true]);
+  await second.close();
+
+  world.ask.drafts.clear();
+  world.platform.earlier.set(slot, kept("Book the table", true));
+  const third = await open(world, mounts);
+  runtime = assistant.runtime(third.heir);
+  await until(third.heir, runtime, Composer, (s) => s.slot === "Open" && s.unsettled);
+  await until(third.heir, runtime, Conversation, (s) => s.ready);
+  expect([world.ask.said, world.platform.earlier.has(slot)]).toEqual([[], false]);
+});
+
+describe('Keep what I am writing, settled without a word by the field (spec/app/assistant/composer.md, "Story: Keep what I am writing")', () => {
+  const newChat = (world: ReturnType<typeof scene>) => draftKey(world.notes.ownerIdentity, world.notes.owner);
+  const dinner = (world: ReturnType<typeof scene>) => draftKey(world.notes.ownerIdentity, world.notes.owner, "c1", "r1");
+  const kept = (world: ReturnType<typeof scene>, key = newChat(world)) => JSON.parse(world.ask.drafts.get(key) ?? "{}") as { revision?: number; text?: string; sending?: boolean };
+  const sheet = (heir: Heir) => heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.send({ type: "raise", detent: "Sheet" })));
+  const detent = (heir: Heir) => heir.runtime.runSync(Effect.flatMap(Shell, (machine) => machine.get())).assistant;
+  const storageDown = (world: ReturnType<typeof scene>) => { world.ask.beforeDraftExchange = () => Promise.reject(new Error("storage is full")); };
+  const storageUp = (world: ReturnType<typeof scene>) => { delete world.ask.beforeDraftExchange; };
+  /** Storage works again and the owner presses the card's Try again, until the draft is kept. */
+  const triedAgain = async (world: ReturnType<typeof scene>, heir: Heir, runtime: ReturnType<typeof assistant.runtime>) => {
+    storageUp(world);
+    await drawn(() => (inConversation("Try again") as HTMLButtonElement).click());
+    await until(heir, runtime, Composer, (s) => !s.failing && s.draft.sync === "Kept");
+  };
+  /** Let time pass half a second at a time, up to `most` milliseconds, until `check` holds of what the owner sees. */
+  const waitOut = async (heir: Heir, most: number, check: () => boolean) => {
+    for (let waited = 0; waited < most && !check(); waited += 500) await later(heir, 500);
+    expect(check()).toBe(true);
+  };
+  const machine = (runtime: ReturnType<typeof assistant.runtime>) => runtime.runSync(Effect.flatMap(Composer, (composer) => composer.get()));
+  /** Whether the conversation's button `name` is drawn where the owner can see it, not in the conversation the bar hides. */
+  const inSight = (name: string) => inConversation(name)?.closest("[hidden]") === null;
+  const card = () => ["Your saved draft is damaged", "This may already have been sent", "Heir cannot keep your draft", "Heir cannot open your draft"]
+    .filter((title) => document.querySelector("section[aria-label='Ask Arthur'] [role=log]")?.textContent?.includes(title));
+  /** Open the kept conversation "Dinner" and send `text` in it while the agent never answers, then stop Heir mid-send. */
+  const diesMidSend = async (world: ReturnType<typeof scene>, text: string) => {
+    world.ask.kept.set("c1", { roomId: "r1", title: "Dinner", messages: [] });
+    const first = await openAssistant(world);
+    await chatsList(first.heir);
+    await until(first.heir, first.runtime, Chats, (s) => s.list.status === "Loaded");
+    await restore("Dinner");
+    await until(first.heir, first.runtime, Composer, (s) => s.binding.conversation > 0 && s.slot === "Open");
+    write(text);
+    await until(first.heir, first.runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text);
+    await press("Send");
+    await until(first.heir, first.runtime, Composer, (s) => s.away === "Asked");
+    await drawn(() => vi.waitFor(() => expect([...world.ask.said, ...world.ask.unheard]).toEqual([text])));
+    expect(kept(world, dinner(world))).toMatchObject({ text, sending: true });
+    await first.close();
+  };
+  /** Write "Mine" until it is kept, then let another Heir save `saved` over it as revision 5 before "Mine too" is written. */
+  const savedMeanwhile = async (world: ReturnType<typeof scene>, saved: { text: string; sending: boolean }) => {
+    const opened = await openAssistant(world);
+    write("Mine");
+    await until(opened.heir, opened.runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text);
+    world.ask.drafts.set(newChat(world), JSON.stringify({ revision: 5, ...saved }));
+    write("Mine too");
+    return opened;
+  };
+  /** Open Heir again after `diesMidSend`, on the conversation it was sending in, once its slot is open. */
+  const reopened = async (world: ReturnType<typeof scene>) => {
+    const again = await open(world, mounts);
+    const runtime = assistant.runtime(again.heir);
+    await until(again.heir, runtime, Conversation, (s) => s.ready);
+    await until(again.heir, runtime, Composer, (s) => s.binding.conversation > 0 && s.slot === "Open");
+    return { heir: again.heir, runtime, close: again.close };
+  };
+
+  // spec/app/assistant/composer.md, "Retry writes the draft again after storage failed"; spec/app/assistant/composer.md, "Story: Keep what I am writing"
+  it("A save that failed is tried again by itself, at the next edit and after a wait, and only storage that stays broken is told in the conversation, raised to be seen", async () => {
+    const world = { ...scene(), phone: true };
+    const { heir, runtime } = await openAssistant(world);
+    storageDown(world);
+    write("Lunch at noon");
+    await until(heir, runtime, Composer, (s) => s.failing);
+    expect([byTheField(), button("Try again"), inConversation("Try again")]).toEqual([[], undefined, undefined]);
+
+    storageUp(world);
+    write("Lunch at noon!");
+    await until(heir, runtime, Composer, (s) => !s.failing && s.draft.sync === "Kept");
+    expect(kept(world).text).toBe("Lunch at noon!");
+
+    storageDown(world);
+    write("Lunch at one");
+    await until(heir, runtime, Composer, (s) => s.failing);
+    storageUp(world);
+    await waitOut(heir, 1500, () => kept(world).text === "Lunch at one");
+
+    storageDown(world);
+    write("Lunch at two");
+    await until(heir, runtime, Composer, (s) => s.failing);
+    await waitOut(heir, 40000, () => inConversation("Try again") !== undefined);
+    expect([byTheField(), composerText(), kept(world).text, detent(heir)]).toEqual([[], "Lunch at two", "Lunch at one", "Sheet"]);
+
+    await triedAgain(world, heir, runtime);
+    await drawn(() => vi.waitFor(() => expect(inConversation("Try again")).toBeUndefined()));
+    expect([kept(world).text, world.ask.said]).toEqual(["Lunch at two", []]);
+  });
+
+  // spec/app/assistant/composer.md, "Story: Keep what I am writing"; spec/app/assistant/composer.md, "Retry writes the draft again after storage failed"; spec/app/assistant/dock.md, "A touch of the bar or of Type while the conversation holds a card about the draft opens the sheet, where the card shows"
+  it("A card that comes due while Ask Arthur cannot be seen rises once it can, never over Messages, and never again by itself once seen; a touch of the bar or of Type opens it again", async () => {
+    const world = { ...scene(), phone: true, image: true };
+    const { heir, runtime } = await openAssistant(world);
+    const shell = (event: ShellEvent) => drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.send(event))));
+    const where = () => { const at = heir.runtime.runSync(Effect.flatMap(Shell, (machine) => machine.get())); return [at.trail.at(-1) ?? "Home", at.assistant]; };
+    const due = () => runtime.runSync(Talk).board.snapshot().mending;
+    await shell({ type: "raise", detent: "Typing" });
+    storageDown(world);
+    write("Lunch at two");
+    await until(heir, runtime, Composer, (s) => s.failing);
+    await shell({ type: "goBack" });
+    await shell({ type: "openView", view: "Messages" });
+    await waitOut(heir, 40000, () => due() === "Unkept");
+    expect([where(), inConversation("Try again"), world.ask.said]).toEqual([["Messages", "Bar"], undefined, []]);
+
+    await shell({ type: "raise", detent: "Sheet" });
+    await later(heir, 500);
+    expect([where(), inConversation("Try again")]).toEqual([["Messages", "Sheet"], undefined]);
+
+    await shell({ type: "goHome" });
+    await drawn(() => vi.waitFor(() => expect(inConversation("Try again")).toBeDefined()));
+    expect([where(), byTheField(), composerText()]).toEqual([["Home", "Sheet"], [], "Lunch at two"]);
+
+    await shell({ type: "goBack" });
+    await shell({ type: "openView", view: "Messages" });
+    await shell({ type: "goHome" });
+    await later(heir, 500);
+    expect([where(), inSight("Try again"), due()]).toEqual([["Home", "Bar"], false, "Unkept"]);
+    touchField();
+    await drawn(() => vi.waitFor(() => expect(inSight("Try again")).toBe(true)));
+    expect([where(), composerText(), byTheField()]).toEqual([["Home", "Sheet"], "Lunch at two", []]);
+
+    await shell({ type: "goBack" });
+    await shell({ type: "openView", view: "Calendar" });
+    await press("Type");
+    await drawn(() => vi.waitFor(() => expect(inSight("Try again")).toBe(true)));
+    expect([where(), composerText()]).toEqual([["Calendar", "Sheet"], "Lunch at two"]);
+
+    await shell({ type: "raise", detent: "Full" });
+    await triedAgain(world, heir, runtime);
+    expect([kept(world).text, world.ask.said, where()]).toEqual(["Lunch at two", [], ["Calendar", "Full"]]);
+
+    await shell({ type: "goHome" });
+    touchField();
+    await later(heir, 500);
+    expect([where(), inConversation("Try again"), button("Send")?.hasAttribute("disabled")]).toEqual([["Home", "Typing"], undefined, false]);
+  });
+
+  // spec/app/assistant/composer.md, "The slot is opened when the composer is shown, and opened again after it could not be read"
+  it("A slot that could not be read is opened again by itself, when Heir comes back to the front and after a wait, and one that stays unreadable is told in the conversation", async () => {
+    const world = { ...scene(), phone: true };
+    world.ask.drafts.set(newChat(world), JSON.stringify({ revision: 1, text: "Kept for later", sending: false }));
+    world.ask.draftReadsFail = true;
+    const first = await open(world, mounts);
+    let runtime = assistant.runtime(first.heir);
+    await until(first.heir, runtime, Composer, (s) => s.slot === "Unreadable");
+    expect([byTheField(), button("Try again")]).toEqual([[], undefined]);
+    world.ask.draftReadsFail = false;
+    await seen(false);
+    await seen(true);
+    await until(first.heir, runtime, Composer, (s) => s.slot === "Open" && s.editor.text);
+    expect(composerText()).toBe("Kept for later");
+    await first.close();
+
+    world.ask.draftReadsFail = true;
+    const second = await open(world, mounts);
+    runtime = assistant.runtime(second.heir);
+    await until(second.heir, runtime, Composer, (s) => s.slot === "Unreadable");
+    world.ask.draftReadsFail = false;
+    await waitOut(second.heir, 1500, () => composerText() === "Kept for later");
+    await second.close();
+
+    world.ask.draftReadsFail = true;
+    const third = await open(world, mounts);
+    runtime = assistant.runtime(third.heir);
+    await until(third.heir, runtime, Composer, (s) => s.slot === "Unreadable");
+    await waitOut(third.heir, 40000, () => inConversation("Try again") !== undefined);
+    expect([byTheField(), detent(third.heir)]).toEqual([[], "Sheet"]);
+    world.ask.draftReadsFail = false;
+    await drawn(() => (inConversation("Try again") as HTMLButtonElement).click());
+    await until(third.heir, runtime, Composer, (s) => s.slot === "Open" && s.editor.text);
+    expect([composerText(), inConversation("Try again")]).toEqual(["Kept for later", undefined]);
+  });
+
+  // spec/app/assistant/composer.md, "The slot's answer fills the empty editor with the saved draft, or reports it damaged or unreadable"; spec/app/assistant/composer.md, "A damaged slot is recovered on the owner's word"; spec/app/assistant/composer.md, "Story: Keep what I am writing"
+  it("A damaged slot gives back the text it still holds, and one with none waits in the conversation, raised to be seen, for the owner to keep a copy or discard it", async () => {
+    const world = { ...scene(), phone: true };
+    world.ask.drafts.set(newChat(world), '{"revision":"one","text":"Half a thought","sending":false}');
+    const first = await openAssistant(world);
+    await until(first.heir, first.runtime, Composer, (s) => s.slot === "Open" && s.editor.text && !s.unsettled);
+    expect([composerText(), kept(world), byTheField()]).toEqual(["Half a thought", { revision: 1, text: "Half a thought", sending: false }, []]);
+    await first.close();
+
+    world.ask.drafts.set(newChat(world), '{"revision":1,"sending":false,"text":"Call the va');
+    const cut = await openAssistant(world);
+    await until(cut.heir, cut.runtime, Composer, (s) => s.slot === "Open" && s.editor.text && !s.unsettled);
+    expect([composerText(), kept(world)]).toEqual(["Call the va", { revision: 1, text: "Call the va", sending: false }]);
+    await cut.close();
+
+    world.ask.drafts.set(newChat(world), '{"revision":1,"text":"Book the ta');
+    const second = await openAssistant(world);
+    await until(second.heir, second.runtime, Composer, (s) => s.slot === "Open" && s.unsettled);
+    expect([composerText(), kept(world), world.ask.said]).toEqual(["", { revision: 1, text: "Book the ta", sending: true }, []]);
+    await second.close();
+
+    world.ask.drafts.set(newChat(world), "not a draft");
+    const third = await open(world, mounts);
+    const runtime = assistant.runtime(third.heir);
+    await until(third.heir, runtime, Composer, (s) => s.slot === "Damaged");
+    await drawn(() => vi.waitFor(() => expect(inConversation("Discard")).toBeDefined()));
+    await until(third.heir, runtime, Shell, (s) => s.assistant !== "Bar");
+    expect([byTheField(), button("Recover"), inConversation("Keep a copy"), world.ask.drafts.get(newChat(world)), detent(third.heir)]).toEqual([[], undefined, undefined, "not a draft", "Sheet"]);
+    await drawn(() => third.heir.runtime.runPromise(Effect.flatMap(Shell, (machine) => machine.send({ type: "goBack" }))));
+    expect([detent(third.heir), inSight("Discard")]).toEqual(["Bar", false]);
+    await press("Open conversation");
+    await drawn(() => vi.waitFor(() => expect(inSight("Discard")).toBe(true)));
+    expect(detent(third.heir)).toBe("Sheet");
+    await drawn(() => (inConversation("Discard") as HTMLButtonElement).click());
+    await until(third.heir, runtime, Composer, (s) => s.slot === "Open");
+    expect([world.ask.drafts.has(newChat(world)), inConversation("Discard")]).toEqual([false, undefined]);
+  });
+
+  // spec/app/assistant/composer.md, "A damaged slot is recovered on the owner's word"
+  it("Keep a copy sets a damaged slot's bytes aside beside it before the slot is reset", async () => {
+    const world = { ...scene(), phone: false };
+    const probe = await openAssistant(world);
+    write("Where is the slot");
+    await until(probe.heir, probe.runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text);
+    const slot = Object.keys(localStorage).find((key) => key.startsWith("heir/assistant/slot-v2/") && localStorage.getItem(key)?.includes("Where is the slot"));
+    if (slot === undefined) throw new Error("no slot in the browser's store");
+    await probe.close();
+
+    localStorage.setItem(slot, "not a draft");
+    localStorage.setItem(`${slot}.unreadable`, "an older copy");
+    const { heir } = await open(world, mounts);
+    const runtime = assistant.runtime(heir);
+    await until(heir, runtime, Composer, (s) => s.slot === "Damaged");
+    await drawn(() => vi.waitFor(() => expect(inConversation("Keep a copy")).toBeDefined()));
+    await drawn(() => (inConversation("Keep a copy") as HTMLButtonElement).click());
+    await until(heir, runtime, Composer, (s) => s.slot === "Open");
+    expect([localStorage.getItem(slot), localStorage.getItem(`${slot}.unreadable`), localStorage.getItem(`${slot}.unreadable.2`), byTheField()]).toEqual([null, "an older copy", "not a draft", []]);
+  });
+
+  // spec/app/assistant/composer.md, "A conflict keeps the saved copy and the current text together, and saves them"
+  it("A copy saved elsewhere meanwhile is kept with my text in the field, and both are saved, even where one holds the other's words", async () => {
+    const world = { ...scene(), phone: true };
+    const { heir, runtime } = await savedMeanwhile(world, { text: "From the other window", sending: false });
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.draft.base === 6);
+    expect([composerText(), kept(world), byTheField(), button("Restore saved")]).toEqual(["From the other window\nMine too", { revision: 6, text: "From the other window\nMine too", sending: false }, [], undefined]);
+
+    world.ask.drafts.set(newChat(world), JSON.stringify({ revision: 9, text: "ok", sending: false }));
+    write("book it");
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.draft.base === 10);
+    expect([composerText(), kept(world).text]).toEqual(["ok\nbook it", "ok\nbook it"]);
+
+    world.ask.drafts.set(newChat(world), JSON.stringify({ revision: 12, text: "a".repeat(40000), sending: false }));
+    write("b".repeat(30000));
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.draft.base >= 13);
+    expect([composerText()?.length, kept(world).text?.length, machine(runtime).long, button("Send")?.hasAttribute("disabled") ?? true]).toEqual([70001, 70001, true, true]);
+  });
+
+  // spec/app/assistant/composer.md, "A write that lands clears any sending mark, and one that finds another revision stops until both texts are kept or the message it marks is checked"; spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"
+  it("A message another Heir marked as sending in the same slot is held for review, never put in my field, and settled once that Heir writes over its mark", async () => {
+    const world = { ...scene(), phone: true };
+    const { heir, runtime } = await savedMeanwhile(world, { text: "Book the table", sending: true });
+    await until(heir, runtime, Composer, (s) => s.unsettled);
+    expect([composerText(), kept(world), byTheField()]).toEqual(["Mine too", { revision: 5, text: "Book the table", sending: true }, []]);
+
+    world.ask.drafts.set(newChat(world), JSON.stringify({ revision: 6, text: "", sending: false }));
+    await waitOut(heir, 2000, () => !machine(runtime).unsettled && machine(runtime).draft.sync === "Kept");
+    expect([composerText(), kept(world), world.ask.said]).toEqual(["Mine too", { revision: 7, text: "Mine too", sending: false }, []]);
+  });
+
+  // spec/app/assistant/composer.md, "A write that lands clears any sending mark, and one that finds another revision stops until both texts are kept or the message it marks is checked"; spec/app/assistant/composer.md, "A message written before its conversation existed moves into the new one, then its old slot is cleared on the exact revision read"
+  it("A message sent from a new chat into a conversation whose slot another Heir marked as sending is held for review with that message, and neither is sent", async () => {
+    const world = { ...scene(), phone: true };
+    const mark = { revision: 5, text: "Book the table", sending: true };
+    world.ask.drafts.set(dinner(world), JSON.stringify(mark));
+    const { heir, runtime } = await openAssistant(world);
+    write("Hello");
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text);
+    await press("Send");
+    await until(heir, runtime, Composer, (s) => s.binding.conversation > 0 && s.draft.sync !== "Saving");
+    await later(heir, 500);
+    expect([machine(runtime).unsettled, composerText(), kept(world, dinner(world)), kept(world).text, world.ask.said])
+      .toEqual([true, "Hello", mark, "Hello", []]);
+
+    // spec/app/assistant/composer.md, "A send holds the message: the composer clears, and the slot is marked as sending before anything is asked": the Send that made the conversation is spent once its message comes under review, so putting it back sends nothing until the owner taps Send
+    await waitOut(heir, 40000, () => inConversation("Put back in the field") !== undefined);
+    await drawn(() => (inConversation("Put back in the field") as HTMLButtonElement).click());
+    await until(heir, runtime, Composer, (s) => !s.unsettled && s.draft.sync === "Kept" && s.editor.text);
+    await later(heir, 500);
+    const putBack = composerText();
+    expect([putBack?.endsWith("Hello"), world.ask.said]).toEqual([true, []]);
+    await press("Send");
+    await drawn(() => vi.waitFor(() => expect(world.ask.said).toEqual([putBack])));
+  });
+
+  // spec/app/assistant/composer.md, "A send holds the message: the composer clears, and the slot is marked as sending before anything is asked"; spec/app/assistant/composer.md, "Story: Send what I wrote"
+  it("A message of non-Latin text near the length limit is marked within what the phone's slot takes, and sent once", async () => {
+    const world = { ...scene(), phone: true };
+    const { heir, runtime } = await openAssistant(world);
+    const long = "書".repeat(60000);
+    write(long);
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text && !s.long);
+    await press("Send");
+    await drawn(() => vi.waitFor(() => expect(world.ask.said.map((said) => said === long)).toEqual([true])));
+    expect(composerText()).toBe("");
+  });
+
+  const holdSave = async (world: ReturnType<typeof scene>, heir: Parameters<typeof until>[0], runtime: ReturnType<typeof assistant.runtime>, text: string) => {
+    const saving = Promise.withResolvers<void>();
+    world.ask.beforeDraftExchange = () => saving.promise;
+    write(text);
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Saving" && s.editor.text);
+    return async () => {
+      delete world.ask.beforeDraftExchange;
+      await drawn(() => saving.resolve());
+    };
+  };
+
+  // spec/app/assistant/composer.md, "A send holds the message: the composer clears, and the slot is marked as sending before anything is asked"; spec/app/assistant/composer.md, "Story: Send what I wrote"
+  it("Enter pressed while what I typed is still being saved sends it once that save is answered, and only once", async () => {
+    const world = { ...scene(), phone: true };
+    const { heir, runtime } = await openAssistant(world);
+    const finishSave = await holdSave(world, heir, runtime, "Book a table");
+    expect(button("Send")?.disabled).toBe(false);
+    act(() => {
+      document.querySelector("textarea[aria-label='Message Arthur']")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await finishSave();
+    await drawn(() => vi.waitFor(() => expect(world.ask.said).toEqual(["Book a table"])));
+    expect(composerText()).toBe("");
+  });
+
+  // spec/app/assistant/composer.md, "A send holds the message: the composer clears, and the slot is marked as sending before anything is asked"; spec/app/assistant/composer.md, "Story: Send what I wrote"
+  it("Send pressed twice in a conversation while what I typed is still being saved sends it whole, and only once", async () => {
+    const world = { ...scene(), phone: true };
+    const opened = await openAssistant(world);
+    const { heir, runtime } = opened;
+    await sendTurn(opened, "First");
+    const finishSave = await holdSave(world, heir, runtime, "Book a table");
+    act(() => {
+      button("Send")?.click();
+      button("Send")?.click();
+    });
+    await finishSave();
+    await drawn(() => vi.waitFor(() => expect(lines()).toContain("You said: Book a table")));
+    await until(heir, runtime, Composer, (s) => s.away === "Free" && s.draft.sync === "Kept");
+    expect([world.ask.said, composerText()]).toEqual([["First", "Book a table"], ""]);
+    const finishBlocked = await holdSave(world, heir, runtime, "Hold on");
+    act(() => { button("Send")?.click(); });
+    const before = await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.get()));
+    await runtime.runPromise(Effect.flatMap(Conversation, (machine) => machine.send({ ...before.context, type: "look", sensitive: true })));
+    await until(heir, runtime, Conversation, (s) => s.context.sensitive);
+    await finishBlocked();
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept");
+    expect([world.ask.said, composerText()]).toEqual([["First", "Book a table"], "Hold on"]);
+  });
+
+  // spec/app/assistant/composer.md, "A send holds the message: the composer clears, and the slot is marked as sending before anything is asked"; spec/app/assistant/composer.md, "Story: Send what I wrote"
+  it("A new chat's message cannot be sent while another Heir's mark in its slot is under review, and once put back goes only on the owner's Send", async () => {
+    const world = { ...scene(), phone: true };
+    const { heir, runtime } = await savedMeanwhile(world, { text: "Book the table", sending: true });
+    await until(heir, runtime, Composer, (s) => s.unsettled);
+    await waitOut(heir, 40000, () => inConversation("Put back in the field") !== undefined);
+    expect([composerText(), button("Send")?.disabled ?? true, world.ask.said]).toEqual(["Mine too", true, []]);
+    await drawn(() => (inConversation("Put back in the field") as HTMLButtonElement).click());
+    await until(heir, runtime, Composer, (s) => !s.unsettled && s.draft.sync === "Kept" && s.editor.text);
+    await later(heir, 500);
+    expect([composerText(), world.ask.said]).toEqual(["Book the table\nMine too", []]);
+    await press("Send");
+    await drawn(() => vi.waitFor(() => expect(world.ask.said).toEqual(["Book the table\nMine too"])));
+  });
+
+  // spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"; spec/app/assistant/composer.md, "Story: Send what I wrote"
+  it("A restart after a long message reached the agent settles its older mark without sending again, and the next long message goes once", async () => {
+    const world = { ...scene(), phone: true };
+    const first = "書".repeat(50_000);
+    const next = "読".repeat(60_000);
+    world.ask.holdPosts = "unanswered";
+    await diesMidSend(world, first);
+    const slot = dinner(world);
+    const mark = kept(world, slot);
+    world.ask.drafts.set(slot, JSON.stringify({ ...mark, lastSentWire: "旧".repeat(30_000) }));
+
+    delete world.ask.holdPosts;
+    const { heir, runtime } = await reopened(world);
+    await until(heir, runtime, Composer, (s) => !s.unsettled && s.draft.sync === "Kept");
+    expect([composerText(), kept(world, slot).sending, byTheField(), card(), detent(heir), world.ask.said.map((said) => said === first)])
+      .toEqual(["", false, [], [], "Bar", [true]]);
+
+    await sheet(heir);
+    write(next);
+    await until(heir, runtime, Composer, (s) => s.draft.sync === "Kept" && s.editor.text && !s.long);
+    await press("Send");
+    const messages = [first, next];
+    await drawn(() => vi.waitFor(() => expect(world.ask.said.map((said, index) => said === messages[index])).toEqual([true, true])));
+  });
+
+  // spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"; spec/app/assistant/composer.md, "Story: Send what I wrote"
+  it("A restart without the send key in history holds the message until the owner puts it back in the field", async () => {
+    const world = { ...scene(), phone: true };
+    world.ask.holdPosts = "unheard";
+    await diesMidSend(world, "Book the table");
+    expect(world.ask.said).toEqual([]);
+
+    delete world.ask.holdPosts;
+    const { heir, runtime } = await reopened(world);
+    await waitOut(heir, 40000, () => inConversation("Put back in the field") !== undefined);
+    expect([composerText(), kept(world, dinner(world)).sending, card(), world.ask.said]).toEqual(["", true, ["This may already have been sent"], []]);
+
+    await drawn(() => (inConversation("Put back in the field") as HTMLButtonElement).click());
+    await until(heir, runtime, Composer, (s) => !s.unsettled && s.draft.sync === "Kept");
+    expect([composerText(), kept(world, dinner(world)).sending, card()]).toEqual(["Book the table", false, []]);
+    await press("Send");
+    await drawn(() => vi.waitFor(() => expect(world.ask.said).toEqual(["Book the table"])));
+  });
+
+  // spec/app/assistant/composer.md, "A message that may already have been sent is checked by itself, and what the read found settles it"; spec/app/assistant/composer.md, "Story: Send what I wrote"
+  it("A message whose arrival cannot be told waits in the conversation, raised to be seen, for the owner to say it was sent or to put it back, never sent again by itself", async () => {
+    const world = { ...scene(), phone: true };
+    world.ask.holdPosts = "unanswered";
+    await diesMidSend(world, "Book the table");
+
+    delete world.ask.holdPosts;
+    world.ask.pagesDown = true;
+    const first = await reopened(world);
+    await until(first.heir, first.runtime, Composer, (s) => s.unsettled);
+    await until(first.heir, first.runtime, Conversation, (s) => s.recheck.ticket > 0 && s.recheck.status !== "Loading");
+    expect([inConversation("It was sent"), composerText(), byTheField(), button("Check for reply"), world.ask.said]).toEqual([undefined, "", [], undefined, ["Book the table"]]);
+    await waitOut(first.heir, 40000, () => inConversation("It was sent") !== undefined);
+    expect([card(), composerText(), byTheField(), button("Send"), button("Check for reply"), detent(first.heir), world.ask.said])
+      .toEqual([["This may already have been sent"], "", [], undefined, undefined, "Sheet", ["Book the table"]]);
+
+    write("for four");
+    await drawn(() => (inConversation("It was sent") as HTMLButtonElement).click());
+    await until(first.heir, first.runtime, Composer, (s) => !s.unsettled && s.draft.sync === "Kept" && s.editor.text);
+    expect([composerText(), kept(world, dinner(world)).text, kept(world, dinner(world)).sending, card(), world.ask.said]).toEqual(["for four", "for four", false, [], ["Book the table"]]);
+    await first.close();
+
+    world.ask.drafts.set(dinner(world), JSON.stringify({ revision: 9, text: "Book the table", sending: true }));
+    const second = await reopened(world);
+    await until(second.heir, second.runtime, Composer, (s) => s.unsettled);
+    await waitOut(second.heir, 40000, () => inConversation("Put back in the field") !== undefined);
+    write("for four");
+    await drawn(() => (inConversation("Put back in the field") as HTMLButtonElement).click());
+    await until(second.heir, second.runtime, Composer, (s) => !s.unsettled && s.draft.sync === "Kept" && s.editor.text);
+    const { text, sending } = kept(world, dinner(world));
+    expect([composerText(), { text, sending }, card(), world.ask.said]).toEqual(["Book the table\nfor four", { text: "Book the table\nfor four", sending: false }, [], ["Book the table"]]);
+  });
+
+  // spec/app/assistant/chats.md, "Read aloud hands a message of Heir's in the conversation showing to the voice area"
+  it("offers Read aloud consistently on first, middle, and latest assistant messages across chats while keeping fork on non-iOS", async () => {
+    const world = { ...scene(), phone: true };
+    const opened = await openAssistant(world);
+    for (const prompt of firstChatPrompts) await sendTurn(opened, prompt);
+
+    for (const ownerText of firstChatPrompts) {
+      const actions = messageActionLabels(ownerText);
+      expect(actions).toContain("More message actions");
+      expect(actions).not.toContain("Read aloud");
+    }
+    for (const replyText of ["You said: First prompt", "You said: Second prompt", "You said: Third prompt"]) {
+      await drawn(() => vi.waitFor(() => expect(messageActionLabels(replyText)).toContain("Read aloud")));
+      expect(messageActionLabels(replyText)).toContain("More message actions");
+    }
+
+    await acrossChats(opened, ["Fresh chat first", "Fresh chat second"], async () => {
+      for (const replyText of ["You said: Fresh chat first", "You said: Fresh chat second"]) {
+        await drawn(() => vi.waitFor(() => expect(messageActionLabels(replyText)).toContain("Read aloud")));
+      }
+    }, "Fourth prompt back in chat one");
+
+    const allReplies = [
+      "You said: First prompt",
+      "You said: Second prompt",
+      "You said: Third prompt",
+      "You said: Fourth prompt back in chat one",
+    ];
+    for (const replyText of allReplies) {
+      await drawn(() => vi.waitFor(() => expect(messageActionLabels(replyText)).toContain("Read aloud")));
+    }
+
+    expect(await readAloudInTurn(opened, world, readAcrossChats)).toEqual(spokenAcrossChats);
+  });
+
+  // spec/app/assistant/chats.md, "Read aloud hands a message of Heir's in the conversation showing to the voice area"
+  it("hides New chat from here on iOS while keeping Read aloud on assistant messages", async () => {
+    const cap = (globalThis as { Capacitor?: { __heirIOS?: boolean } }).Capacitor;
+    const prevHeirIos = cap?.__heirIOS;
+    if (cap) cap.__heirIOS = true;
+    else (globalThis as { Capacitor?: { __heirIOS?: boolean } }).Capacitor = { __heirIOS: true };
+    try {
+      const world = { ...scene(), phone: true };
+      const opened = await openAssistant(world);
+      await sendTurn(opened, "Hello iPhone");
+
+      expect(messageActionLabels("Hello iPhone")).not.toContain("More message actions");
+      expect(messageActionLabels("Hello iPhone")).not.toContain("New chat from here");
+      await drawn(() => vi.waitFor(() => expect(messageActionLabels("You said: Hello iPhone")).toContain("Read aloud")));
+      expect(messageActionLabels("You said: Hello iPhone")).not.toContain("More message actions");
+      expect(messageActionLabels("You said: Hello iPhone")).not.toContain("New chat from here");
+    } finally {
+      if (cap) {
+        if (prevHeirIos === undefined) delete cap.__heirIOS;
+        else cap.__heirIOS = prevHeirIos;
+      } else {
+        delete (globalThis as { Capacitor?: { __heirIOS?: boolean } }).Capacitor;
+      }
+    }
+  });
+
+  // spec/app/assistant/reply.md, "A failed reply offers the fix the agent named, and a limit reached shows its live wait, never sending the message again"
+  it("settles a provider_issue reply without Check for reply or stuck draft and restores the prompt on Try again", async () => {
+    const world = { ...scene(), phone: true };
+    const opened = await openAssistant(world);
+    const { heir, runtime } = opened;
+    world.ask.refusal = { failureKind: "provider_issue", planAction: "retry" };
+
+    write("Alex Rivera");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.turn === 1 && s.status === "Interrupted");
+    await until(heir, runtime, Composer, (s) => s.away === "Free");
+
+    const conv = await runtime.runPromise(Effect.flatMap(Conversation, (m) => m.get()));
+    const logText = document.querySelector("section[aria-label='Ask Arthur'] [role=log]")?.textContent ?? "";
+    expect([
+      conv.turn.send.outcome,
+      conv.turn.reply,
+      composerText(),
+      logText.includes("Provider error"),
+      Boolean(button("Try again")),
+      button("Check for reply"),
+      document.querySelector('[aria-label="May not have arrived"]'),
+    ]).toEqual(["Confirmed", "Complete", "", true, true, undefined, null]);
+
+    await press("Try again");
+    await until(heir, runtime, Composer, (s) => s.editor.text);
+    expect(composerText()).toBe("Alex Rivera");
+
+    world.ask.refusal = undefined;
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.send.id === 2 && s.turn.reply === "Complete");
+    const failureRow = () => document.querySelector("section[aria-label='Ask Arthur'] [role=log] [data-heir-message-id='failure']");
+    expect([composerText(), lines().at(-1), button("Try again"), button("Check for reply"), failureRow()]).toEqual(["", "You said: Alex Rivera", undefined, undefined, null]);
+
+    // spec/app/assistant/reply.md, "A failed reply offers the fix the agent named, and a limit reached shows its live wait, never sending the message again": the live notice goes when a different message is sent and answered.
+    world.ask.refusal = { failureKind: "provider_issue", planAction: "retry" };
+    write("Alex Rivera again");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.turn === 3 && s.status === "Interrupted");
+    await drawn(() => vi.waitFor(() => expect([failureRow() !== null, Boolean(button("Try again"))]).toEqual([true, true])));
+    world.ask.refusal = undefined;
+    await sendTurn(opened, "What is on today?");
+    expect([button("Try again"), button("Check for reply"), failureRow()]).toEqual([undefined, undefined, null]);
+
+    // spec/app/assistant/index.md, "Whether a message arrived can stay unknown"; spec/app/assistant/index.md, "The owner can check for a reply to a message whose turn has ended": a message whose stream drops and whose resend cannot be told leaves Check for reply, and the next answered message takes it away.
+    world.ask.nextLost = true;
+    write("Book the table");
+    await press("Send");
+    await until(heir, runtime, Conversation, (s) => s.turn.send.id === 5 && s.turn.send.outcome === "Unknown");
+    await drawn(() => vi.waitFor(() => expect(button("Check for reply")).toBeDefined()));
+    await sendTurn(opened, "Anything else today?");
+    expect([button("Try again"), button("Check for reply"), failureRow()]).toEqual([undefined, undefined, null]);
+  });
+
+  // spec/app/assistant/cards.md, "A pending phone-step review card stays anchored to the turn that offered it"; spec/app/assistant/cards.md, "At most one pending open-page review waits in a conversation, and asking for the same page again keeps its card"
+  it("keeps open-page review cards anchored to their offering turn across later typed turns, deduplicates near-duplicate re-asks with tap-Open guidance, replaces on a different page, and opens a preserved card on tap", async () => {
+    expect([
+      sameBrowserPage("https://chase.com", "https://www.chase.com/"),
+      sameBrowserPage("https://example.com/guide#install", "https://example.com/guide#config"),
+      sameBrowserPage("https://example.com/guide/", "https://example.com/guide"),
+    ]).toEqual([true, false, false]);
+
+    const world = { ...scene(), phone: true, image: true };
+    const review = textReview(world.notes.owner, "chase-1", { type: "browser_navigate", url: "https://chase.com" });
+    alsoPending(review, "chase-2", { type: "browser_navigate", url: "https://www.chase.com/" });
+    alsoPending(review, "example-3", { type: "browser_navigate", url: "https://example.com/" });
+    world.telephony.textReview = review;
+    const propose = (proposalId: string) => () => [{
+      action: "PROPOSE_DEVICE_ACTION",
+      data: { proposalId, state: "pending", executed: false, approvalRequired: true, awaitingUserInput: true },
+    }];
+
+    const opened = await openAssistant(world);
+    await sheet(opened.heir);
+
+    world.ask.nextReplyChunks = ["You said: Open chase.com"];
+    world.ask.nextActions = propose("chase-1");
+    await sendTurn(opened, "Open chase.com");
+
+    const openButtons = () => [...document.querySelectorAll("section[aria-label='Ask Arthur'] [role=log] button")].filter((one) => one.textContent === "Open");
+    const rowOrder = () => [...document.querySelectorAll("section[aria-label='Ask Arthur'] [role=log] [data-heir-message-id]")].map((row) => row.getAttribute("data-heir-message-id") ?? "");
+    const logText = () => document.querySelector("section[aria-label='Ask Arthur'] [role=log]")?.textContent ?? "";
+    await drawn(() => vi.waitFor(() => expect(openButtons()).toHaveLength(1)));
+    expect(logText()).toContain("chase.com");
+
+    const firstTurnEnd = rowOrder().indexOf("media chase-1");
+    expect(firstTurnEnd).toBeGreaterThan(-1);
+
+    world.ask.nextReplyChunks = ["You said: Go ahead and open it"];
+    world.ask.nextActions = propose("chase-2");
+    await sendTurn(opened, "Go ahead and open it");
+
+    await drawn(() => vi.waitFor(() => expect(logText()).toContain("Tap Open to open this page.")));
+    expect(openButtons()).toHaveLength(1);
+    const afterReask = rowOrder();
+    expect(afterReask.indexOf("media chase-1")).toBe(firstTurnEnd);
+    expect(afterReask.indexOf("media chase-1")).toBeLessThan(afterReask.length - 2);
+
+    await sendTurn(opened, "Is that link safe?");
+    expect(rowOrder().indexOf("media chase-1")).toBe(firstTurnEnd);
+    expect(openButtons()).toHaveLength(1);
+
+    await press("Open");
+    await vi.waitFor(() => expect(review.decisions).toEqual(["chase-1"]));
+    // spec/app/assistant/index.md, "A screen that changed takes a new revision and stops the turn in flight, unless the turn's own request brought it forward; an unchanged one is ignored": the approved page comes forward before the owner writes again.
+    await until(opened.heir, opened.runtime, Conversation, (s) => s.context.showing.tag === "App" && s.context.showing.view === "Browser");
+    await drawn(() => vi.waitFor(() => expect(openButtons()).toHaveLength(0)));
+
+    world.ask.nextReplyChunks = ["You said: Open chase.com again"];
+    world.ask.nextActions = propose("chase-2");
+    await sendTurn(opened, "Open chase.com again");
+    await drawn(() => vi.waitFor(() => expect(rowOrder()).toContain("media chase-2")));
+
+    world.ask.nextReplyChunks = ["You said: Open example.com instead"];
+    world.ask.nextActions = propose("example-3");
+    await sendTurn(opened, "Open example.com instead");
+
+    await drawn(() => vi.waitFor(() => expect(logText()).toContain("example.com")));
+    expect(openButtons()).toHaveLength(1);
+    expect(rowOrder()).not.toContain("media chase-2");
+    expect(rowOrder()).toContain("media example-3");
+  });
+
+  // spec/app/assistant/cards.md, "A phone step's review is live only on the screen its reply was asked from, and once that screen changes an undecided one says it was withdrawn"; spec/app/assistant/cards.md, "A pending phone-step review card stays anchored to the turn that offered it"
+  it("keeps a folder review offered on Home under its reply, withdrawn and saying why, once a newer message is sent and once Notes opens", async () => {
+    const world = { ...scene(), phone: true, image: true };
+    const review = textReview(world.notes.owner, "page-0", { type: "browser_navigate", url: "https://example.com/" });
+    alsoPending(review, "folder-1", { type: "notes_folder_create", name: "main notes folder" });
+    world.telephony.textReview = review;
+    const opened = await openAssistant(world, true, false, [...mounts, ...only("view:Notes")]);
+    const { heir } = opened;
+    await sheet(heir);
+    const logText = () => document.querySelector("section[aria-label='Ask Arthur'] [role=log]")?.textContent ?? "";
+    const rowOrder = () => [...document.querySelectorAll("section[aria-label='Ask Arthur'] [role=log] [data-heir-message-id]")].map((row) => row.getAttribute("data-heir-message-id") ?? "");
+
+    world.ask.nextReplyChunks = ['Review the new folder "main notes folder" on your phone.'];
+    world.ask.nextActions = () => [{ action: "PROPOSE_DEVICE_ACTION", data: { proposalId: "folder-1", state: "pending", executed: false, approvalRequired: true, awaitingUserInput: true } }];
+    write("Create a new notes folder named main notes folder");
+    await press("Send");
+    await until(heir, opened.runtime, Conversation, (s) => s.turn.send.id === 1 && s.turn.reply === "Complete");
+    await drawn(() => vi.waitFor(() => expect(button("Approve")?.disabled).toBe(false)));
+
+    await sendTurn(opened, "Is that the only folder?");
+    await drawn(() => vi.waitFor(() => expect(logText()).toContain("main notes folder. Withdrawn because a newer message was sent. Ask again to review it.")));
+    const order = rowOrder();
+    expect([button("Approve"), review.decisions, order.indexOf("media folder-1") < order.length - 2]).toEqual([undefined, [], true]);
+
+    world.ask.nextReplyChunks = ["Opening Notes."];
+    world.ask.nextActions = (metadata) => [prepared(String((metadata as { viewClientId?: unknown }).viewClientId), "notes", false)];
+    write("Open notes");
+    await press("Send");
+    await until(heir, heir.runtime, Shell, (s) => showing(s, "Notes"));
+    if (detent(heir) !== "Sheet") await sheet(heir);
+    await drawn(() => vi.waitFor(() => expect(logText()).toContain("main notes folder. Withdrawn because the screen changed. Ask again from this screen.")));
+    expect([button("Approve"), review.decisions, rowOrder().filter((id) => id === "media folder-1")]).toEqual([undefined, [], ["media folder-1"]]);
+  });
+
+  // spec/app/assistant/context.md, "An open Account panel reports its fixed section and tab name, and never while signing in"; spec/app/settings/index.md, "A notice or Ask Heir may open a section directly, at its top, and Back from it goes to its parent"; spec/app/assistant/chats.md, "The list of conversations is read whenever it is shown"
+  it("reports Account section and active tab over non-Top Settings pages, marks Account sign-in sensitive, closes Account when VIEWS opens a Settings section, and lists the conversations when VIEWS opens the chats", async () => {
+    const world = { ...scene(), phone: true, signedIn: false };
+    world.ask.metadata = [];
+    const { heir, close } = await open(world, [...mounts, ...only("settings/account")]);
+    const runtime = assistant.runtime(heir);
+    await until(heir, runtime, Conversation, (s) => s.ready && s.observing);
+
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Shell, (s) => s.send({ type: "openView", view: "Settings" }))));
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Pages.Machine, (p) => p.send({ type: "openSection", page: "General" }))));
+    await until(heir, heir.runtime, Pages.Machine, (s) => s.page === "General");
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Layers, (l) => l.send({ type: "openLayer", id: "account", kind: "SheetLayer", covers: true }))));
+    await drawn(() => vi.waitFor(() => expect(document.querySelector("[role=tab][data-tab='google']")).not.toBeNull()));
+    await until(heir, runtime, Conversation, (s) => s.context.showing.tag === "App" && s.context.showing.view === "Settings" && s.context.selected && !s.context.sensitive);
+
+    await sheet(heir);
+    await sendTurn({ heir, runtime, close }, "Where am I in Settings?");
+    const onOverview = world.ask.metadata.at(-1) as { observation?: { view?: string; sensitive?: boolean; selectedObject?: { kind?: string; id?: string } }; voiceUi?: { uiViews?: string[] } };
+    expect(onOverview.observation).toMatchObject({ view: "settings", sensitive: false, selectedObject: { kind: "settings", id: "settings-account-overview" } });
+    expect(onOverview.voiceUi?.uiViews).toEqual(expect.arrayContaining(["settings", "general", "display", "sound", "notifications", "battery", "privacy", "permissions"]));
+
+    const pickAccountTab = async (name: "overview" | "google") => {
+      const tab = document.querySelector<HTMLElement>(`[role=tab][data-tab='${name}']`);
+      if (!tab) throw new Error(`missing tab ${name}`);
+      await drawn(() => {
+        tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+        tab.click();
+      });
+      await drawn(() => vi.waitFor(() => expect(tab.getAttribute("aria-selected")).toBe("true")));
+    };
+
+    await pickAccountTab("google");
+    await sendTurn({ heir, runtime, close }, "Which Account tab is open?");
+    const onGoogle = world.ask.metadata.at(-1) as { observation?: { selectedObject?: { kind?: string; id?: string } } };
+    expect(onGoogle.observation?.selectedObject).toEqual({ kind: "settings", id: "settings-account-google" });
+
+    world.ask.nextReplyChunks = ["You said: Open display settings"];
+    world.ask.nextActions = (metadata) => [prepared(String((metadata as { viewClientId?: unknown }).viewClientId), "display", false)];
+    await sendTurn({ heir, runtime, close }, "Open display settings");
+    await until(heir, heir.runtime, Pages.Machine, (s) => s.page === "Display");
+    expect(layerListed(await heir.runtime.runPromise(Effect.flatMap(Layers, (l) => l.get())), "account")).toBe(false);
+
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Layers, (l) => l.send({ type: "openLayer", id: "account", kind: "SheetLayer", covers: true }))));
+    await drawn(() => vi.waitFor(() => expect(document.querySelector("[role=tab][data-tab='overview']")).not.toBeNull()));
+    await pickAccountTab("overview");
+    await drawn(() => vi.waitFor(() => expect(button("Sign in")?.disabled).toBe(false)));
+    await press("Sign in");
+    await expect.poll(
+      async () => {
+        const s = await runtime.runPromise(Effect.flatMap(Conversation, (m) => m.get()));
+        return { sensitive: s.context.sensitive, selected: s.context.selected };
+      },
+      { timeout: 5000 },
+    ).toEqual({ sensitive: true, selected: false });
+
+    await drawn(() => heir.runtime.runPromise(Effect.flatMap(Layers, (l) => l.send({ type: "closeLayer", id: "account" }))));
+    await expect.poll(
+      async () => {
+        const s = await runtime.runPromise(Effect.flatMap(Conversation, (m) => m.get()));
+        return { sensitive: s.context.sensitive, selected: s.context.selected, section: s.context.section };
+      },
+      { timeout: 5000 },
+    ).toEqual({ sensitive: false, selected: true, section: "Display" });
+
+    await sheet(heir);
+    world.ask.nextReplyChunks = ["You said: Show my previous chats"];
+    world.ask.nextActions = (metadata) => [prepared(String((metadata as { viewClientId?: unknown }).viewClientId), "chats", false)];
+    await sendTurn({ heir, runtime, close }, "Show my previous chats");
+    await until(heir, heir.runtime, Pages.Machine, (s) => s.page === "Activity");
+    await drawn(() => vi.waitFor(() => expect(document.querySelector("[aria-label^='Restore conversation: ']")).not.toBeNull()));
+  });
+
+  // spec/app/assistant/reply.md, "A failed reply offers the fix the agent named, and a limit reached shows its live wait, never sending the message again"; spec/app/account/provider.md, "Story: See where my requests go"
+  it("classifies local model readiness only when local mode is blocked by an active model download or install", () => {
+    const baseCatalog = (overrides: {
+      mode?: "local" | "cloud" | "own-key";
+      activeModelId?: string;
+      loaded?: boolean;
+      nativeAvailable?: boolean;
+      metered?: boolean;
+      downloadingModelId?: string;
+      downloadProgress?: number;
+      modelPhase?: LocalLlmCatalogSnapshot["models"][number]["installPhase"];
+      modelDownloaded?: boolean;
+      modelProgress?: number;
+      embeddingDownloading?: boolean;
+    }): LocalLlmCatalogSnapshot => {
+      const activeId = overrides.activeModelId ?? "gemma-4-e2b-it-q4";
+      return {
+        status: {
+          mode: overrides.mode ?? "local",
+          activeModelId: activeId,
+          loaded: overrides.loaded ?? false,
+          nativeAvailable: overrides.nativeAvailable ?? true,
+          totalRamMb: 8192,
+          freeDiskMb: 12000,
+          metered: overrides.metered ?? false,
+          ...(overrides.downloadingModelId !== undefined ? { downloadingModelId: overrides.downloadingModelId } : {}),
+          ...(overrides.downloadProgress !== undefined ? { downloadProgress: overrides.downloadProgress } : {}),
+        },
+        models: PINNED_LOCAL_MODELS.map((model) => {
+          if (model.id === activeId) {
+            return {
+              ...model,
+              downloaded: overrides.modelDownloaded ?? false,
+              installPhase: overrides.modelPhase ?? "absent",
+              ...(overrides.modelProgress !== undefined ? { downloadProgress: overrides.modelProgress } : {}),
+            };
+          }
+          if (overrides.embeddingDownloading && model.role === "embedding") {
+            return { ...model, downloaded: false, installPhase: "downloading", downloadProgress: 40 };
+          }
+          return model;
+        }),
+      };
+    };
+
+    expect(localModelReadinessOf(baseCatalog({ mode: "cloud", modelPhase: "downloading", modelProgress: 25 }))).toEqual({ kind: "ready" });
+    expect(localModelReadinessOf(baseCatalog({ nativeAvailable: false, modelPhase: "absent" }))).toEqual({ kind: "ready" });
+
+    const downloading = localModelReadinessOf(baseCatalog({ modelPhase: "downloading", modelProgress: 37.6 }));
+    expect(localModelReadinessCopy(downloading)).toEqual({
+      title: "Downloading Gemma 4 E2B (38%)",
+      detail: "Local replies work once the download finishes",
+    });
+
+    const verifying = localModelReadinessOf(baseCatalog({ modelPhase: "verifying" }));
+    expect(localModelReadinessCopy(verifying)).toEqual({
+      title: "Verifying Gemma 4 E2B",
+      detail: "Almost ready for on-device replies",
+    });
+
+    const watchedInstalled = localModelReadinessOf(
+      baseCatalog({ modelPhase: "installed", modelDownloaded: true, loaded: true }),
+      "gemma-4-e2b-it-q4",
+    );
+    expect(localModelReadinessCopy(watchedInstalled)).toEqual({
+      title: "Gemma 4 E2B is ready",
+      detail: "Tap Try again to resend your message",
+    });
+
+    expect(localModelReadinessOf(baseCatalog({ modelPhase: "installed", modelDownloaded: true, embeddingDownloading: true }))).toEqual({
+      kind: "ready",
+    });
+
+    const meteredMissing = localModelReadinessOf(baseCatalog({ metered: true, modelPhase: "absent" }));
+    expect(localModelReadinessCopy(meteredMissing)).toEqual({
+      title: "Gemma 4 E2B not downloaded yet",
+      detail: "Connect to Wi-Fi or download it in Settings",
+    });
+
+    const unmeteredMissing = localModelReadinessOf(baseCatalog({ metered: false, modelPhase: "cancelled" }));
+    expect(localModelReadinessCopy(unmeteredMissing)).toEqual({
+      title: "Gemma 4 E2B not downloaded yet",
+      detail: "Download it in Settings to reply on this phone",
+    });
+
+    const failed = localModelReadinessOf(baseCatalog({ modelPhase: "failed" }));
+    expect(localModelReadinessCopy(failed)).toEqual({
+      title: "Gemma 4 E2B download failed",
+      detail: "Retry the download in Settings to reply on this phone",
+    });
+  });
+
+  // spec/app/assistant/reply.md, "A failed reply offers the fix the agent named, and a limit reached shows its live wait, never sending the message again"; spec/app/account/provider.md, "Story: See where my requests go"
+  it("shows live local model download progress instead of Provider error, updates to ready on completion, and cleans up listeners", async () => {
+    let emitProgress: ((event: string, data: unknown) => void) | undefined;
+    let phase: "downloading" | "verifying" | "installed" | "absent" = "downloading";
+    let percent = 24;
+    let metered = false;
+
+    const fakeLocalLlm: Faked = (emit) => {
+      emitProgress = emit;
+      const snapshot = () => ({
+        mode: "local",
+        activeModelId: "gemma-4-e2b-it-q4",
+        loaded: phase === "installed",
+        engineAvailable: true,
+        deviceRamMb: 8192,
+        freeDiskMb: 12000,
+        metered,
+        models: [
+          {
+            id: "gemma-4-e2b-it-q4",
+            displayName: "Gemma 4 E2B IT (Q4_0)",
+            installed: phase === "installed",
+            active: phase === "installed",
+            installPhase: phase,
+            percent,
+          },
+        ],
+      });
+      return {
+        status: () => Promise.resolve(snapshot()),
+        catalog: () => Promise.resolve({ models: snapshot().models }),
+      };
+    };
+
+    const world = { ...scene(), phone: true };
+    const { heir } = await openOver(fakeWorld(world, { nativePlugins: { HeirLocalLlm: fakeLocalLlm } }), mounts, world);
+    const runtime = assistant.runtime(heir);
+    await until(heir, runtime, Composer, (s) => s.slot === "Open");
+    await until(heir, runtime, Conversation, (s) => s.ready);
+    await drawn(() => vi.waitFor(() => expect(document.querySelector("textarea[aria-label='Message Arthur']")).not.toBeNull()));
+
+    const logText = () => document.querySelector("section[aria-label='Ask Arthur'] [role=log]")?.textContent ?? "";
+    const pushProgress = async (nextPhase: "downloading" | "verifying" | "installed", nextPercent: number) => {
+      phase = nextPhase;
+      percent = nextPercent;
+      const totalBytes = 2_841_481_184;
+      await drawn(() => {
+        emitProgress?.("downloadProgress", {
+          modelId: "gemma-4-e2b-it-q4",
+          downloadedBytes: Math.round((totalBytes * nextPercent) / 100),
+          totalBytes,
+          percent: nextPercent,
+          phase: nextPhase,
+        });
+      });
+    };
+
+    world.ask.refusal = { failureKind: "provider_issue", planAction: "retry" };
+    write("Summarize my notes");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.turn === 1 && s.status === "Interrupted");
+
+    await drawn(() => vi.waitFor(() => {
+      const text = logText();
+      expect(text).toContain("Downloading Gemma 4 E2B (24%)");
+      expect(text).toContain("Local replies work once the download finishes");
+      expect(text).not.toContain("Provider error");
+    }));
+    expect([Boolean(button("Try again")), listenerCount("HeirLocalLlm", "downloadProgress")]).toEqual([true, 1]);
+
+    await pushProgress("downloading", 68);
+    await drawn(() => vi.waitFor(() => expect(logText()).toContain("Downloading Gemma 4 E2B (68%)")));
+
+    await pushProgress("verifying", 100);
+    await drawn(() => vi.waitFor(() => expect(logText()).toContain("Verifying Gemma 4 E2B")));
+
+    await pushProgress("installed", 100);
+    await drawn(() => vi.waitFor(() => {
+      const text = logText();
+      expect(text).toContain("Gemma 4 E2B is ready");
+      expect(text).toContain("Tap Try again to resend your message");
+    }));
+
+    const sentBeforeRetry = world.ask.said.length;
+    world.ask.refusal = undefined;
+    await press("Try again");
+    await drawn(() => vi.waitFor(() => expect(composerText()).toBe("Summarize my notes")));
+    expect(world.ask.said.length).toBe(sentBeforeRetry);
+
+    await press("Send");
+    await drawn(() => vi.waitFor(() => expect(lines().at(-1)).toBe("You said: Summarize my notes")));
+    expect([composerText(), listenerCount("HeirLocalLlm", "downloadProgress")]).toEqual(["", 0]);
+
+    phase = "absent";
+    percent = 0;
+    metered = true;
+    world.ask.refusal = { failureKind: "provider_issue", planAction: "retry" };
+    write("Check offline summary");
+    await press("Send");
+    await until(heir, runtime, Reply, (s) => s.turn === 3 && s.status === "Interrupted");
+    await drawn(() => vi.waitFor(() => {
+      const text = logText();
+      expect(text).toContain("Gemma 4 E2B not downloaded yet");
+      expect(text).toContain("Connect to Wi-Fi or download it in Settings");
+      expect(text).not.toContain("Provider error");
+    }));
+  });
+});

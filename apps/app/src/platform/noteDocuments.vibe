@@ -1,0 +1,60 @@
+// spec/app/notes/transfer.md, "Story: Import and export a text file"
+import { registered } from "./device.vibe"
+import { saveBrowserCopy } from "./inboxAttachments.vibe"
+
+module checked {
+  import { plugin as capacitorPlugin } from "./capacitor.ts"
+
+  export interface Android {
+    pick(input: { readonly importing: boolean; readonly title: string }): Promise<unknown>
+    write(input: { readonly handle: string; readonly text: string }): Promise<unknown>
+  }
+
+  /** @throws {never} */
+  export function client(): Android {
+    return capacitorPlugin<Android>("HeirNoteDocuments")
+  }
+}
+import { type Android, client } from checked
+
+module browser {
+  /** @throws {never} */
+  export function textBlob(text: string): Blob {
+    return new Blob([text], { type: "text/plain;charset=utf-8" })
+  }
+}
+import { textBlob } from browser
+
+/** Ask the browser to save the exact text. It does not report the disk outcome. */
+export effect function downloadText(name: string, text: string): boolean!! {
+  return try saveBrowserCopy(name, textBlob(text))
+}
+
+const Result = Schema.Struct({
+  status: Schema.Literals(["picked", "cancelled", "unavailable", "unreadable", "exported", "unverified", "failed"]),
+  text: Schema.optionalKey(Schema.String),
+  handle: Schema.optionalKey(Schema.NonEmptyString),
+})
+export type DocumentResult = typeof Result.Type
+
+export service NoteDocuments {
+  readonly available: boolean
+  pick(importing: boolean, title: string): DocumentResult!!
+  write(handle: string, text: string): DocumentResult!!
+}
+
+const unavailable: DocumentResult = { status: "unavailable" }
+const unverified: DocumentResult = { status: "unverified" }
+
+export const noteDocuments = Layer.sync(NoteDocuments, () => {
+  const api = registered("HeirNoteDocuments") ? client() : undefined
+  const answered = (call: (api: Android) => Promise<unknown>, onFailure: DocumentResult) => api === undefined ? succeed(unavailable) : Effect.catch(
+    flatMap(tryPromise(() => call(api)), Schema.decodeUnknownEffect(Result)),
+    () => succeed(onFailure),
+  )
+  return {
+    available: api !== undefined,
+    pick: (importing: boolean, title: string) => answered((native) => native.pick({ importing, title }), unavailable),
+    write: (handle: string, text: string) => answered((native) => native.write({ handle, text }), unverified),
+  }
+})

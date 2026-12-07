@@ -1,0 +1,18 @@
+name: Release suite APKs
+
+# TODO: HEIR has no infrastructure of its own for this job yet. The workflow is inert
+# so it cannot target HEIR's GCP projects, Cloudflare account, or release hosts.
+# Rebuild it against HEIR's own accounts before enabling any trigger besides workflow_dispatch.
+on:
+  workflow_dispatch:
+
+
+permissions:
+  contents: read
+
+jobs:
+  inert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inert until HEIR infrastructure exists
+        run: echo "inert: HEIR infrastructure is not configured"

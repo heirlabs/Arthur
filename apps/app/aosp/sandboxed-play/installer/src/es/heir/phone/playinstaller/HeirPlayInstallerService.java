@@ -1,0 +1,490 @@
+package es.heir.phone.playinstaller;
+
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
+import android.os.Binder;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
+import android.os.RemoteException;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Privileged installer service that stages user-requested Sandboxed Google Play
+ * packages strictly in GSF -> GMS -> Play Store order as unprivileged /data/app
+ * user applications via PackageInstaller.Session after cryptographic verification.
+ */
+public final class HeirPlayInstallerService extends Service {
+    /** Broadcast action delivered back to this package upon PackageInstaller commit. */
+    public static final String ACTION_INSTALL_COMMIT_RESULT =
+            "es.heir.phone.playinstaller.ACTION_INSTALL_COMMIT_RESULT";
+
+    /** Authorized Heir Core requester package name. */
+    public static final String HEIR_PACKAGE = "es.heir.phone";
+
+    /** Authorized native Heir OS Settings requester package name. */
+    public static final String HEIR_SETTINGS_PACKAGE = "es.heir.phone.os.settings";
+
+    /** SHA-256 certificate digest of Heir's canonical release signer. */
+    static final byte[] HEIR_SIGNER_SHA256 = new byte[] {
+        (byte) 0xa9, (byte) 0x76, (byte) 0x16, (byte) 0x8a,
+        (byte) 0x80, (byte) 0xfc, (byte) 0x1f, (byte) 0x16,
+        (byte) 0x3d, (byte) 0x39, (byte) 0x86, (byte) 0xfb,
+        (byte) 0xbc, (byte) 0xdc, (byte) 0x93, (byte) 0x11,
+        (byte) 0x77, (byte) 0x13, (byte) 0x06, (byte) 0x17,
+        (byte) 0x00, (byte) 0x67, (byte) 0x57, (byte) 0x73,
+        (byte) 0x31, (byte) 0x3f, (byte) 0x4e, (byte) 0xb7,
+        (byte) 0xf8, (byte) 0x05, (byte) 0xcd, (byte) 0xfa,
+    };
+
+    /**
+     * SHA-256 certificate digest of the development signer permitted exclusively on
+     * {@code userdebug}/{@code eng} builds ({@code Build.IS_DEBUGGABLE}).
+     */
+    static final String HEIR_DEBUG_SIGNER_HEX =
+            "227ddd0bf51116a69fb6f8f8ceb32ee2df9ed086471bceec4f9a26f48f31d5d5";
+
+    /** Cross-process Binder interface descriptor for verified Heir install transactions. */
+    public static final String BINDER_DESCRIPTOR =
+            "es.heir.phone.playinstaller.IHeirPlayInstaller";
+
+    /** Binder transaction code for single-package verified APK installation via ParcelFileDescriptor. */
+    public static final int TRANSACTION_INSTALL_PACKAGE = IBinder.FIRST_CALL_TRANSACTION;
+
+    private static final int COPY_BUFFER_BYTES = 64 * 1024;
+    private static final long MAX_IPC_APK_BYTES = 512L * 1024L * 1024L;
+
+    private final LocalBinder localBinder = new LocalBinder();
+
+    /** Service binder handling both local callers and cross-process HeirPlayBridge IPC. */
+    public final class LocalBinder extends Binder {
+        /** Returns the hosting installer service after verifying caller identity. */
+        public HeirPlayInstallerService getVerifiedService() {
+            enforceHeirCaller();
+            return HeirPlayInstallerService.this;
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                throws RemoteException {
+            if (code == TRANSACTION_INSTALL_PACKAGE) {
+                data.enforceInterface(BINDER_DESCRIPTOR);
+                final String packageName = data.readString();
+                final long versionCode = data.readLong();
+                final String apkFileName = data.readString();
+                final String apkSha256 = data.readString();
+                final String signerSha256 = data.readString();
+                final long sizeBytes = data.readLong();
+                final ParcelFileDescriptor apkFd = data.readInt() != 0
+                        ? ParcelFileDescriptor.CREATOR.createFromParcel(data)
+                        : null;
+                final PlayPackageVerifier.PlayPackageEntry entry =
+                        new PlayPackageVerifier.PlayPackageEntry(
+                                packageName,
+                                versionCode,
+                                apkFileName,
+                                apkSha256,
+                                signerSha256,
+                                sizeBytes);
+                final PlayPackageVerifier.VerificationResult result;
+                try (ParcelFileDescriptor ownedFd = apkFd) {
+                    result = installVerifiedStagedApk(entry, ownedFd);
+                } catch (IOException closeError) {
+                    if (reply != null) {
+                        reply.writeNoException();
+                        reply.writeInt(0);
+                        reply.writeString("APK_FD_CLOSE_ERROR");
+                        reply.writeString(closeError.getMessage());
+                    }
+                    return true;
+                }
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeInt(result.ok() ? 1 : 0);
+                    reply.writeString(result.failureCode());
+                    reply.writeString(result.message());
+                }
+                return true;
+            }
+            return super.onTransact(code, data, reply, flags);
+        }
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return localBinder;
+    }
+
+    /**
+     * Verifies a single staged APK delivered across process boundaries via a read-only
+     * {@link ParcelFileDescriptor}, enforces strict GSF -> GMS -> Play Store ordering against
+     * already-installed packages, verifies SHA-256 and pinned official Google signing cert,
+     * and commits the package into {@code /data/app} via {@link PackageInstaller.Session}.
+     */
+    public PlayPackageVerifier.VerificationResult installVerifiedStagedApk(
+            PlayPackageVerifier.PlayPackageEntry entry, ParcelFileDescriptor apkFd) {
+        enforceHeirCaller();
+        if (entry == null) {
+            return PlayPackageVerifier.VerificationResult.fail("NULL_ENTRY", "Package entry is null");
+        }
+        if (apkFd == null) {
+            return PlayPackageVerifier.VerificationResult.fail("MISSING_APK_FD", "Staged APK descriptor is missing");
+        }
+        if (entry.sizeBytes() <= 0L || entry.sizeBytes() > MAX_IPC_APK_BYTES) {
+            return PlayPackageVerifier.VerificationResult.fail("INVALID_SIZE", "APK size outside permitted bounds");
+        }
+        final String expectedNext = PlayPackageVerifier.nextRequiredPackage(installedPlayPackages());
+        if (expectedNext == null || !expectedNext.equals(entry.packageName())) {
+            return PlayPackageVerifier.VerificationResult.fail(
+                    "ORDER_INVARIANT_BROKEN",
+                    "Expected next install " + expectedNext + ", got " + entry.packageName());
+        }
+        final String safeName = entry.apkFileName();
+        if (safeName == null || safeName.contains("/") || safeName.contains("\\") || safeName.contains("..")) {
+            return PlayPackageVerifier.VerificationResult.fail("UNSAFE_FILENAME", "Unsafe APK filename: " + safeName);
+        }
+        final File cacheRoot = getCacheDir();
+        if (cacheRoot == null) {
+            return PlayPackageVerifier.VerificationResult.fail("CACHE_UNAVAILABLE", "Installer cache dir unavailable");
+        }
+        final Path tempDir;
+        try {
+            tempDir = Files.createTempDirectory(cacheRoot.toPath(), "heir-play-ipc-");
+        } catch (IOException ioError) {
+            return PlayPackageVerifier.VerificationResult.fail(
+                    "IPC_STAGE_FAILED",
+                    "Failed creating IPC staging dir: " + ioError.getMessage());
+        }
+        final Path stagedFile = tempDir.resolve(safeName).normalize();
+        final PlayPackageVerifier.VerificationResult result = stageVerifyAndCommit(entry, apkFd, tempDir, stagedFile);
+        final List<String> cleanupFailures = new ArrayList<>();
+        for (Path staged : List.of(stagedFile, tempDir)) {
+            try {
+                Files.deleteIfExists(staged);
+            } catch (IOException cleanupError) {
+                cleanupFailures.add(staged.getFileName() + ": " + cleanupError.getMessage());
+            }
+        }
+        if (cleanupFailures.isEmpty()) {
+            return result;
+        }
+        return new PlayPackageVerifier.VerificationResult(
+                result.ok(),
+                result.failureCode(),
+                result.message() + "; staging cleanup failed: " + String.join(", ", cleanupFailures));
+    }
+
+    private PlayPackageVerifier.VerificationResult stageVerifyAndCommit(
+            PlayPackageVerifier.PlayPackageEntry entry, ParcelFileDescriptor apkFd, Path tempDir, Path stagedFile) {
+        if (!stagedFile.startsWith(tempDir.normalize())) {
+            return PlayPackageVerifier.VerificationResult.fail("PATH_ESCAPE", "APK escapes staging dir");
+        }
+        try {
+            final long copied = copyBounded(apkFd, stagedFile, entry.sizeBytes());
+            if (copied != entry.sizeBytes()) {
+                return PlayPackageVerifier.VerificationResult.fail(
+                        "APK_SIZE_MISMATCH",
+                        "Expected " + entry.sizeBytes() + " bytes, received " + copied);
+            }
+            final PlayPackageVerifier.ApkArchiveFacts facts = readArchiveFacts(stagedFile);
+            final PlayPackageVerifier.VerificationResult verified =
+                    PlayPackageVerifier.verifyApk(entry, stagedFile, facts);
+            if (!verified.ok()) {
+                return verified;
+            }
+            return commitUnprivilegedSession(entry, stagedFile);
+        } catch (IOException ioError) {
+            return PlayPackageVerifier.VerificationResult.fail(
+                    "IPC_STAGE_FAILED",
+                    "Failed staging IPC APK: " + ioError.getMessage());
+        }
+    }
+
+    private Set<String> installedPlayPackages() {
+        final Set<String> present = new HashSet<>();
+        final PackageManager pm = getPackageManager();
+        for (String pkg : PlayPackageVerifier.REQUIRED_INSTALL_ORDER) {
+            try {
+                if (pm.getPackageInfo(pkg, 0) != null) {
+                    present.add(pkg);
+                }
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
+        }
+        return present;
+    }
+
+    private static long copyBounded(ParcelFileDescriptor apkFd, Path destination, long expectedBytes)
+            throws IOException {
+        long total = 0L;
+        final long maxRead = expectedBytes + 1L;
+        final byte[] buffer = new byte[COPY_BUFFER_BYTES];
+        try (InputStream input = new FileInputStream(apkFd.getFileDescriptor());
+                OutputStream output = Files.newOutputStream(destination)) {
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                total += read;
+                if (total > maxRead) {
+                    return total;
+                }
+                output.write(buffer, 0, read);
+            }
+        }
+        return total;
+    }
+
+    /**
+     * Verifies every staged APK against {@code manifest} and commits each package in
+     * strict GSF -> GMS -> Play Store order into {@code /data/app} as an unprivileged user app.
+     */
+    public PlayPackageVerifier.VerificationResult installSandboxedPlaySuite(
+            PlayPackageVerifier.PlayReleaseManifest manifest, Path stagingDirectory) {
+        enforceHeirCaller();
+        final PlayPackageVerifier.VerificationResult manifestResult =
+                PlayPackageVerifier.verifyManifest(manifest);
+        if (!manifestResult.ok()) {
+            return manifestResult;
+        }
+        if (stagingDirectory == null
+                || !Files.isDirectory(stagingDirectory)
+                || Files.isSymbolicLink(stagingDirectory)) {
+            return PlayPackageVerifier.VerificationResult.fail(
+                    "INVALID_STAGING_DIR", "Staging directory is missing or unsafe");
+        }
+        final Map<String, Path> verifiedPaths = new HashMap<>();
+        final List<String> executionOrder = new ArrayList<>();
+        for (PlayPackageVerifier.PlayPackageEntry entry : manifest.entries()) {
+            final Path candidate = stagingDirectory.resolve(entry.apkFileName()).normalize();
+            if (!candidate.startsWith(stagingDirectory.normalize())) {
+                return PlayPackageVerifier.VerificationResult.fail(
+                        "PATH_ESCAPE", "APK escapes staging directory: " + entry.apkFileName());
+            }
+            final PlayPackageVerifier.ApkArchiveFacts facts = readArchiveFacts(candidate);
+            final PlayPackageVerifier.VerificationResult apkResult =
+                    PlayPackageVerifier.verifyApk(entry, candidate, facts);
+            if (!apkResult.ok()) {
+                return apkResult;
+            }
+            verifiedPaths.put(entry.packageName(), candidate);
+            executionOrder.add(entry.packageName());
+        }
+        final PlayPackageVerifier.VerificationResult orderResult =
+                PlayPackageVerifier.validateInstallOrder(executionOrder);
+        if (!orderResult.ok()) {
+            return orderResult;
+        }
+        final Set<String> stagedPackages = new HashSet<>();
+        for (PlayPackageVerifier.PlayPackageEntry entry : manifest.entries()) {
+            final String expectedNext = PlayPackageVerifier.nextRequiredPackage(stagedPackages);
+            if (!entry.packageName().equals(expectedNext)) {
+                return PlayPackageVerifier.VerificationResult.fail(
+                        "ORDER_INVARIANT_BROKEN",
+                        "Expected next install " + expectedNext + ", got " + entry.packageName());
+            }
+            final PlayPackageVerifier.VerificationResult commitResult =
+                    commitUnprivilegedSession(entry, verifiedPaths.get(entry.packageName()));
+            if (!commitResult.ok()) {
+                return commitResult;
+            }
+            stagedPackages.add(entry.packageName());
+        }
+        return PlayPackageVerifier.VerificationResult.pass();
+    }
+
+    /** Extracts archive package identity, version code, and SHA-256 signing certificate digests. */
+    private PlayPackageVerifier.ApkArchiveFacts readArchiveFacts(Path apkPath) {
+        final PackageManager pm = getPackageManager();
+        final PackageInfo archive = pm.getPackageArchiveInfo(
+                apkPath.toAbsolutePath().toString(),
+                PackageManager.GET_SIGNING_CERTIFICATES);
+        if (archive == null) {
+            return null;
+        }
+        final SigningInfo signingInfo = archive.signingInfo;
+        if (signingInfo == null) {
+            return new PlayPackageVerifier.ApkArchiveFacts(
+                    archive.packageName,
+                    archive.getLongVersionCode(),
+                    false,
+                    Collections.emptyList());
+        }
+        final Signature[] signatures = signingInfo.getApkContentsSigners();
+        final List<String> digests = new ArrayList<>();
+        if (signatures != null) {
+            for (Signature signature : signatures) {
+                digests.add(PlayPackageVerifier.sha256Bytes(signature.toByteArray()));
+            }
+        }
+        return new PlayPackageVerifier.ApkArchiveFacts(
+                archive.packageName,
+                archive.getLongVersionCode(),
+                signingInfo.hasMultipleSigners(),
+                digests);
+    }
+
+    /** Commits a single verified APK via PackageInstaller.Session into /data/app. */
+    private PlayPackageVerifier.VerificationResult commitUnprivilegedSession(
+            PlayPackageVerifier.PlayPackageEntry entry, Path apkPath) {
+        final PackageInstaller installer = getPackageManager().getPackageInstaller();
+        final PackageInstaller.SessionParams params =
+                new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(entry.packageName());
+        params.setInstallLocation(PackageInfo.INSTALL_LOCATION_INTERNAL_ONLY);
+        params.setSize(entry.sizeBytes());
+        params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+
+        int sessionId = -1;
+        PackageInstaller.Session session = null;
+        try {
+            sessionId = installer.createSession(params);
+            session = installer.openSession(sessionId);
+            try (InputStream input = Files.newInputStream(apkPath);
+                    OutputStream output = session.openWrite(
+                            entry.packageName() + ".apk", 0L, entry.sizeBytes())) {
+                final byte[] buffer = new byte[COPY_BUFFER_BYTES];
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, read);
+                }
+                session.fsync(output);
+            }
+            final Intent callbackIntent = new Intent(ACTION_INSTALL_COMMIT_RESULT)
+                    .setPackage(getPackageName());
+            final PendingIntent statusReceiver = PendingIntent.getBroadcast(
+                    this,
+                    sessionId,
+                    callbackIntent,
+                    PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            session.commit(statusReceiver.getIntentSender());
+            return PlayPackageVerifier.VerificationResult.pass();
+        } catch (IOException | RuntimeException error) {
+            if (session != null) {
+                session.abandon();
+            } else if (sessionId >= 0) {
+                installer.abandonSession(sessionId);
+            }
+            return PlayPackageVerifier.VerificationResult.fail(
+                    "INSTALL_SESSION_FAILED",
+                    "Failed staging " + entry.packageName() + ": " + error.getMessage());
+        } finally {
+            if (session != null) {
+                session.close();
+            }
+        }
+    }
+
+    /** Returns true only for verified Heir Core or native Heir OS Settings package names. */
+    static boolean isAuthorizedCallerPackage(String packageName) {
+        return HEIR_PACKAGE.equals(packageName) || HEIR_SETTINGS_PACKAGE.equals(packageName);
+    }
+
+    /** Enforces that only a verified preinstalled Heir system package invokes installation. */
+    private void enforceHeirCaller() {
+        final int callingUid = Binder.getCallingUid();
+        if (callingUid <= 0) {
+            throw new SecurityException("Invalid calling UID");
+        }
+        final PackageManager pm = getPackageManager();
+        final String[] packages = pm.getPackagesForUid(callingUid);
+        if (packages == null || packages.length != 1 || !isAuthorizedCallerPackage(packages[0])) {
+            throw new SecurityException("Caller UID does not belong exclusively to Heir");
+        }
+        final String callerPackage = packages[0];
+        final PackageInfo info;
+        try {
+            info = pm.getPackageInfo(
+                    callerPackage,
+                    PackageManager.MATCH_SYSTEM_ONLY | PackageManager.GET_SIGNING_CERTIFICATES);
+        } catch (PackageManager.NameNotFoundException missing) {
+            throw new SecurityException("Preinstalled Heir package not found", missing);
+        }
+        if (info == null || info.applicationInfo == null
+                || info.applicationInfo.uid != callingUid
+                || !info.applicationInfo.enabled) {
+            throw new SecurityException("Heir package UID or enabled state mismatch");
+        }
+        final int flags = info.applicationInfo.flags;
+        final boolean isSystem =
+                (flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))
+                        != 0;
+        if (!isSystem || (flags & ApplicationInfo.FLAG_SUSPENDED) != 0) {
+            throw new SecurityException("Heir package must be an active system app");
+        }
+        final boolean matchesReleaseCert = pm.hasSigningCertificate(
+                callerPackage, HEIR_SIGNER_SHA256, PackageManager.CERT_INPUT_SHA256);
+        final boolean isDebuggableBuild = isDebuggableBuild();
+        final boolean matchesDebugCert = isDebuggableBuild
+                && pm.hasSigningCertificate(
+                        callerPackage,
+                        decodeHexDigest(HEIR_DEBUG_SIGNER_HEX),
+                        PackageManager.CERT_INPUT_SHA256);
+        if (info.signingInfo == null
+                || info.signingInfo.hasMultipleSigners()
+                || !isAuthorizedSigner(isDebuggableBuild, matchesReleaseCert, matchesDebugCert)) {
+            throw new SecurityException("Heir signing certificate verification failed");
+        }
+    }
+
+    /**
+     * Returns true only when the running OS build is a debuggable {@code userdebug} or
+     * {@code eng} image and {@code Build.IS_DEBUGGABLE} is true (fails closed on {@code user}
+     * builds or if the hidden field is unavailable).
+     */
+    static boolean isDebuggableBuild() {
+        if (!"userdebug".equals(Build.TYPE) && !"eng".equals(Build.TYPE)) {
+            return false;
+        }
+        try {
+            return Build.class.getField("IS_DEBUGGABLE").getBoolean(null);
+        } catch (ReflectiveOperationException ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Authorizes the release signer unconditionally and the debug signer solely when
+     * {@code isDebuggableBuild} is true; {@code user} builds accept only the release signer.
+     */
+    static boolean isAuthorizedSigner(
+            boolean isDebuggableBuild, boolean matchesReleaseCert, boolean matchesDebugCert) {
+        return matchesReleaseCert || (isDebuggableBuild && matchesDebugCert);
+    }
+
+    /** Decodes a 64-character lowercase hexadecimal SHA-256 digest into 32 bytes. */
+    static byte[] decodeHexDigest(String hex) {
+        if (hex == null || hex.length() != 64) {
+            throw new IllegalArgumentException("Expected 64-char SHA-256 hex digest");
+        }
+        final byte[] out = new byte[32];
+        for (int index = 0; index < 32; index++) {
+            final int hi = Character.digit(hex.charAt(index * 2), 16);
+            final int lo = Character.digit(hex.charAt(index * 2 + 1), 16);
+            if (hi < 0 || lo < 0) {
+                throw new IllegalArgumentException("Invalid hex digit in SHA-256 digest");
+            }
+            out[index] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+}

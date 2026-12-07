@@ -1,0 +1,91 @@
+// spec/app/shell/layers.md, "Story: Keep a sheet or a dialog above the phone"
+import { LayerCompanionContext, type LayerEntry, LayerObserverProvider, PortalContainerProvider } from "@repo/ui";
+import { Effect } from "effect";
+import { type ComponentProps, type ReactNode, use, useCallback, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Machine as Shell, canGoBack } from "../../gen/app__shell.effect.vibe";
+import type { Heir } from "../runtime/ui.tsx";
+import { LayerAssistantTarget } from "./layer-assistant.ts";
+import { Backs } from "./shell.vibe";
+
+export interface ShellLayerHostProps {
+  /** The running shell instance receiving layer registrations and Back handoffs. */
+  heir: Heir;
+  /** The DOM element hosting portals inside the shell frame. */
+  portalContainer: HTMLElement | null;
+  /** Whether this renderer can offer its Ask Arthur dock inside an ordinary layer. */
+  offersLayerAssistant?: boolean;
+  children: ReactNode;
+}
+
+/**
+ * Contract C2 bridge: connects `@repo/ui`'s `PortalContainerProvider` and `LayerObserverProvider`
+ * to shell Back routing (`ui-layer`) without duplicating explicit `Layers.Machine` registrations.
+ */
+export function ShellLayerHost({ heir, portalContainer, offersLayerAssistant = false, children }: ShellLayerHostProps) {
+  const stackRef = useRef<Array<{ readonly id: string; readonly dismiss: () => void; readonly active?: () => boolean }>>([]);
+  const [assistantOutlets, setAssistantOutlets] = useState<readonly HTMLDivElement[]>([]);
+  const onLayerChange = useCallback((entry: LayerEntry) => {
+    stackRef.current = stackRef.current.filter((item) => item.id !== entry.id);
+    if (entry.open) {
+      stackRef.current.push({ id: entry.id, dismiss: entry.dismiss, active: entry.active });
+    }
+    heir.taking("ui-layer", () => {
+      while (stackRef.current.length > 0) {
+        const top = stackRef.current.at(-1);
+        if (!top) break;
+        if (top.active && !top.active()) {
+          stackRef.current.pop();
+          continue;
+        }
+        top.dismiss();
+        return Promise.resolve(true);
+      }
+      return Promise.resolve(false);
+    });
+  }, [heir]);
+  const assistantOutlet = useMemo(() => ({
+    attach: (node: HTMLDivElement | null) => {
+      if (!node) return undefined;
+      setAssistantOutlets((outlets) => [...outlets.filter((outlet) => outlet !== node), node]);
+      return () => { setAssistantOutlets((outlets) => outlets.filter((outlet) => outlet !== node)); };
+    },
+    escape: (event: KeyboardEvent) => {
+      const state = heir.runtime.runSyncExit(Effect.flatMap(Shell, (shell) => shell.get()));
+      if (state._tag === "Failure" || state.value.assistant === "Bar" || !canGoBack(state.value)) return;
+      event.preventDefault();
+      const route = state.value.route;
+      const lower = Effect.flatMap(Shell, (shell) => Effect.asVoid(shell.send({ type: "goBack" }, (now) => now.route === route)));
+      void heir.runtime.runPromiseExit(Effect.flatMap(Backs, (backs) => Effect.flatMap(backs.take("assistant"), (taken) => taken ? Effect.void : lower)));
+    },
+  }), [heir]);
+
+  return (
+    <PortalContainerProvider container={portalContainer}>
+      <LayerObserverProvider onLayerChange={onLayerChange}>
+        <LayerCompanionContext value={offersLayerAssistant ? assistantOutlet : undefined}>
+          <LayerAssistantTarget value={offersLayerAssistant ? assistantOutlets.at(-1) : undefined}>{children}</LayerAssistantTarget>
+        </LayerCompanionContext>
+      </LayerObserverProvider>
+    </PortalContainerProvider>
+  );
+}
+
+/** Keeps one mounted composer while its portal container moves within the foreground renderer. */
+export function AssistantHost({ children, className, ...rest }: ComponentProps<"div">) {
+  const layer = use(LayerAssistantTarget);
+  const [host] = useState(() => {
+    const node = document.createElement("div");
+    node.style.display = "contents";
+    return node;
+  });
+  const attach = useCallback((dock: HTMLDivElement | null) => {
+    if (dock) (layer?.isConnected ? layer : dock).append(host);
+  }, [host, layer]);
+  return <>
+    <div ref={attach} className="contents" />
+    {createPortal(<div {...rest} className={layer === undefined ? className : "min-w-0"} data-heir-assistant-in-layer={layer === undefined ? undefined : ""}>
+      <LayerCompanionContext value={undefined}>{children}</LayerCompanionContext>
+    </div>, host)}
+  </>;
+}

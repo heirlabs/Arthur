@@ -1,0 +1,22 @@
+{
+  "key": "heir/app/account/records@1",
+  "spec": "spec/app/account/records.md",
+  "shape": "d5bc45f31af7826e",
+  "sealed": {
+    "shape": "d5bc45f31af7826e",
+    "state": "831682916a6419a8"
+  },
+  "state": {
+    "review": {
+      "status": "Idle",
+      "ticket": 0
+    },
+    "kept": 0,
+    "attempt": {
+      "id": 0,
+      "outcome": "Planned"
+    },
+    "showing": false,
+    "boot": 0
+  }
+}

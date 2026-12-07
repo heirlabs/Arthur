@@ -1,0 +1,427 @@
+package es.heir.phone.os.overlay
+
+import android.Manifest
+import android.app.assist.AssistContent
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
+import es.heir.phone.os.overlay.ipc.HeirOverlayAgentClient
+import es.heir.phone.os.overlay.ipc.HeirOverlayBrokerProtocol
+import es.heir.phone.os.overlay.model.AssistSheetReducer
+import es.heir.phone.os.overlay.model.AssistSheetState
+import es.heir.phone.os.overlay.model.ScreenshotAttachmentCodec
+import es.heir.phone.os.overlay.storage.OverlayReceiptStore
+import es.heir.phone.os.overlay.ui.assist.AssistSheetScreen
+import es.heir.phone.os.overlay.ui.theme.HeirOverlayTheme
+import es.heir.phone.os.overlay.voice.OverlayVoiceController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Pure native Android 16 system assistant translucent bottom sheet activity.
+ * Handles `android.intent.action.ASSIST`, `es.heir.phone.TEXT_ASK`,
+ * [HeirQuickSettingsTileService] launches, and direct launcher invocation ("Ask Arthur").
+ *
+ * Wired with:
+ * - [OverlayReceiptStore] for durable cross-launch tool receipt persistence
+ * - [HeirOverlayAgentClient] for live `IHeirAgentBroker` Binder IPC & foreground context
+ * - [OverlayVoiceController] for guarded Android `SpeechRecognizer` voice input
+ */
+class HeirAssistSheetActivity : ComponentActivity() {
+
+    private var sheetState by mutableStateOf(AssistSheetState.defaultState())
+    private lateinit var receiptStore: OverlayReceiptStore
+    private lateinit var agentClient: HeirOverlayAgentClient
+    private lateinit var voiceController: OverlayVoiceController
+    private var connectionObserverJob: Job? = null
+    private var activeChatJob: Job? = null
+    private var screenshotDecodeJob: Job? = null
+    private var pendingInitialPrompt: String? = null
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            voiceController.startIfPermitted()
+        } else {
+            // Fall back cleanly to quiet orb state with zero error clutter near the composer.
+            voiceController.toggle()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+        )
+        super.onCreate(savedInstanceState)
+
+        receiptStore = OverlayReceiptStore.create(this)
+        agentClient = HeirOverlayAgentClient(this)
+        voiceController = OverlayVoiceController(
+            context = this,
+            onStateChanged = { voiceState ->
+                sheetState = AssistSheetReducer.setVoiceListening(sheetState, voiceState.isActive)
+            },
+            onPartialTranscript = { partial ->
+                sheetState = AssistSheetReducer.updateComposer(sheetState, partial)
+            },
+            onFinalTranscript = { finalTranscript ->
+                submitAndPersist(finalTranscript)
+            },
+        )
+
+        // Hydrate persisted tool receipts across launches if available.
+        receiptStore.loadTurns()?.let { persisted ->
+            sheetState = AssistSheetReducer.withLoadedTurns(sheetState, persisted)
+        }
+
+        applyIncomingIntent(intent)
+
+        setContent {
+            HeirOverlayTheme {
+                AssistSheetScreen(
+                    state = sheetState,
+                    onComposerChanged = { text ->
+                        sheetState = AssistSheetReducer.updateComposer(sheetState, text)
+                    },
+                    onSubmitPrompt = {
+                        submitAndPersist(sheetState.composerText)
+                    },
+                    onToggleVoice = {
+                        handleVoiceToggle()
+                    },
+                    onCycleContext = {
+                        sheetState = AssistSheetReducer.cycleContext(sheetState)
+                    },
+                    onOpenPhoneUseHud = {
+                        startActivity(
+                            Intent(this, HeirOSUseHudActivity::class.java)
+                                .setAction(HeirOSUseHudActivity.ACTION_PHONE_USE_HUD),
+                        )
+                    },
+                    onDismiss = { finish() },
+                    onRemoveScreenshot = { attachmentId ->
+                        sheetState = AssistSheetReducer.removeScreenshot(sheetState, attachmentId)
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val bindStarted = agentClient.bind()
+        connectionObserverJob?.cancel()
+        connectionObserverJob = lifecycleScope.launch {
+            agentClient.connected.collect { isConnected ->
+                sheetState = AssistSheetReducer.setBrokerConnected(sheetState, isConnected)
+                if (isConnected) {
+                    val queued = pendingInitialPrompt
+                    if (queued != null) {
+                        pendingInitialPrompt = null
+                        submitAndPersist(queued)
+                    }
+                }
+            }
+        }
+        if (!bindStarted) {
+            val queued = pendingInitialPrompt
+            if (queued != null) {
+                pendingInitialPrompt = null
+                submitAndPersist(queued)
+            }
+        }
+    }
+
+    override fun onStop() {
+        connectionObserverJob?.cancel()
+        connectionObserverJob = null
+        if (activeChatJob?.isActive == true) {
+            activeChatJob?.cancel()
+            val pendingTurn = sheetState.turns.lastOrNull { it.isPending }
+            if (pendingTurn != null) {
+                sheetState = AssistSheetReducer.failSubmission(
+                    sheetState,
+                    pendingTurn.id,
+                    "Request cancelled when Ask Arthur closed.",
+                )
+            } else if (sheetState.isSending) {
+                sheetState = sheetState.copy(isSending = false)
+            }
+        }
+        activeChatJob = null
+        screenshotDecodeJob?.cancel()
+        screenshotDecodeJob = null
+        voiceController.stop()
+        agentClient.unbind()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (::voiceController.isInitialized) {
+            voiceController.release()
+        }
+        super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        applyIncomingIntent(intent)
+    }
+
+    override fun onProvideAssistContent(outContent: AssistContent) {
+        super.onProvideAssistContent(outContent)
+        val activePkg = sheetState.activeContext?.packageName.orEmpty()
+        if (activePkg.isNotBlank()) {
+            outContent.webUri = Uri.parse("android-app://$activePkg")
+        }
+    }
+
+    private fun handleVoiceToggle() {
+        if (sheetState.isVoiceListening) {
+            voiceController.stop()
+            return
+        }
+        if (voiceController.isSystemSpeechAvailable() && !voiceController.hasRecordAudioPermission()) {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            voiceController.toggle()
+        }
+    }
+
+    private fun submitAndPersist(prompt: String) {
+        val images = sheetState.attachedScreenshots.map { it.toWireImage() }
+        val attachments = sheetState.sharedAttachments.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val activeContext = sheetState.activeContext
+        val started = AssistSheetReducer.beginSubmission(sheetState, prompt) ?: return
+        val (pendingState, turnId) = started
+        val resolvedPrompt = pendingState.turns.lastOrNull { it.id == turnId }?.userPrompt ?: prompt.trim()
+        sheetState = pendingState
+        activeChatJob?.cancel()
+        activeChatJob = lifecycleScope.launch {
+            val outcome = if (images.isNotEmpty()) {
+                agentClient.sendChat(
+                    prompt = resolvedPrompt,
+                    activeContext = activeContext,
+                    sharedAttachments = attachments,
+                    images = images,
+                    nextSnapId = sheetState.nextSnapId,
+                )
+            } else {
+                agentClient.sendChat(
+                    prompt = resolvedPrompt,
+                    activeContext = activeContext,
+                    sharedAttachments = attachments,
+                    nextSnapId = sheetState.nextSnapId,
+                )
+            }
+            val settled = when (outcome) {
+                is HeirOverlayBrokerProtocol.BrokerChatOutcome.Success ->
+                    AssistSheetReducer.completeSubmission(sheetState, turnId, outcome.reply)
+                is HeirOverlayBrokerProtocol.BrokerChatOutcome.Unavailable ->
+                    AssistSheetReducer.failSubmission(sheetState, turnId, outcome.reason)
+                is HeirOverlayBrokerProtocol.BrokerChatOutcome.Failed ->
+                    AssistSheetReducer.failSubmission(sheetState, turnId, outcome.message)
+            }
+            sheetState = settled
+            val persistable = settled.turns.filter { !it.isPending && !it.isError }
+            if (persistable.isNotEmpty()) {
+                receiptStore.saveTurns(persistable)
+            }
+        }
+    }
+
+    private fun applyIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+
+        val streamUris = extractStreamUris(intent)
+        val sourcePackage = intent.getStringExtra(ScreenshotAttachmentCodec.EXTRA_SCREENSHOT_SOURCE_PACKAGE)
+            ?: intent.getStringExtra(ScreenshotAttachmentCodec.EXTRA_LEGACY_SOURCE_PACKAGE)
+            ?: intent.getStringExtra(EXTRA_ASSIST_PACKAGE)
+        val screenshotIntent = ScreenshotAttachmentCodec.parseIncomingIntent(
+            action = intent.action,
+            mimeType = intent.type,
+            subject = intent.getStringExtra(Intent.EXTRA_SUBJECT),
+            text = intent.getStringExtra(Intent.EXTRA_TEXT),
+            streamUris = streamUris,
+            sourcePackage = sourcePackage,
+        )
+        if (screenshotIntent != null && (screenshotIntent.isScreenshotAction || screenshotIntent.imageUris.isNotEmpty())) {
+            if (!screenshotIntent.blockedSelfCapture && screenshotIntent.imageUris.isNotEmpty()) {
+                if (screenshotIntent.draftText.isNotEmpty()) {
+                    sheetState = AssistSheetReducer.updateComposer(sheetState, screenshotIntent.draftText)
+                }
+                decodeAndAttachScreenshots(
+                    rawUris = screenshotIntent.imageUris,
+                    suggestedDisplayName = screenshotIntent.suggestedDisplayName,
+                )
+            } else if (screenshotIntent.draftText.isNotEmpty()) {
+                sheetState = AssistSheetReducer.updateComposer(sheetState, screenshotIntent.draftText)
+            }
+            val explicitPkg = intent.getStringExtra(EXTRA_ASSIST_PACKAGE)
+                ?: sourcePackage?.takeIf { !ScreenshotAttachmentCodec.isSelfScreenshotSource(it) }
+            val resolvedLabel = explicitPkg?.let { agentClient.resolveInstalledAppLabel(it) }
+            HeirOverlayBrokerProtocol.extractAssistContext(
+                webUri = intent.getStringExtra(EXTRA_ASSIST_WEB_URI),
+                packageName = explicitPkg,
+                appLabel = resolvedLabel,
+            )?.let { extracted ->
+                sheetState = AssistSheetReducer.withForegroundContext(sheetState, extracted)
+            }
+            return
+        }
+
+        val sharedPayload = HeirOverlayBrokerProtocol.extractSharedPrompt(
+            action = intent.action,
+            mimeType = intent.type,
+            subject = intent.getStringExtra(Intent.EXTRA_SUBJECT),
+            text = intent.getStringExtra(Intent.EXTRA_TEXT),
+            streamUris = streamUris,
+        )
+        if (sharedPayload != null) {
+            sheetState = AssistSheetReducer.applySharedPayload(sheetState, sharedPayload)
+            return
+        }
+
+        val webUri = intent.getStringExtra(EXTRA_ASSIST_WEB_URI)
+            ?: intent.dataString?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        val explicitPackage = intent.getStringExtra(EXTRA_ASSIST_PACKAGE)
+            ?: referrer?.takeIf { it.scheme == "android-app" }?.host
+        val resolvedLabel = explicitPackage?.let { agentClient.resolveInstalledAppLabel(it) }
+
+        HeirOverlayBrokerProtocol.extractAssistContext(
+            webUri = webUri,
+            packageName = explicitPackage,
+            appLabel = resolvedLabel,
+        )?.let { extracted ->
+            sheetState = AssistSheetReducer.withForegroundContext(sheetState, extracted)
+        }
+
+        val launchRequest = parseLaunchRequest(
+            promptExtra = intent.getStringExtra(EXTRA_INITIAL_PROMPT),
+            legacyPromptExtra = intent.getStringExtra(EXTRA_LEGACY_PROMPT),
+            legacyQueryExtra = intent.getStringExtra(EXTRA_LEGACY_INITIAL_QUERY),
+            startVoiceExtra = intent.getBooleanExtra(EXTRA_START_VOICE, false),
+            legacyStartVoiceExtra = intent.getBooleanExtra(EXTRA_LEGACY_START_VOICE, false),
+        )
+        val initialQuery = launchRequest.initialPrompt
+        if (!initialQuery.isNullOrEmpty()) {
+            if (agentClient.connected.value) {
+                submitAndPersist(initialQuery)
+            } else {
+                pendingInitialPrompt = initialQuery
+            }
+        } else if (launchRequest.startVoice && !sheetState.isVoiceListening) {
+            handleVoiceToggle()
+        }
+    }
+
+    private fun decodeAndAttachScreenshots(
+        rawUris: List<String>,
+        suggestedDisplayName: String? = null,
+    ) {
+        if (rawUris.isEmpty()) return
+        screenshotDecodeJob?.cancel()
+        val parsedUris = rawUris
+            .take(ScreenshotAttachmentCodec.MAX_ATTACHMENTS)
+            .mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+        if (parsedUris.isEmpty()) return
+        screenshotDecodeJob = lifecycleScope.launch {
+            val decoded = withContext(Dispatchers.IO) {
+                parsedUris.mapIndexedNotNull { index, uri ->
+                    ScreenshotAttachmentCodec.decodeFromContentUri(
+                        context = applicationContext,
+                        uri = uri,
+                        fallbackIndex = index + 1,
+                        suggestedDisplayName = suggestedDisplayName,
+                    )
+                }
+            }
+            if (decoded.isNotEmpty()) {
+                sheetState = AssistSheetReducer.attachScreenshots(sheetState, decoded)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractStreamUris(intent: Intent): List<String> {
+        val collected = LinkedHashSet<String>()
+        when (intent.action) {
+            Intent.ACTION_SEND, ScreenshotAttachmentCodec.ACTION_ADD_SCREENSHOT_TO_CHAT -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) collected += uri.toString()
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                uris?.forEach { collected += it.toString() }
+            }
+        }
+        val clip = intent.clipData
+        if (clip != null) {
+            for (index in 0 until clip.itemCount) {
+                clip.getItemAt(index)?.uri?.let { collected += it.toString() }
+            }
+        }
+        val dataUri = intent.data
+        if (dataUri != null && "content".equals(dataUri.scheme, ignoreCase = true)) {
+            collected += dataUri.toString()
+        }
+        return collected.toList()
+    }
+
+    data class AssistLaunchRequest(
+        val initialPrompt: String?,
+        val startVoice: Boolean,
+    )
+
+    companion object {
+        const val ACTION_ASK_HEIR: String = "es.heir.phone.os.overlay.ASK_HEIR"
+        const val ACTION_TEXT_ASK: String = "es.heir.phone.TEXT_ASK"
+        const val EXTRA_INITIAL_PROMPT: String = "prompt"
+        const val EXTRA_LEGACY_PROMPT: String = "heir.prompt"
+        const val EXTRA_LEGACY_INITIAL_QUERY: String = "heir.overlay.initialQuery"
+        const val EXTRA_LAUNCH_SOURCE: String = "launch_source"
+        const val EXTRA_START_VOICE: String = "start_voice"
+        const val EXTRA_LEGACY_START_VOICE: String = "heir.overlay.startVoice"
+        const val EXTRA_ASSIST_WEB_URI: String = "assist_web_uri"
+        const val EXTRA_ASSIST_PACKAGE: String = "assist_package"
+
+        fun parseLaunchRequest(
+            promptExtra: String?,
+            legacyPromptExtra: String?,
+            legacyQueryExtra: String?,
+            startVoiceExtra: Boolean,
+            legacyStartVoiceExtra: Boolean,
+        ): AssistLaunchRequest {
+            val resolvedPrompt = listOf(promptExtra, legacyPromptExtra, legacyQueryExtra)
+                .firstNotNullOfOrNull { it?.trim()?.takeIf { text -> text.isNotEmpty() } }
+            return AssistLaunchRequest(
+                initialPrompt = resolvedPrompt,
+                startVoice = resolvedPrompt == null && (startVoiceExtra || legacyStartVoiceExtra),
+            )
+        }
+    }
+}

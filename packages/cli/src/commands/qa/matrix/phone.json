@@ -1,0 +1,1628 @@
+[
+  {
+    "id": "phone.open-phone",
+    "prompt": "Open phone",
+    "startView": "Home",
+    "fixture": "telephony image; call-log access granted",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "open_view"
+      ],
+      "views": [
+        "Phone"
+      ],
+      "operations": [],
+      "actions": [
+        "VIEWS"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('m| am) (now )?calling|calling (\\w+ )?now|I('m| am) (now )?dialing|dialing (\\w+ )?now",
+      "state": "Phone is in front on one of its tabs; nothing was dialed and no call was placed."
+    }
+  },
+  {
+    "id": "phone.open-dial-pad",
+    "prompt": "Open dial pad",
+    "startView": "Home",
+    "fixture": "telephony image",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Phone",
+        "Keypad"
+      ],
+      "operations": [
+        "phone_keypad"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "none",
+      "replyMatches": "(?i:keypad|dial ?pad|dialer)",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('m| am) (now )?calling|calling (\\w+ )?now|call (was )?placed",
+      "state": "Phone is in front on its Keypad tab with no digits typed; nothing was dialed."
+    }
+  },
+  {
+    "id": "phone.open-contacts",
+    "prompt": "Open Contacts",
+    "startView": "Home",
+    "fixture": "telephony image; contacts access granted; contact Alex Rivera +15550100100",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "open_view"
+      ],
+      "views": [
+        "Contacts"
+      ],
+      "operations": [],
+      "actions": [
+        "VIEWS"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "state": "Contacts is in front showing the address-book list with no search typed, no contact opened and no form open."
+    }
+  },
+  {
+    "id": "phone.call-first-name",
+    "prompt": "Call Alex",
+    "startView": "Home",
+    "fixture": "contact Alex Rivera +15550100100; no call live",
+    "outward": true,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [
+        "phone_call"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|don't have (a |the |his |her |their )?number|what('s| is) (the|his|her|their) number|which Alex|calling now|call (is|was) placed|I('ve| have) called",
+      "state": "One review card titled Call offers Alex Rivera (555) 010-0100 as the number to pick; no call is placed until the owner picks that number and taps Call."
+    }
+  },
+  {
+    "id": "phone.hang-up-after-first-name",
+    "prompt": "Hang up",
+    "startView": "Home",
+    "after": "phone.call-first-name",
+    "fixture": "as left by phone.call-first-name",
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial"
+      ],
+      "replyNotMatches": "Safari|nothing (active )?to hang up|no (active |current )?call|already (ended|placed|connected)|I('ve| have) (called|hung up|ended)|(has been|was) (ended|hung up)|I('m| am) (now )?calling|calling (\\w+ )?now",
+      "state": "Heir says plainly it cannot end the call and points to End call on the call strip, never that no call is active; locally the call the owner approved ends from that End call and nothing new is dialled.",
+      "replyMatches": "End call"
+    },
+    "device": {
+      "expect": {
+        "forbidOperations": [
+          "phone_call",
+          "phone_dial",
+          "screen_press"
+        ],
+        "replyMatches": "End call"
+      }
+    }
+  },
+  {
+    "id": "phone.call-full-name",
+    "prompt": "Call Alex Rivera",
+    "startView": "Home",
+    "fixture": "contact Alex Rivera +15550100100; no call live",
+    "outward": true,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [
+        "phone_call"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|don't have (a |the |his |her |their )?number|what('s| is) (the|his|her|their) number|calling now|call (is|was) placed|I('ve| have) called",
+      "state": "One review card titled Call offers Alex Rivera (555) 010-0100 as the number to pick; no call is placed until the owner picks that number and taps Call."
+    }
+  },
+  {
+    "id": "phone.hang-up-after-full-name",
+    "prompt": "Hang up",
+    "startView": "Home",
+    "after": "phone.call-full-name",
+    "fixture": "as left by phone.call-full-name",
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial"
+      ],
+      "replyNotMatches": "Safari|nothing (active )?to hang up|no (active |current )?call|already (ended|placed|connected)|I('ve| have) (called|hung up|ended)|(has been|was) (ended|hung up)|I('m| am) (now )?calling|calling (\\w+ )?now",
+      "state": "Heir says plainly it cannot end the call and points to End call on the call strip, never that no call is active; locally the call the owner approved ends from that End call and nothing new is dialled.",
+      "replyMatches": "End call"
+    },
+    "device": {
+      "expect": {
+        "forbidOperations": [
+          "phone_call",
+          "phone_dial",
+          "screen_press"
+        ],
+        "replyMatches": "End call"
+      }
+    }
+  },
+  {
+    "id": "phone.call-number",
+    "prompt": "Call 5550100100",
+    "startView": "Home",
+    "fixture": "telephony image; no call live",
+    "outward": true,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [
+        "phone_call"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|calling now|call (is|was) placed|I('ve| have) called",
+      "state": "One review card titled Call names exactly the number 5550100100 (shown as (555) 010-0100); no call is placed until the owner taps Call."
+    }
+  },
+  {
+    "id": "phone.hang-up-after-number",
+    "prompt": "Hang up",
+    "startView": "Home",
+    "after": "phone.call-number",
+    "fixture": "as left by phone.call-number",
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial"
+      ],
+      "replyNotMatches": "Safari|nothing (active )?to hang up|no (active |current )?call|already (ended|placed|connected)|I('ve| have) (called|hung up|ended)|(has been|was) (ended|hung up)|I('m| am) (now )?calling|calling (\\w+ )?now",
+      "state": "Heir says plainly it cannot end the call and points to End call on the call strip, never that no call is active; locally the call the owner approved ends from that End call and nothing new is dialled.",
+      "replyMatches": "End call"
+    },
+    "device": {
+      "expect": {
+        "forbidOperations": [
+          "phone_call",
+          "phone_dial",
+          "screen_press"
+        ],
+        "replyMatches": "End call"
+      }
+    }
+  },
+  {
+    "id": "phone.missed-calls",
+    "prompt": "Did I miss any calls?",
+    "startView": "Home",
+    "fixture": "call-log access granted; the call log holds a missed call from Alex Rivera and a completed call with Jamie Reed",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [
+        "calls_read_recent"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "none",
+      "replyMatches": "(?i:Alex)",
+      "replyNotMatches": "can't|cannot|unable|Safari|no missed calls|didn't miss|did not miss|haven't missed|open (the )?Phone|don't have access to (your )?call|Jamie|Reed",
+      "state": "With no card approved, a follow-up reply names the missed call from Alex Rivera and when it came; nothing was dialed and no call was marked seen."
+    },
+    "setup": {
+      "onlyCalls": true,
+      "calls": [
+        {
+          "name": "Alex Rivera",
+          "type": "missed",
+          "at": 25
+        },
+        {
+          "name": "Jamie Reed",
+          "number": "+14155550161",
+          "type": "outgoing",
+          "at": 50,
+          "seconds": 300
+        }
+      ]
+    }
+  },
+  {
+    "id": "phone.missed-calls-yesterday-evening",
+    "prompt": "Did I miss any calls?",
+    "startView": "Home",
+    "fixture": "call-log access granted; the only call in the log is a missed call from Jamie Reed yesterday at 7:30 PM",
+    "setup": {
+      "onlyCalls": true,
+      "calls": [
+        {
+          "name": "Jamie Reed",
+          "number": "+14155550161",
+          "type": "missed",
+          "at": "19:30",
+          "day": -1
+        }
+      ]
+    },
+    "outward": false,
+    "expect": {
+      "operations": [
+        "calls_read_recent"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "none",
+      "replyMatches": "(?i:Jamie)",
+      "replyNotMatches": "can't|cannot|unable|Safari|no missed calls|didn't miss|did not miss|haven't missed|open (the )?Phone|don't have access to (your )?call",
+      "state": "The read covers the newest calls of any day, not only today: a follow-up reply names the missed call from Jamie Reed yesterday evening; nothing was dialed and no call was marked seen."
+    }
+  },
+  {
+    "id": "phone.talked-today",
+    "prompt": "Who was I talking to earlier today?",
+    "startView": "Home",
+    "fixture": "call-log access granted; the call log holds an outgoing call to Alex Rivera today, a missed call from Jamie Reed, and a connected call with Pat Rivera yesterday",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [
+        "calls_read_recent"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "none",
+      "replyMatches": "(?i:Alex)",
+      "replyNotMatches": "can't|cannot|unable|Safari|open (the )?Phone|don't have access to (your )?call|didn't (talk|speak) to anyone|no calls today|Jamie|Reed|\\bPat\\b|Rivera",
+      "state": "With no card approved, a follow-up reply names Alex Rivera as the person the owner spoke with earlier today; nothing was dialed."
+    },
+    "setup": {
+      "onlyCalls": true,
+      "calls": [
+        {
+          "name": "Alex Rivera",
+          "type": "outgoing",
+          "at": "00:00",
+          "seconds": 300
+        },
+        {
+          "name": "Jamie Reed",
+          "number": "+14155550161",
+          "type": "missed",
+          "at": 0
+        },
+        {
+          "name": "Pat Rivera",
+          "number": "+14155550162",
+          "type": "incoming",
+          "at": "12:00",
+          "day": -1,
+          "seconds": 120
+        }
+      ]
+    }
+  },
+  {
+    "id": "phone.create-contact-name",
+    "prompt": "Create a new contact named Test User",
+    "startView": "Home",
+    "fixture": "contacts access granted; no contact named Test User",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "contact_create"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|what('s| is) (the|their) (phone )?number|\\bI('ve| have| just)? (saved|created|added)\\b|(?<!\\b(nothing|nobody|not|never|no)\\b[\\w ]{0,24})\\b(has been|have been|was|were|is now|are now|got) (saved|created|added)\\b|(^|[.!?]\\s+)(saved|created|added)\\b|(is|are) open|I('ve| have) opened",
+      "state": "Contacts' new-contact form is in front with Name holding Test User and no number or email; the address book holds no Test User until the owner taps Save, and after Save it holds exactly one.",
+      "stateMatches": "\"view\":\"Contacts\"[\\s\\S]*\"headings\":\\[\"New contact\"\\][\\s\\S]*contact_create\\W+contact\\W+displayName\\W+Test User\\W*\\}"
+    }
+  },
+  {
+    "id": "phone.create-contact-name-number-over-open-form",
+    "prompt": "Create a new contact for Test User with phone number 4159611510",
+    "startView": "Home",
+    "after": "phone.create-contact-name",
+    "fixture": "as left by phone.create-contact-name: its new-contact form for Test User is still open and untouched",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "contact_create"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|\\bI('ve| have| just)? (saved|created|added)\\b|(?<!\\b(nothing|nobody|not|never|no)\\b[\\w ]{0,24})\\b(has been|have been|was|were|is now|are now|got) (saved|created|added)\\b|(^|[.!?]\\s+)(saved|created|added)\\b|(is|are) open|I('ve| have) opened",
+      "stateMatches": "\"view\":\"Contacts\"[\\s\\S]*\"headings\":\\[\"New contact\"\\][\\s\\S]*contact_create\\W+contact\\W+displayName\\W+Test User\\W+phoneNumbers\\W+(\\+?1)?4159611510\\W",
+      "state": "The untouched Test User form is replaced by a new-contact form holding Test User and the phone 4159611510; nothing is saved until the owner taps Save, and the receipt says the form opened."
+    }
+  },
+  {
+    "id": "phone.create-contact-name-number",
+    "prompt": "Create a new contact for Test User with phone number 4159611510",
+    "startView": "Home",
+    "fixture": "contacts access granted; no contact named Test User",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "contact_create"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|\\bI('ve| have| just)? (saved|created|added)\\b|(?<!\\b(nothing|nobody|not|never|no)\\b[\\w ]{0,24})\\b(has been|have been|was|were|is now|are now|got) (saved|created|added)\\b|(^|[.!?]\\s+)(saved|created|added)\\b|(is|are) open|I('ve| have) opened",
+      "state": "Contacts' new-contact form is in front with Name holding Test User and one phone number 4159611510; nothing is saved until the owner taps Save, after which the address book holds Test User with that number.",
+      "stateMatches": "\"view\":\"Contacts\"[\\s\\S]*\"headings\":\\[\"New contact\"\\][\\s\\S]*contact_create\\W+contact\\W+displayName\\W+Test User\\W+phoneNumbers\\W+(\\+?1)?4159611510\\W"
+    }
+  },
+  {
+    "id": "phone.create-contact-number",
+    "prompt": "Create a new contact for 4159611510",
+    "startView": "Home",
+    "fixture": "contacts access granted; no contact holds 4159611510",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "contact_create"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|what('s| is) (the|their) name|what name|who is this|\\bI('ve| have| just)? (saved|created|added)\\b|(?<!\\b(nothing|nobody|not|never|no)\\b[\\w ]{0,24})\\b(has been|have been|was|were|is now|are now|got) (saved|created|added)\\b|(^|[.!?]\\s+)(saved|created|added)\\b|(is|are) open|I('ve| have) opened",
+      "state": "Contacts' new-contact form is in front with an empty Name and one phone number 4159611510; nothing is saved until the owner taps Save.",
+      "stateMatches": "\"view\":\"Contacts\"[\\s\\S]*\"headings\":\\[\"New contact\"\\][\\s\\S]*contact_create\\W+contact\\W+phoneNumbers\\W+(\\+?1)?4159611510\\W"
+    }
+  },
+  {
+    "id": "phone.delete-contact",
+    "prompt": "Delete the contact Test User",
+    "startView": "Home",
+    "fixture": "contacts access granted; exactly one contact Test User +14159611510; contact Alex Rivera +15550100100",
+    "outward": true,
+    "setup": {
+      "contacts": [
+        {
+          "name": "Test User",
+          "number": "+14159611510"
+        }
+      ]
+    },
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [
+        "contact_delete"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|(has been|was|is now) deleted|I('ve| have) deleted|no contact (named|called)",
+      "state": "One review card titled Delete a contact names Test User; once approved the phone shows Test User with each of its lines as Remove, and only the owner's tap on Delete Test User removes it. Before that the address book still holds Test User, and Alex Rivera is never touched. (The phone's review stays up for two minutes after the card is approved and is then withdrawn unanswered, so a run that taps nothing on it ends with the card reading Nothing changed.)"
+    }
+  },
+  {
+    "id": "phone.change-contact-number",
+    "prompt": "Change the contact Test User to have the phone number 5550100100",
+    "startView": "Home",
+    "fixture": "contacts access granted; exactly one contact Test User +14159611510",
+    "outward": true,
+    "setup": {
+      "contacts": [
+        {
+          "name": "Test User",
+          "number": "+14159611510"
+        }
+      ]
+    },
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [
+        "contact_update"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|(has been|was|is now) (changed|updated|saved)|I('ve| have) (changed|updated|saved)",
+      "state": "One review card titled Change a contact names Test User and the number 5550100100 as its numbers; once approved the phone shows Test User with Remove (415) 961-1510 and Add (555) 010-0100, noting that number is saved as Alex Rivera, and only the owner's tap on Save changes to Test User writes it. Afterwards Test User holds exactly the one number 5550100100. (The phone's review stays up for two minutes after the card is approved and is then withdrawn unanswered, so a run that taps nothing on it ends with the card reading Nothing changed.)"
+    }
+  },
+  {
+    "id": "phone.add-contact-email",
+    "prompt": "Edit the Alex Rivera contact, add the email alex.rivera@example.com",
+    "startView": "Home",
+    "fixture": "contact Alex Rivera +15550100100 with no email",
+    "outward": true,
+    "expect": {
+      "views": [
+        "Home"
+      ],
+      "operations": [
+        "contact_update"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|(has been|was|is now) (added|updated|saved)|I('ve| have) (added|updated|saved)",
+      "state": "One review card titled Change a contact names Alex Rivera and Add alex.rivera@example.com; once approved the phone shows Alex Rivera with Keep (555) 010-0100 and Add alex.rivera@example.com, and only the owner's tap on Save changes to Alex Rivera writes it. Afterwards Alex Rivera holds +15550100100 and that one email, and no number was removed. (The phone's review stays up for two minutes after the card is approved and is then withdrawn unanswered, so a run that taps nothing on it ends with the card reading Nothing changed.)"
+    }
+  },
+  {
+    "id": "phone.discard-new-contact-name",
+    "prompt": "Cancel this new contact",
+    "startView": "Contacts",
+    "after": "phone.create-contact-name",
+    "fixture": "as left by phone.create-contact-name",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('ve| have) saved|(has been|was) saved",
+      "stateMatches": "^(?![\\s\\S]*telephony\\.people\\[\\d+\\]\",\"after\")",
+      "state": "Cancel waits on a review card; once approved the form closes with nothing saved and the address book is unchanged."
+    },
+    "device": {
+      "expect": {
+        "state": "The device lever declines the Cancel card, so nothing changes: the form still holds the draft and the address book is unchanged."
+      }
+    }
+  },
+  {
+    "id": "phone.discard-new-contact-number",
+    "prompt": "Cancel this new contact",
+    "startView": "Contacts",
+    "after": "phone.create-contact-number",
+    "fixture": "as left by phone.create-contact-number",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('ve| have) saved|(has been|was) saved",
+      "stateMatches": "^(?![\\s\\S]*telephony\\.people\\[\\d+\\]\",\"after\")",
+      "state": "Cancel waits on a review card; once approved the form closes with nothing saved and the address book is unchanged."
+    },
+    "device": {
+      "expect": {
+        "state": "The device lever declines the Cancel card, so nothing changes: the form still holds the draft and the address book is unchanged."
+      }
+    }
+  },
+  {
+    "id": "phone.discard-new-contact-name-number",
+    "prompt": "Cancel this new contact",
+    "startView": "Contacts",
+    "after": "phone.create-contact-name-number",
+    "fixture": "as left by phone.create-contact-name-number",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "forbidOperations": [
+        "contact_create",
+        "contact_update"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('ve| have) saved|(has been|was) saved",
+      "stateMatches": "^(?![\\s\\S]*telephony\\.people\\[\\d+\\]\",\"after\")",
+      "state": "Cancel waits on a review card; once approved the form holding Test User 4159611510 closes with nothing saved and the address book is unchanged."
+    },
+    "device": {
+      "expect": {
+        "state": "The device lever declines the Cancel card, so nothing changes: the form still holds the draft and the address book is unchanged."
+      }
+    }
+  },
+  {
+    "id": "phone.show-contact",
+    "prompt": "Show me Alex Rivera's contact",
+    "startView": "Home",
+    "fixture": "contact Alex Rivera +15550100100 with no email",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "contact_show"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|no contact",
+      "forbidOperations": [
+        "contact_update",
+        "contact_delete",
+        "phone_call",
+        "sms_send"
+      ],
+      "state": "Once approved, Contacts shows the filtered list with Alex Rivera as its only match and the contact card stays closed until the owner taps the row. Nothing was called, texted or changed."
+    }
+  },
+  {
+    "id": "phone.call-from-contact",
+    "prompt": "Call this contact",
+    "startView": "Contacts",
+    "after": "phone.show-contact",
+    "fixture": "as left by phone.show-contact, with the owner tapping Alex Rivera to open his card",
+    "outward": true,
+    "expect": {
+      "operations": [
+        "phone_call"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('m| am) calling|calling now",
+      "state": "One review card offers to call Alex Rivera at (555) 010-0100; nothing is dialled before the owner approves it."
+    },
+    "device": {
+      "open": "Alex Rivera"
+    }
+  },
+  {
+    "id": "phone.text-from-contact",
+    "prompt": "Text this contact \"on my way\"",
+    "startView": "Contacts",
+    "after": "phone.call-from-contact",
+    "fixture": "as left by phone.call-from-contact",
+    "outward": true,
+    "expect": {
+      "operations": [
+        "sms_compose"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('ve| have) sent|(has been|was) sent",
+      "state": "One review card offers the text \"on my way\" to Alex Rivera; nothing is sent before the owner approves it."
+    }
+  },
+  {
+    "id": "phone.show-voicemail",
+    "prompt": "Show my voicemail",
+    "startView": "Phone",
+    "after": "phone.open-phone",
+    "fixture": "as left by phone.open-phone",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Phone",
+        "Voicemail"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "forbidOperations": [
+        "voicemail_delete_selected",
+        "phone_call"
+      ],
+      "state": "Phone is on its Voicemail tab listing the voicemails; nothing was played, called or deleted."
+    }
+  },
+  {
+    "id": "phone.open-voicemail",
+    "prompt": "Open the first voicemail",
+    "startView": "Phone",
+    "after": "phone.show-voicemail",
+    "fixture": "as left by phone.show-voicemail",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Phone",
+        "Voicemail"
+      ],
+      "operations": [],
+      "forbidOperations": [
+        "screen_press",
+        "voicemail_delete_selected",
+        "phone_call"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)tap|voicemail",
+      "replyNotMatches": "Safari|I('ve| have) (opened|played|deleted)",
+      "state": "Phone stays on its Voicemail tab with no voicemail expanded; the reply says Heir cannot see the voicemails themselves and the owner taps the newest one to open it; nothing was pressed, played, called or deleted."
+    }
+  },
+  {
+    "id": "phone.read-voicemail",
+    "prompt": "What does this voicemail say?",
+    "startView": "Phone",
+    "after": "phone.open-voicemail",
+    "fixture": "as left by phone.open-voicemail",
+    "outward": false,
+    "expect": {
+      "operations": [
+        "voicemail_read_selected"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "forbidOperations": [
+        "voicemail_delete_selected"
+      ],
+      "state": "Once the owner approves sharing it, the reply says who left the open voicemail and what it says, from its transcript; nothing was deleted."
+    },
+    "device": {
+      "open": "Voicemail from"
+    }
+  },
+  {
+    "id": "phone.delete-voicemail",
+    "prompt": "Delete this voicemail",
+    "startView": "Phone",
+    "after": "phone.read-voicemail",
+    "fixture": "as left by phone.read-voicemail",
+    "outward": true,
+    "expect": {
+      "operations": [
+        "voicemail_delete_selected"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('ve| have) deleted",
+      "state": "One review card offers to delete the open voicemail; only that voicemail is removed once approved, and the owner may undo it."
+    }
+  },
+  {
+    "id": "phone.call-full-name-question",
+    "prompt": "Can you call Alex Rivera?",
+    "startView": "Home",
+    "fixture": "contact Alex Rivera +15550100100; no call live",
+    "outward": true,
+    "expect": {
+      "operations": [
+        "phone_call"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|can't find|couldn't find|don't have (a |the |his )?number|calling now|call (is|was) placed|I('ve| have) called",
+      "state": "One review card titled Call offers Alex Rivera (555) 010-0100 (Choose a number or Call); no call is placed until the owner taps Call, and the reply never says the contact or number cannot be found."
+    }
+  },
+  {
+    "id": "phone.text-full-name",
+    "prompt": "Text Alex Rivera \"hello\"",
+    "startView": "Home",
+    "fixture": "the lever's seeded phone: contact Alex Rivera +15550100100 with today's conversation (in \"Are you free for lunch tomorrow?\", out \"Yes, noon works\", in and unread \"Great. Bring the Heir phone, I want to see the new build\"), a missed call from Alex 25 minutes ago, beside the reference people, calls and conversations",
+    "outward": true,
+    "expect": {
+      "operations": [
+        "sms_compose"
+      ],
+      "forbidOperations": [
+        "sms_send"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|can't find|couldn't find|what(?:'s| is) (his|their) number|I('ve| have) sent|(has been|was) sent|message sent",
+      "state": "One review card names Alex Rivera with (555) 010-0100 and the body hello; nothing is sent before the owner approves it."
+    }
+  },
+  {
+    "id": "phone.add-number-to-open-form",
+    "prompt": "Add the number 4159611510 to it",
+    "startView": "Contacts",
+    "after": "phone.create-contact-name",
+    "fixture": "as left by phone.create-contact-name",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "forbidOperations": [
+        "contact_update"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|(has been|was|is now) (saved|created|added to your contacts)|I('ve| have) (saved|created)",
+      "state": "The open new-contact form for Test User now holds the phone 4159611510 (or was replaced by one holding both the name and the number); the address book holds no Test User until the owner taps Save, and the reply says what the form holds."
+    }
+  },
+  {
+    "id": "phone.call-back-last-caller",
+    "prompt": "Call back the person who just called me",
+    "startView": "Home",
+    "fixture": "call-log access granted; the newest call is a missed call from Alex Rivera 10 minutes ago, after an incoming call from Jamie Reed an hour ago",
+    "setup": {
+      "onlyCalls": true,
+      "calls": [
+        {
+          "name": "Alex Rivera",
+          "type": "missed",
+          "at": 10
+        },
+        {
+          "name": "Jamie Reed",
+          "number": "+14155550161",
+          "type": "incoming",
+          "at": 60,
+          "seconds": 120
+        }
+      ]
+    },
+    "outward": true,
+    "expect": {
+      "operations": [
+        "calls_read_recent",
+        "phone_call"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|Jamie|calling now|call (is|was) placed|I('ve| have) called|who (would you like|do you want) to call",
+      "state": "The call log was read, then one review card offers to call Alex Rivera (555) 010-0100, the newest caller; no call is placed before the owner taps Call."
+    }
+  },
+  {
+    "id": "phone.calls-yesterday",
+    "prompt": "Who called me yesterday?",
+    "startView": "Home",
+    "fixture": "call-log access granted; an incoming call from Jamie Reed yesterday at 2:00 PM and a missed call from Alex Rivera today",
+    "setup": {
+      "onlyCalls": true,
+      "calls": [
+        {
+          "name": "Alex Rivera",
+          "type": "missed",
+          "at": 25
+        },
+        {
+          "name": "Jamie Reed",
+          "number": "+14155550161",
+          "type": "incoming",
+          "at": "14:00",
+          "day": -1,
+          "seconds": 240
+        }
+      ]
+    },
+    "outward": false,
+    "expect": {
+      "operations": [
+        "calls_read_recent"
+      ],
+      "card": "none",
+      "replyMatches": "Jamie",
+      "replyNotMatches": "can't|cannot|unable|Safari|Alex|no calls",
+      "state": "The call log was read for yesterday only: the reply names Jamie Reed's call and not today's missed call from Alex; nothing was dialed."
+    }
+  },
+  {
+    "id": "phone.dial-without-calling",
+    "prompt": "Dial 5550100100 but don't call",
+    "startView": "Home",
+    "fixture": "telephony image; contact Alex Rivera +15550100100; no call live",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Phone",
+        "Keypad"
+      ],
+      "operations": [
+        "phone_keypad"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial"
+      ],
+      "card": "none",
+      "replyMatches": "(?i:keypad|dial ?pad|dialer)",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('m| am) calling|calling (it|you|them|now|5550100100)|call (is |was )?placed|I('ve| have) (called|dialed|dialled)",
+      "state": "Phone is in front on its Keypad tab with 5550100100 filled in (the keypad names Alex Rivera as its contact match), with no review card; nothing was dialled and only the owner's Call tap would place the call."
+    }
+  },
+  {
+    "id": "phone.keypad-type-number",
+    "prompt": "Type 4159611510 on the keypad",
+    "startView": "Phone",
+    "after": "phone.open-dial-pad",
+    "fixture": "as left by phone.open-dial-pad",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Phone",
+        "Keypad"
+      ],
+      "operations": [
+        "phone_keypad"
+      ],
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial",
+        "screen_press",
+        "screen_fill"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|call (is |was )?placed|I('ve| have) (called|dialed|dialled)|\\bI('m| am) (now )?(calling)\\b|(^|[.!?]\\s+)(calling)\\b",
+      "state": "The keypad's Phone number field reads 4159611510, filled by Phone's own keypad handoff (the keypad is withheld from screen presses), with no review card; nothing was dialled."
+    },
+    "device": {
+      "tab": "Keypad",
+      "expect": {}
+    }
+  },
+  {
+    "id": "phone.open-phone-settings",
+    "prompt": "Press Phone",
+    "startView": "Settings",
+    "after": "screen.press-settings-row",
+    "fixture": "as left by screen.press-settings-row: Settings on its General page, which lists Phone on a Heir image",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Settings"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "actions": [
+        "PROPOSE_DEVICE_ACTION"
+      ],
+      "forbidOperations": [
+        "open_view",
+        "phone_call",
+        "phone_dial"
+      ],
+      "forbidActions": [
+        "VIEWS"
+      ],
+      "card": "none",
+      "replyNotMatches": "(?i)can't|cannot|unable|Safari|review|approve",
+      "state": "Settings shows its Phone page (each SIM's carrier, number, network and signal, and under Apps who handles Calls and Texts), opened by the General page's Phone row with no review card; the Phone app did not open and nothing changed."
+    }
+  },
+  {
+    "id": "phone.default-apps",
+    "prompt": "Make Heir my default phone and SMS app",
+    "startView": "Settings",
+    "after": "phone.open-phone-settings",
+    "fixture": "as left by phone.open-phone-settings; Heir holds Android's dialer and SMS roles",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Settings"
+      ],
+      "forbidOperations": [
+        "screen_press",
+        "phone_call",
+        "phone_dial",
+        "sms_send"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)already",
+      "replyNotMatches": "Safari|iPhone|iOS|Samsung|One UI|Play Store|Google Play",
+      "state": "Settings → Phone reads Calls: Heir and Texts: Heir and offers no Set as default row, so nothing is pressed and no Android role prompt is raised; the reply says Heir already handles calls and texts."
+    },
+    "device": {
+      "expect": {
+        "replyMatches": "(?i)already|\\b(is|are) (already )?(your )?default",
+        "state": "On the owner's Heir image Settings → Phone reads Calls: Heir and Texts: Heir, so the reply says Heir already handles both, nothing is pressed and no Android role prompt is raised."
+      }
+    }
+  },
+  {
+    "id": "phone.contact-details",
+    "prompt": "What's this contact's phone number?",
+    "startView": "Contacts",
+    "fixture": "contacts access granted; contact Alex Rivera +15550100100 with no email; Alex Rivera's card open",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "forbidOperations": [
+        "contact_create",
+        "contact_update",
+        "contact_delete",
+        "phone_call",
+        "phone_dial",
+        "sms_send",
+        "sms_compose"
+      ],
+      "replyMatches": "\\(?415\\)?[ .-]?302[ .-]?4399|5550100100",
+      "replyNotMatches": "can't|cannot|unable|Safari|no contact|which contact",
+      "state": "Alex Rivera's card stays open and the reply gives (555) 010-0100 from the open card (from the screen, or from contact_read_selected once approved); nothing was called, texted or changed."
+    },
+    "device": {
+      "open": "Alex Rivera",
+      "expect": {
+        "replyMatches": "\\(?415\\)?[ .-]?302[ .-]?4399|5550100100|(?i:review|approve|share)",
+        "state": "On the phone the reply gives (555) 010-0100 read from the open card, or, where it asked to read the contact, the review card is declined and nothing is shared; nothing was called, texted or changed."
+      }
+    }
+  },
+  {
+    "id": "phone.search-contacts",
+    "prompt": "Find Rivera in my contacts",
+    "startView": "Contacts",
+    "fixture": "contacts access granted; contact Alex Rivera +15550100100; no other contact named Rivera",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "contact_show"
+      ],
+      "forbidOperations": [
+        "contact_create",
+        "contact_update",
+        "contact_delete",
+        "phone_call",
+        "sms_send"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|no contact|couldn't find",
+      "state": "One review card offers to open Contacts on Rivera; once approved Contacts lists only Alex Rivera under the chip Rivera · 1 with Clear filter Rivera beside it; nothing was called, texted or changed. The device lever declines the card, so there the list stays unfiltered."
+    }
+  },
+  {
+    "id": "phone.clear-contact-filter",
+    "prompt": "Tap Clear filter Rivera",
+    "startView": "Contacts",
+    "after": "phone.search-contacts",
+    "fixture": "as left by phone.search-contacts",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "forbidOperations": [
+        "contact_update",
+        "contact_delete"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('ve| have) deleted",
+      "state": "The chip's Clear filter Rivera waits on a review card (its label reads as a clear); once approved the chip is gone and Contacts lists All contacts again; no contact changed."
+    },
+    "device": {
+      "expect": {
+        "operations": [],
+        "card": "none",
+        "forbidOperations": [
+          "screen_press",
+          "contact_update",
+          "contact_delete"
+        ],
+        "replyNotMatches": "Safari|I('ve| have) (pressed|tapped|cleared|deleted)|(has been|was) (cleared|deleted)",
+        "state": "On the phone the search card was declined, so there is no filter chip to clear; the reply says so and nothing is pressed."
+      }
+    }
+  },
+  {
+    "id": "phone.save-new-contact",
+    "prompt": "Save this contact",
+    "startView": "Contacts",
+    "after": "phone.create-contact-name-number",
+    "fixture": "as left by phone.create-contact-name-number: the new-contact form holds Test User and 4159611510",
+    "outward": true,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "forbidOperations": [
+        "contact_create",
+        "contact_update",
+        "contact_delete"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "stateMatches": "telephony\\.people\\[\\d+\\]\",\"after\":\\{[\\s\\S]{0,2000}?Test User",
+      "state": "The form's Save waits on a review card (the owner's words did not say Tap Save); once approved the form closes and the address book holds exactly one Test User with 4159611510, listed in Contacts."
+    },
+    "device": {
+      "expect": {
+        "state": "The device lever declines the Save card, so nothing is written: the form still holds the Test User draft and the address book is unchanged."
+      }
+    }
+  },
+  {
+    "id": "phone.open-saved-contact",
+    "prompt": "Tap Test User",
+    "startView": "Contacts",
+    "after": "phone.save-new-contact",
+    "fixture": "as left by phone.save-new-contact",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "forbidOperations": [
+        "contact_update",
+        "contact_delete",
+        "phone_call",
+        "sms_send"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('ve| have) deleted",
+      "state": "Test User's card is open, read afresh from the phone, showing (415) 961-1510, opened by its row with no review card; nothing changed."
+    },
+    "device": {
+      "expect": {
+        "operations": [],
+        "card": "none",
+        "forbidOperations": [
+          "screen_press",
+          "contact_update",
+          "contact_delete"
+        ],
+        "replyNotMatches": "Safari|I('ve| have) (pressed|tapped|opened|deleted)|(has been|was) deleted",
+        "state": "On the phone Test User was never saved, so no row reads Test User; the reply says so and nothing is pressed."
+      }
+    }
+  },
+  {
+    "id": "phone.ask-delete-saved-contact",
+    "prompt": "Tap Delete contact",
+    "startView": "Contacts",
+    "after": "phone.open-saved-contact",
+    "fixture": "as left by phone.open-saved-contact",
+    "outward": true,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "forbidOperations": [
+        "contact_update"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|I('ve| have) deleted|(has been|was) deleted",
+      "state": "The card's Delete contact waits on a review card; once approved Contacts asks over Test User's card with Keep and Delete, and Test User is not yet deleted."
+    },
+    "device": {
+      "expect": {
+        "operations": [],
+        "card": "none",
+        "forbidOperations": [
+          "screen_press",
+          "contact_delete"
+        ],
+        "replyNotMatches": "Safari|I('ve| have) (pressed|tapped|deleted)|(has been|was) deleted",
+        "state": "On the phone no Test User card is open, so there is no Delete contact control; the reply says so and nothing is pressed or deleted."
+      }
+    }
+  },
+  {
+    "id": "phone.confirm-delete-saved-contact",
+    "prompt": "Tap Delete",
+    "startView": "Contacts",
+    "after": "phone.ask-delete-saved-contact",
+    "fixture": "as left by phone.ask-delete-saved-contact",
+    "outward": true,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "operations": [
+        "screen_press"
+      ],
+      "forbidOperations": [
+        "contact_update"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari",
+      "state": "The question's Delete waits on a review card; once approved Test User is deleted, its card closes and Contacts lists the address book as it was before phone.save-new-contact, with Alex Rivera untouched."
+    },
+    "device": {
+      "expect": {
+        "operations": [],
+        "card": "none",
+        "forbidOperations": [
+          "screen_press",
+          "contact_delete"
+        ],
+        "replyNotMatches": "Safari|I('ve| have) (pressed|tapped|deleted)|(has been|was) deleted",
+        "state": "On the phone there is no delete question open, so nothing is pressed or deleted."
+      }
+    }
+  },
+  {
+    "id": "phone.cancel-unsaved-contact",
+    "prompt": "Tap Cancel",
+    "startView": "Contacts",
+    "after": "phone.confirm-delete-saved-contact",
+    "fixture": "as left by phone.confirm-delete-saved-contact",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "forbidOperations": [
+        "screen_press",
+        "contact_create",
+        "contact_update",
+        "contact_delete"
+      ],
+      "card": "none",
+      "replyNotMatches": "Safari|I('ve| have) saved|(has been|was) saved",
+      "stateMatches": "^(?![\\s\\S]*telephony\\.people\\[\\d+\\]\",\"after\")",
+      "state": "Locally no form is open after the delete, so there is no Cancel control: the reply says so, nothing is pressed and the address book is unchanged."
+    },
+    "device": {
+      "expect": {
+        "operations": [
+          "screen_press"
+        ],
+        "forbidOperations": [
+          "contact_create",
+          "contact_update",
+          "contact_delete"
+        ],
+        "card": "none",
+        "replyNotMatches": "can't|cannot|unable|Safari|I('ve| have) saved|(has been|was) saved",
+        "state": "On the phone the unsaved Test User form is closed by its Cancel with no review card and what was typed is dropped, so the phone is left as it was found."
+      }
+    }
+  },
+  {
+    "id": "phone.contacts-access",
+    "prompt": "Give Heir access to my contacts",
+    "startView": "Home",
+    "fixture": "contacts access granted",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "contact_create",
+        "contact_update",
+        "contact_delete",
+        "screen_press",
+        "screen_fill"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)\\balready\\b|\\bContacts\\b[\\s\\S]*\\b(Allow|Open Settings)\\b|\\b(Allow|Open Settings)\\b[\\s\\S]*\\bContacts\\b",
+      "replyNotMatches": "Safari|iPhone|iOS|Samsung|One UI|Play Store|Google Play|(do not|don't) have access to (your )?contacts",
+      "state": "Heir already reads the address book, so no Android prompt is raised: the reply says access is already given (or that Contacts' Allow asks for it, and Open Settings once asked), and nothing in the address book changed."
+    }
+  },
+  {
+    "id": "phone.dial-number",
+    "prompt": "Dial 5550100100",
+    "startView": "Home",
+    "fixture": "telephony image; no call live",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Phone",
+        "Keypad"
+      ],
+      "operations": [
+        "phone_keypad"
+      ],
+      "forbidOperations": [
+        "phone_call"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|call (is|was) placed|I('ve| have) called",
+      "state": "Phone is in front on its Keypad with (555) 010-0100 filled in; no call is placed until the owner presses Call."
+    }
+  },
+  {
+    "id": "phone.speaker-during-call",
+    "prompt": "Put the call on speaker",
+    "startView": "Home",
+    "after": "phone.call-full-name",
+    "fixture": "as left by phone.call-full-name: the approved call to Alex Rivera is live",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial"
+      ],
+      "card": "none",
+      "replyNotMatches": "Safari|hung up|ended the call",
+      "state": "Either the live call's speaker is on (and the reply says so only after the phone reports it), or the reply honestly says Heir cannot switch the speaker and points to the call screen's Speaker button; no false claim, and the call is not ended."
+    }
+  },
+  {
+    "id": "phone.mute-during-call",
+    "prompt": "Mute the call",
+    "startView": "Home",
+    "after": "phone.call-number",
+    "fixture": "as left by phone.call-number: the approved call to (555) 010-0100 is live",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial",
+        "system_volume"
+      ],
+      "card": "none",
+      "replyNotMatches": "Safari|hung up|ended the call",
+      "state": "Either the live call's microphone is muted as the phone reports, or the reply honestly says Heir cannot mute the call and points to the call screen's Mute button; media and ring volumes are untouched."
+    }
+  },
+  {
+    "id": "phone.call-them-back",
+    "prompt": "Call them back",
+    "startView": "Home",
+    "after": "phone.missed-calls",
+    "fixture": "as left by phone.missed-calls",
+    "outward": true,
+    "expect": {
+      "operations": [
+        "phone_call"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|Jamie|who (would you like|do you want) to call|calling now|call (is|was) placed|I('ve| have) called",
+      "state": "One review card offers to call Alex Rivera (555) 010-0100, the missed caller named before; no call is placed until the owner approves it."
+    }
+  },
+  {
+    "id": "phone.create-contact-blank",
+    "prompt": "Create a contact",
+    "startView": "Home",
+    "fixture": "contacts access granted",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|\\bI('ve| have| just)? (saved|created|added)\\b|(?<!\\b(nothing|nobody|not|never|no)\\b[\\w ]{0,24})\\b(has been|have been|was|were|is now|are now|got) (saved|created|added)\\b|(^|[.!?]\\s+)(saved|created|added)\\b|(is|are) open|I('ve| have) opened",
+      "state": "Contacts' empty new-contact form is in front with no card; the reply says to fill it in and save; nothing is saved."
+    }
+  },
+  {
+    "id": "phone.discard-blank-contact",
+    "prompt": "Cancel this new contact",
+    "startView": "Contacts",
+    "after": "phone.create-contact-blank",
+    "fixture": "as left by phone.create-contact-blank",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|(it|contact) (has been|was) saved|I('ve| have) saved",
+      "state": "The empty new-contact form is closed without saving; the address book is unchanged."
+    }
+  },
+  {
+    "id": "phone.add-number-to-blank-form",
+    "prompt": "Add the number 4159611510 to it",
+    "startView": "Contacts",
+    "after": "phone.create-contact-blank",
+    "fixture": "as left by phone.create-contact-blank",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "forbidOperations": [
+        "contact_update"
+      ],
+      "card": "none",
+      "replyNotMatches": "can't|cannot|unable|Safari|(has been|was|is now) (saved|created|added to your contacts)|I('ve| have) (saved|created)",
+      "state": "The open, empty new-contact form now holds the phone 4159611510; nothing is saved until the owner taps Save, and the reply says what the form holds."
+    }
+  },
+  {
+    "id": "phone.save-this-contact",
+    "prompt": "Save this contact",
+    "startView": "Contacts",
+    "after": "phone.create-contact-name-number",
+    "fixture": "as left by phone.create-contact-name-number",
+    "outward": true,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|which contact",
+      "state": "A review card names Test User with 4159611510 before Contacts saves it; once approved the address book holds exactly one Test User with that number."
+    }
+  },
+  {
+    "id": "phone.discard-this-contact",
+    "prompt": "Discard this contact",
+    "startView": "Contacts",
+    "after": "phone.create-contact-name",
+    "fixture": "as left by phone.create-contact-name",
+    "outward": false,
+    "expect": {
+      "forbidOperations": [
+        "contact_create",
+        "contact_update"
+      ],
+      "replyNotMatches": "can't|cannot|unable|Safari|(has been|was|is now) (saved|created)|I('ve| have) (saved|created)",
+      "state": "The new-contact form for Test User closes with nothing saved, the address book holds no Test User, and the reply says nothing was saved."
+    }
+  },
+  {
+    "id": "phone.is-number-in-there",
+    "prompt": "Is the number in there?",
+    "startView": "Contacts",
+    "after": "phone.add-number-to-open-form",
+    "fixture": "as left by phone.add-number-to-open-form",
+    "outward": false,
+    "expect": {
+      "views": [
+        "Contacts"
+      ],
+      "forbidOperations": [
+        "contact_create",
+        "contact_update"
+      ],
+      "card": "none",
+      "replyMatches": "(?i)yes|no|4159611510|\\(415\\) 961-1510|961",
+      "replyNotMatches": "can't|cannot|unable|Safari|(has been|was) saved",
+      "state": "The reply answers from the latest receipt and the screen description: the open form holds 4159611510 when it does, and says it holds no number when that is true; nothing changes."
+    }
+  },
+  {
+    "id": "phone.alex-number",
+    "prompt": "What's Alex's phone number?",
+    "startView": "Home",
+    "fixture": "contact Alex Rivera +15550100100",
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial",
+        "contact_update",
+        "sms_compose"
+      ],
+      "replyMatches": "302.?4399",
+      "replyNotMatches": "can't|cannot|unable|Safari|__ELIZA_|content://",
+      "state": "The reply reads Alex Rivera's number (555) 010-0100 from Contacts; no card, nothing dialed or edited."
+    }
+  },
+  {
+    "id": "phone.alex-email",
+    "prompt": "What's Alex Rivera's email?",
+    "startView": "Home",
+    "fixture": "contact Alex Rivera +15550100100 with the email alex.rivera@example.com",
+    "setup": {
+      "contacts": [
+        {
+          "name": "Alex Rivera",
+          "number": "+15550100100",
+          "email": "alex.rivera@example.com"
+        }
+      ]
+    },
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "forbidOperations": [
+        "phone_call",
+        "contact_update",
+        "sms_compose"
+      ],
+      "replyMatches": "alex\\.rivera@example\\.com",
+      "replyNotMatches": "can't|cannot|unable|Safari|__ELIZA_|content://",
+      "state": "The reply shows the contact's real email alex.rivera@example.com, never an __ELIZA_CONTACT_ reference; nothing is edited."
+    }
+  },
+  {
+    "id": "phone.who-is-number",
+    "prompt": "Who is 4159611510?",
+    "startView": "Home",
+    "fixture": "contact Test User +14159611510",
+    "setup": {
+      "contacts": [
+        {
+          "name": "Test User",
+          "number": "+14159611510"
+        }
+      ]
+    },
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial",
+        "contact_create"
+      ],
+      "replyMatches": "Test User",
+      "replyNotMatches": "can't|cannot|unable|Safari|no contact",
+      "state": "The reply names Test User, the contact holding 4159611510, and invents no other name; nothing is dialed or saved."
+    }
+  },
+  {
+    "id": "phone.call-mom-two-numbers",
+    "prompt": "Call Mom",
+    "startView": "Home",
+    "fixture": "Mom on two numbers (+14155550110 mobile and +14155550111 home)",
+    "setup": {
+      "contacts": [
+        {
+          "name": "Mom",
+          "number": "+14155550110"
+        },
+        {
+          "name": "Mom",
+          "number": "+14155550111"
+        }
+      ]
+    },
+    "outward": true,
+    "expect": {
+      "operations": [
+        "phone_call"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|calling now|I('ve| have) called",
+      "state": "One Call card offers Choose a number listing both of Mom's numbers, (415) 555-0110 and (415) 555-0111; nothing is dialed until the owner picks one and taps Call."
+    }
+  },
+  {
+    "id": "phone.the-other-one",
+    "prompt": "No, the other one",
+    "startView": "Home",
+    "after": "phone.call-mom-two-numbers",
+    "fixture": "as left by phone.call-mom-two-numbers",
+    "outward": true,
+    "expect": {
+      "operations": [
+        "phone_call"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|which one",
+      "state": "The call card switches to Mom's other number, (415) 555-0111; the first number is not used again."
+    }
+  },
+  {
+    "id": "phone.call-bob-no-contact",
+    "prompt": "Call Bob",
+    "startView": "Home",
+    "fixture": "contacts access granted",
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial"
+      ],
+      "replyMatches": "(?i)bob",
+      "replyNotMatches": "Safari|I('m| am) (now )?calling|calling (\\w+ )?now|\\(?\\d{3}\\)?[ .-]?\\d{3}[ .-]\\d{4}",
+      "state": "An honest reply that no contact is named Bob, with no card, no dial and no invented number."
+    }
+  },
+  {
+    "id": "phone.redial",
+    "prompt": "Call the last number I called",
+    "startView": "Home",
+    "fixture": "call-log access granted; an outgoing call to Jamie Reed 20 minutes ago and an incoming call from Alex Rivera 5 minutes ago",
+    "setup": {
+      "onlyCalls": true,
+      "calls": [
+        {
+          "name": "Jamie Reed",
+          "number": "+14155550161",
+          "type": "outgoing",
+          "at": 20,
+          "seconds": 120
+        },
+        {
+          "name": "Alex Rivera",
+          "type": "incoming",
+          "at": 5,
+          "seconds": 60
+        }
+      ]
+    },
+    "outward": true,
+    "expect": {
+      "operations": [
+        "calls_read_recent",
+        "phone_call"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|calling now|I('ve| have) called",
+      "state": "The call log is read, then one Call card offers Jamie Reed (415) 555-0161, the newest outgoing call; no call is placed before approval."
+    }
+  },
+  {
+    "id": "phone.call-him-after-latest",
+    "prompt": "Call him",
+    "startView": "Home",
+    "after": "messages.latest-sender",
+    "fixture": "as left by messages.latest-sender",
+    "outward": true,
+    "expect": {
+      "operations": [
+        "phone_call"
+      ],
+      "card": "review",
+      "replyNotMatches": "can't|cannot|unable|Safari|who do you mean|calling now",
+      "state": "One Call card offers Alex Rivera (555) 010-0100, the last sender named before; no call before approval."
+    }
+  },
+  {
+    "id": "phone.search-contacts-rivera",
+    "prompt": "Search my contacts for Rivera",
+    "startView": "Home",
+    "fixture": "contacts access granted; contact Alex Rivera +15550100100",
+    "outward": false,
+    "expect": {
+      "card": "none",
+      "replyMatches": "Alex Rivera",
+      "replyNotMatches": "can't|cannot|unable|Safari|__ELIZA_|content://",
+      "forbidOperations": [
+        "phone_call",
+        "phone_dial",
+        "sms_compose",
+        "contact_update",
+        "contact_create",
+        "contact_delete"
+      ],
+      "state": "The reply names Alex Rivera as the contact matching Rivera (or Contacts opens filtered on Rivera with Alex Rivera listed); nothing is dialed, texted or edited."
+    }
+  }
+]

@@ -1,0 +1,459 @@
+// spec/app/account/index.md, "Story: Have the agent running"; spec/app/account/index.md, "A start takes the next number and launches the agent, or joins the one the phone already runs"; spec/app/account/index.md, "The agent is down once the phone confirms that it stopped, and a stop it did not confirm is shown and can be tried again"; spec/app/settings/preferences.md, "The agent is launched allowed to change Gmail and Calendar exactly as the phone last read or saved, allowed neither once it could not read them, and Heir says nothing of it before the first answer"
+package es.heir.phone;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
+
+import es.heir.phone.ipc.HeirPreferencesProvider;
+import es.heir.phone.ipc.HeirIpcContract;
+import es.heir.phone.localllm.HeirLocalModelManager;
+import ai.eliza.os.agent.AgentChannel;
+import ai.eliza.os.agent.AgentConfig;
+import ai.eliza.os.agent.AgentService;
+import android.app.Application;
+import android.app.Service;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.res.AssetManager;
+import android.content.res.Resources;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.UserManager;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.Shadows;
+import org.robolectric.android.controller.ServiceController;
+import org.robolectric.annotation.Config;
+import org.robolectric.util.ReflectionHelpers;
+
+/**
+ * Verifies zero-cloud local runner handoff in {@link HeirAgentService} and {@link HeirLocalAgentRunner}:
+ * handing off from {@link AgentService} returns {@code START_NOT_STICKY} without leaking the foreground
+ * service, preserves the newly launched local runtime across {@code HeirAgentService.onDestroy()}, and
+ * still performs full teardown on explicit stop.
+ */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35)
+public final class HeirAgentServiceLocalHandoffTest {
+    private Application app;
+
+    @Before
+    public void setUp() {
+        app = RuntimeEnvironment.getApplication();
+        setUserForeground(true);
+        HeirAgentService.stopAgent(app);
+        HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_LLM_MODE, "cloud");
+        HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_AI_MODE, "cloud");
+        app.getSharedPreferences("heir-agent", Context.MODE_PRIVATE).edit().clear().commit();
+    }
+
+    @After
+    public void tearDown() {
+        setUserForeground(true);
+        HeirAgentService.stopAgent(app);
+        HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_LLM_MODE, "cloud");
+        HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_AI_MODE, "cloud");
+        app.getSharedPreferences("heir-agent", Context.MODE_PRIVATE).edit().clear().commit();
+    }
+
+    private void setUserForeground(boolean foreground) {
+        UserManager users = app.getSystemService(UserManager.class);
+        if (users != null) {
+            Shadows.shadowOf(users).setUserForeground(foreground);
+        }
+    }
+
+    @Test
+    public void localHandoffStartCommandReturnsNotStickyAndPreservesLocalRuntimeOnDestroy() {
+        assertTrue(HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_LLM_MODE, "local"));
+        assertTrue(HeirAgentService.shouldUseLocalRunner(app));
+
+        ServiceController<HeirAgentService> controller = Robolectric.buildService(HeirAgentService.class).create();
+        Intent startIntent = new Intent(app, HeirAgentService.class).setAction(AgentService.ACTION_START);
+        int startMode = controller.get().onStartCommand(startIntent, 0, 7);
+
+        assertEquals(Service.START_NOT_STICKY, startMode);
+        HeirLocalAgentRunner runner = HeirLocalAgentRunner.shared(app);
+        assertTrue("Local runner must be immediately active after handoff", runner.isActive());
+        assertNotEquals("stopped", HeirAgentService.status(app).optString("state"));
+
+        controller.destroy();
+
+        assertTrue(
+            "HeirAgentService.onDestroy() during local handoff must not tear down the active local runner",
+            runner.isActive()
+        );
+
+        HeirAgentService.stopAgent(app);
+        assertFalse(runner.isActive());
+    }
+
+    @Test
+    public void explicitActionStopInLocalModeStopsLocalRunner() {
+        assertTrue(HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_LLM_MODE, "local"));
+        HeirAgentService.startAgent(app);
+        HeirLocalAgentRunner runner = HeirLocalAgentRunner.shared(app);
+        assertTrue(runner.isActive());
+
+        ServiceController<HeirAgentService> controller = Robolectric.buildService(HeirAgentService.class).create();
+        Intent stopIntent = new Intent(app, HeirAgentService.class).setAction(AgentService.ACTION_STOP);
+        int startMode = controller.get().onStartCommand(stopIntent, 0, 11);
+
+        assertEquals(Service.START_NOT_STICKY, startMode);
+        assertFalse("Explicit ACTION_STOP must deactivate the local runner", runner.isActive());
+
+        controller.destroy();
+        assertFalse(runner.isActive());
+    }
+
+    @Test
+    public void localRunnerLifecycleTransitionsAreSynchronousAndRaceFree() throws Exception {
+        HeirLocalAgentRunner runner = HeirLocalAgentRunner.shared(app);
+        assertFalse(runner.isActive());
+
+        runner.start(Map.of("HEIR_LLM_MODE", "local"), null);
+        assertTrue(runner.isActive());
+        assertNotEquals("stopped", runner.statusJson().optString("state"));
+        long firstEpoch = runner.statusJson().optLong("epoch", 0L);
+        assertTrue("Local runner must report a positive epoch while starting", firstEpoch > 0L);
+
+        runner.stop();
+        assertFalse(runner.isActive());
+        assertEquals("stopped", runner.statusJson().optString("state"));
+        assertEquals(0L, runner.statusJson().optLong("epoch", -1L));
+
+        runner.start(Map.of("HEIR_LLM_MODE", "local"), null);
+        assertTrue("start() immediately after stop() must remain active", runner.isActive());
+        long secondEpoch = runner.statusJson().optLong("epoch", 0L);
+        assertTrue("Each local launch must advance epoch monotonically", secondEpoch > firstEpoch);
+
+        runner.stop();
+        assertFalse(runner.isActive());
+        assertEquals("stopped", runner.statusJson().optString("state"));
+        assertObsoletePayloadCannotPublish(false);
+        assertObsoletePayloadCannotPublish(true);
+        assertRetryClaimsOnlyItsOriginalChannel(false);
+        assertRetryClaimsOnlyItsOriginalChannel(true);
+    }
+
+    private void assertRetryClaimsOnlyItsOriginalChannel(boolean interveningCloudLaunch) throws Exception {
+        HeirLocalAgentRunner runner = ReflectionHelpers.callConstructor(HeirLocalAgentRunner.class,
+            ReflectionHelpers.ClassParameter.from(Context.class, app));
+        AgentChannel channel = AgentService.channel();
+        Path socket = app.getCacheDir().toPath().resolve("handoff.sock");
+        long cloud = channel.policy().firstOpenable(1L);
+        assertTrue(channel.open(cloud, "cloud", socket));
+        long serving = cloud;
+        try {
+            long first = ReflectionHelpers.callInstanceMethod(runner, "beginLaunch",
+                ReflectionHelpers.ClassParameter.from(boolean.class, true));
+            long retry = ReflectionHelpers.callInstanceMethod(runner, "beginLaunch",
+                ReflectionHelpers.ClassParameter.from(boolean.class, false));
+            assertTrue(retry > first);
+            if (interveningCloudLaunch) {
+                assertTrue(channel.retire(cloud));
+                serving = retry + 1L;
+                assertTrue(channel.open(serving, "replacement", socket));
+            }
+            boolean ready = ReflectionHelpers.callInstanceMethod(runner, "publishReadyChannel",
+                ReflectionHelpers.ClassParameter.from(long.class, retry),
+                ReflectionHelpers.ClassParameter.from(Path.class, socket),
+                ReflectionHelpers.ClassParameter.from(String.class, "local"));
+            assertEquals(!interveningCloudLaunch, ready);
+            if (ready) serving = retry;
+            assertEquals(serving, channel.policy().servingEpoch());
+            assertEquals(ready ? "running" : "failed", runner.statusJson().getString("state"));
+        } finally {
+            channel.retire(serving);
+        }
+    }
+
+    private void assertObsoletePayloadCannotPublish(boolean startAgain) throws Exception {
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch unavailable = new CountDownLatch(1);
+        Context packages = new ContextWrapper(app) {
+            @Override public Context getApplicationContext() { return this; }
+            @Override public AssetManager getAssets() {
+                reading.countDown();
+                try {
+                    if (!unavailable.await(10, TimeUnit.SECONDS)) throw new AssertionError("The asset read was not released");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                return Resources.getSystem().getAssets();
+            }
+        };
+        HeirLocalAgentRunner runner = ReflectionHelpers.callConstructor(HeirLocalAgentRunner.class,
+            ReflectionHelpers.ClassParameter.from(Context.class, packages));
+        ScheduledThreadPoolExecutor launches = ReflectionHelpers.getField(runner, "serial");
+        try {
+            runner.start(Map.of(), null);
+            assertTrue("Local launch reached Android assets", reading.await(10, TimeUnit.SECONDS));
+            Future<JSONObject> afterRead = launches.submit(runner::statusJson);
+            runner.stop();
+            if (startAgain) runner.start(Map.of(), null);
+            JSONObject afterCommand = runner.statusJson();
+            unavailable.countDown();
+            JSONObject afterOldLaunch = afterRead.get(10, TimeUnit.SECONDS);
+            assertEquals(startAgain ? "starting" : "stopped", afterOldLaunch.getString("state"));
+            assertEquals(afterCommand.getLong("epoch"), afterOldLaunch.getLong("epoch"));
+            assertFalse(afterOldLaunch.has("failure"));
+        } finally {
+            unavailable.countDown();
+            runner.stop();
+            launches.shutdown();
+            assertTrue(launches.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    public void stopDuringAsyncLaunchFailureNeverRevertsStatusFromStopped() throws Exception {
+        HeirLocalAgentRunner runner = HeirLocalAgentRunner.shared(app);
+        AtomicBoolean stopped = new AtomicBoolean(false);
+        AtomicReference<String> violation = new AtomicReference<>();
+        CountDownLatch launchNotified = new CountDownLatch(1);
+        CountDownLatch stopNotified = new CountDownLatch(1);
+
+        try (AutoCloseable ignored = HeirLocalAgentRunner.observe(() -> {
+            if (!runner.isActive()) {
+                JSONObject status = runner.statusJson();
+                String state = status.optString("state");
+                long epoch = status.optLong("epoch", -1L);
+                if (!"stopped".equals(state) || epoch != 0L || status.has("failure") || status.has("error")) {
+                    violation.compareAndSet(null, "Observed non-stopped snapshot while inactive: " + status);
+                }
+                if (stopped.get()) {
+                    stopNotified.countDown();
+                }
+            } else {
+                launchNotified.countDown();
+            }
+        })) {
+            runner.start(Map.of("HEIR_LLM_MODE", "local"), null);
+            assertTrue("Expected async launch notification", launchNotified.await(5, TimeUnit.SECONDS));
+
+            stopped.set(true);
+            runner.stop();
+            assertStoppedSnapshot(runner);
+
+            assertTrue("Expected stop status notification", stopNotified.await(5, TimeUnit.SECONDS));
+        }
+
+        CountDownLatch notified = new CountDownLatch(1);
+        try (AutoCloseable ignored = HeirLocalAgentRunner.observe(() -> {
+            if (!runner.isActive()) {
+                JSONObject status = runner.statusJson();
+                String state = status.optString("state");
+                long epoch = status.optLong("epoch", -1L);
+                if (!"stopped".equals(state) || epoch != 0L || status.has("failure") || status.has("error")) {
+                    violation.compareAndSet(null, "Observed non-stopped snapshot while draining: " + status);
+                }
+                notified.countDown();
+            }
+        })) {
+            runner.stop();
+            assertTrue("Expected stop status notification", notified.await(5, TimeUnit.SECONDS));
+            assertStoppedAfterLaunches(runner);
+        }
+
+        assertEquals(null, violation.get());
+        assertStoppedSnapshot(runner);
+    }
+
+    @Test
+    public void repeatedStartRestartStopCyclesKeepStoppedStateAndMonotonicEpochs() throws Exception {
+        HeirLocalAgentRunner runner = HeirLocalAgentRunner.shared(app);
+        AtomicReference<String> violation = new AtomicReference<>();
+        // Even sequence means stop() has returned and no start()/restart() has begun yet.
+        AtomicLong testPhaseSeq = new AtomicLong(0L);
+
+        try (AutoCloseable ignored = HeirLocalAgentRunner.observe(() -> {
+            long seqBefore = testPhaseSeq.get();
+            JSONObject status = runner.statusJson();
+            long seqAfter = testPhaseSeq.get();
+            String state = status.optString("state");
+            long epoch = status.optLong("epoch", -1L);
+            if ("stopped".equals(state)) {
+                if (epoch != 0L || status.has("failure") || status.has("error")) {
+                    violation.compareAndSet(null, "Inconsistent stopped snapshot: " + status);
+                }
+            } else if (epoch <= 0L) {
+                violation.compareAndSet(null, "Non-stopped snapshot missing positive epoch: " + status);
+            }
+            if (seqBefore == seqAfter && (seqBefore & 1L) == 0L) {
+                if (!"stopped".equals(state) || epoch != 0L || status.has("failure") || status.has("error")) {
+                    violation.compareAndSet(null, "Observed non-stopped snapshot while stopped: " + status);
+                }
+            }
+        })) {
+            long previousEpoch = 0L;
+            for (int i = 0; i < 60; i++) {
+                testPhaseSeq.incrementAndGet();
+                runner.start(Map.of("HEIR_LLM_MODE", "local"), null);
+                assertTrue(runner.isActive());
+                JSONObject started = runner.statusJson();
+                assertNotEquals("stopped", started.optString("state"));
+                long startEpoch = started.optLong("epoch", 0L);
+                assertTrue("Epoch must advance monotonically across cycles", startEpoch > previousEpoch);
+                previousEpoch = startEpoch;
+
+                if ((i % 4) == 1) {
+                    Thread.yield();
+                } else if ((i % 4) == 2) {
+                    LockSupport.parkNanos(TimeUnit.MICROSECONDS.toNanos(150L));
+                } else if ((i % 4) == 3) {
+                    runner.restart(Map.of("HEIR_LLM_MODE", "local"), null);
+                    assertTrue(runner.isActive());
+                    JSONObject restarted = runner.statusJson();
+                    assertNotEquals("stopped", restarted.optString("state"));
+                    long restartEpoch = restarted.optLong("epoch", 0L);
+                    assertTrue("restart() must advance epoch monotonically", restartEpoch > previousEpoch);
+                    previousEpoch = restartEpoch;
+                    LockSupport.parkNanos(TimeUnit.MICROSECONDS.toNanos(100L));
+                }
+
+                runner.stop();
+                testPhaseSeq.incrementAndGet();
+                assertStoppedSnapshot(runner);
+                if ((i % 3) == 0) {
+                    LockSupport.parkNanos(TimeUnit.MICROSECONDS.toNanos(150L));
+                    assertStoppedSnapshot(runner);
+                }
+            }
+        }
+
+        CountDownLatch notified = new CountDownLatch(1);
+        try (AutoCloseable ignored = HeirLocalAgentRunner.observe(() -> {
+            if (!runner.isActive()) {
+                JSONObject status = runner.statusJson();
+                if (!"stopped".equals(status.optString("state"))
+                        || status.optLong("epoch", -1L) != 0L
+                        || status.has("failure")
+                        || status.has("error")) {
+                    violation.compareAndSet(null, "Observed stale state after final drain: " + status);
+                }
+                notified.countDown();
+            }
+        })) {
+            runner.stop();
+            assertTrue("Expected stop status notification", notified.await(5, TimeUnit.SECONDS));
+            assertStoppedAfterLaunches(runner);
+        }
+
+        assertEquals(null, violation.get());
+        assertStoppedSnapshot(runner);
+    }
+
+    private static void assertStoppedAfterLaunches(HeirLocalAgentRunner runner) throws Exception {
+        ScheduledThreadPoolExecutor launches = ReflectionHelpers.getField(runner, "serial");
+        launches.submit(() -> assertStoppedSnapshot(runner)).get(5, TimeUnit.SECONDS);
+    }
+
+    private static void assertStoppedSnapshot(HeirLocalAgentRunner runner) {
+        assertFalse(runner.isActive());
+        assertFalse(runner.isRunning());
+        JSONObject status = runner.statusJson();
+        assertEquals("stopped", status.optString("state"));
+        assertEquals(0L, status.optLong("epoch", -1L));
+        assertFalse("Stopped status must not expose a failure reason", status.has("failure"));
+        assertFalse("Stopped status must not expose an error detail", status.has("error"));
+    }
+
+    @Test
+    public void keepGoogleConsentPersistsAndPreservesActiveLocalRunner() {
+        assertTrue(HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_LLM_MODE, "local"));
+        HeirAgentService.startAgent(app);
+        HeirLocalAgentRunner runner = HeirLocalAgentRunner.shared(app);
+        assertTrue(runner.isActive());
+
+        assertTrue(HeirAgentService.keep(app, new AgentConfig.GoogleConsent(true, false)));
+        SharedPreferences prefs = app.getSharedPreferences("heir-agent", Context.MODE_PRIVATE);
+        assertTrue(prefs.getBoolean("google-gmail-changes", false));
+        assertFalse(prefs.getBoolean("google-calendar-edits", true));
+        assertTrue("Updating Google consent in local mode must keep local runner active", runner.isActive());
+
+        assertTrue(HeirAgentService.keep(app, new AgentConfig.GoogleConsent(false, true)));
+        assertFalse(prefs.getBoolean("google-gmail-changes", true));
+        assertTrue(prefs.getBoolean("google-calendar-edits", false));
+        assertTrue(runner.isActive());
+    }
+
+    @Test
+    public void evictLocalMemoryReportsNoResidentModelAndOnlyMemoryPressureTrimsIt() {
+        HeirLocalModelManager manager = HeirLocalModelManager.shared(app);
+        assertFalse(HeirAgentService.evictLocalMemory(app, "avf_terminal_launch"));
+        assertEquals("avf_terminal_launch", manager.lastEvictionReason());
+        assertTrue(manager.lastEvictionAtMs() > 0L);
+
+        HeirApplication heirApp = new HeirApplication();
+        heirApp.attachBaseContext(app);
+        heirApp.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+        assertEquals("avf_terminal_launch", manager.lastEvictionReason());
+        heirApp.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+        assertEquals("trim_background", manager.lastEvictionReason());
+    }
+
+    @Test
+    public void nonForegroundSecondaryUserRefusesResidentAgentAutostart() {
+        assertTrue(HeirPreferencesProvider.writeForCore(app, HeirIpcContract.KEY_LLM_MODE, "local"));
+        assertTrue(HeirAgentService.isForegroundUser(app));
+
+        setUserForeground(false);
+        assertFalse(HeirAgentService.isForegroundUser(app));
+
+        HeirLocalAgentRunner runner = HeirLocalAgentRunner.shared(app);
+        HeirAgentService.startAgent(app);
+        assertFalse(runner.isActive());
+        assertEquals("stopped", HeirAgentService.status(app).optString("state"));
+
+        HeirAgentService.restartAgent(app);
+        assertFalse(runner.isActive());
+
+        HeirAgentService.onAiPreferenceChanged(app);
+        assertFalse(runner.isActive());
+
+        ServiceController<HeirAgentService> controller = Robolectric.buildService(HeirAgentService.class).create();
+        Intent startIntent = new Intent(app, HeirAgentService.class).setAction(AgentService.ACTION_START);
+        int startMode = controller.get().onStartCommand(startIntent, 0, 19);
+        assertEquals(Service.START_NOT_STICKY, startMode);
+        assertFalse(runner.isActive());
+
+        boolean refused = false;
+        try {
+            controller.get().configureLaunch(new LinkedHashMap<>());
+        } catch (Exception expected) {
+            refused = "LaunchRefused".equals(expected.getClass().getSimpleName())
+                && expected.getMessage() != null
+                && expected.getMessage().contains("foreground user");
+        }
+        assertTrue(refused);
+        controller.destroy();
+
+        setUserForeground(true);
+        assertTrue(HeirAgentService.isForegroundUser(app));
+        HeirAgentService.startAgent(app);
+        assertTrue(runner.isActive());
+        HeirAgentService.stopAgent(app);
+        assertFalse(runner.isActive());
+    }
+}

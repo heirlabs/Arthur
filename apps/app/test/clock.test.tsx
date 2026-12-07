@@ -1,0 +1,1119 @@
+// @vitest-environment happy-dom
+import type { ClockSnapshot } from "@repo/launcher-records";
+import { type Context, Effect, Layer, Schema, type Stream } from "effect";
+import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import { TestClock } from "effect/testing";
+import { afterEach, describe, expect, it } from "vitest";
+import * as ClockView from "../gen/app__clock.effect.vibe";
+import * as Alarms from "../gen/app__clock__alarms.effect.vibe";
+import * as Stopwatch from "../gen/app__clock__stopwatch.effect.vibe";
+import * as Timers from "../gen/app__clock__timers.effect.vibe";
+import * as World from "../gen/app__clock__world.effect.vibe";
+import * as Toasts from "../gen/app__notices__toasts.effect.vibe";
+import { Machine as Home } from "../gen/app__home.effect.vibe";
+import * as Shell from "../gen/app__shell.effect.vibe";
+import { at } from "../src/areas.ts";
+import alertOverlayArea from "../src/clock/alertOverlay.tsx";
+import clockCardsArea from "../src/clock/cards.tsx";
+import { WORLD_CITIES } from "../src/clock/cities.ts";
+import { deleteAlarmWithUndo } from "../src/clock/alarms.vibe";
+import clockArea from "../src/clock/index.tsx";
+import { createClockRecords } from "../src/clock/records.ts";
+import { activeClockRecords, activeClockTicks } from "../src/clock/shelf.vibe";
+import { syncClockNow } from "../src/clock/sync.vibe";
+import { nextAlarmFireAt } from "../src/clock/time.ts";
+import { fromAreas } from "../src/home/cards.vibe";
+import home from "../src/home/index.tsx";
+import { agentAt } from "../src/platform/agent.vibe";
+import { phoneClockAlerts } from "../src/platform/clock-alerts.vibe";
+import { cloudAt } from "../src/platform/cloud.vibe";
+import { pagePlatform } from "../src/platform/platform.vibe";
+import { button, choose, closeAll, drawn, fill, only, openOver, press, pressOnTop, seen, underAct, until } from "./heir.tsx";
+import { installClockScheduler, syncedClock } from "./fakes/clock.ts";
+import { plugIn } from "./fakes/phone.ts";
+import { answering, fetched } from "./fakes/routes.ts";
+
+underAct();
+
+interface RemoteClock {
+  snapshot: ClockSnapshot;
+  puts: number;
+  gets: number;
+  offline: boolean;
+  waitForPut: () => Promise<void>;
+  notifyPut: () => void;
+}
+
+function emptyRemote(nowMs: number): RemoteClock {
+  const waiters: (() => void)[] = [];
+  return {
+    snapshot: { version: 0, updatedAtMs: nowMs, alarms: [], timers: [], world: [], deletedAlarmIds: [], deletedTimerIds: [] },
+    puts: 0,
+    gets: 0,
+    offline: false,
+    waitForPut() {
+      return new Promise((resolve) => {
+        waiters.push(resolve);
+      });
+    },
+    notifyPut() {
+      for (const resolve of waiters.splice(0)) resolve();
+    },
+  };
+}
+
+function fakeHttp(answer: ReturnType<typeof answering>) {
+  return Layer.succeed(HttpClient.HttpClient, HttpClient.make((request, url, signal) => Effect.tryPromise({
+    try: () => fetched(answer, url, { method: request.method, headers: request.headers, body: request.body._tag === "Uint8Array" ? request.body.body : undefined, signal }),
+    catch: (cause) => new HttpClientError.HttpClientError({ reason: new HttpClientError.TransportError({ request, cause }) }),
+  }).pipe(Effect.map((response) => HttpClientResponse.fromWeb(request, response)))));
+}
+
+const withClock = [
+  ...only("home", "notice"),
+  at("view:Clock", () => Promise.resolve({ default: clockArea })),
+  at("overlay", () => Promise.resolve({ default: alertOverlayArea })),
+  at("home/cards", () => Promise.resolve({ default: clockCardsArea })),
+];
+
+function makePlatform(startMs: number, remote: RemoteClock) {
+  const agentAnswer = answering([
+    (request, url) => (request.method === "GET" && url.pathname === "/api/health" ? Response.json({ ready: true }) : undefined),
+    (request, url) => {
+      if (url.pathname !== "/api/heir/clock") return undefined;
+      if (remote.offline) return new Response("offline", { status: 503 });
+      if (request.method === "GET") {
+        remote.gets += 1;
+        return Response.json(remote.snapshot);
+      }
+      if (request.method === "PUT") {
+        remote.puts += 1;
+        return request.json().then((body: ClockSnapshot) => {
+          remote.snapshot = syncedClock(remote.snapshot, body, body.updatedAtMs);
+          remote.notifyPut();
+          return Response.json(remote.snapshot);
+        });
+      }
+      return undefined;
+    },
+  ]);
+  const cloudAnswer = answering([]);
+  return Layer.provideMerge(
+    pagePlatform(
+      Layer.provide(agentAt("http://agent.test"), fakeHttp(agentAnswer)),
+      Layer.provide(cloudAt("http://cloud.test"), fakeHttp(cloudAnswer)),
+    ),
+    Layer.provideMerge(Layer.effectDiscard(TestClock.setTime(startMs)), TestClock.layer()),
+  );
+}
+
+let scheduler: ReturnType<typeof installClockScheduler> | undefined;
+afterEach(async () => {
+  await closeAll();
+  scheduler?.unplug();
+  scheduler = undefined;
+  document.body.innerHTML = "";
+});
+
+async function mountClock(startMs: number, remote: RemoteClock, onDevice = false) {
+  const page = makePlatform(startMs, remote);
+  const platform = onDevice ? Layer.merge(page, phoneClockAlerts) : page;
+  const { heir, close } = await openOver(platform, withClock);
+  const runtime = clockArea.runtime(heir);
+  const currentShell = await heir.runtime.runPromise(Shell.Machine.use((m) => m.get()));
+  if (!Shell.showing(currentShell, "Clock")) {
+    await until(heir, home.runtime(heir), Home, (h) => h.tiles.load.status === "Loaded");
+    await press("Clock");
+  }
+  await until(heir, heir.runtime, Shell.Machine, (s) => Shell.showing(s, "Clock"));
+  await until(heir, runtime, ClockView.Machine, () => true);
+
+  const advance = async (ms: number) => {
+    await drawn(() => heir.runtime.runPromise(TestClock.adjust(ms)));
+  };
+  const waitFor = async <I, S>(key: Context.Key<I, { readonly changes: Stream.Stream<S> }>, ok: (state: S) => boolean) => {
+    await until(heir, runtime as never, key as never, ok);
+  };
+  return { heir, runtime, advance, waitFor, close };
+}
+
+function clickTab(name: string) {
+  return drawn(() => {
+    const tab = [...document.querySelectorAll<HTMLElement>("[role=tab]")].find((el) => el.textContent === name);
+    if (!tab) throw new Error(`no tab ${name}`);
+    tab.focus();
+    tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+    tab.click();
+  });
+}
+
+describe("Clock journeys", () => {
+  it("Alarms create, edit, toggle, undoable delete with real Toasts, ring, snooze, dismiss, and missed recovery (spec/app/clock/alarms.md, \"Story: Manage my alarms\"; spec/app/clock/alarms.md, \"Story: Ring, snooze, dismiss, and recover alarms\")", async () => {
+    const startMs = new Date(2026, 10, 24, 6, 58, 0, 0).getTime();
+    const remote = emptyRemote(startMs);
+    const { runtime, advance, waitFor } = await mountClock(startMs, remote);
+
+    // spec/app/clock/index.md, "Back closes an open sheet before leaving Clock"
+    expect(clockArea).toBeDefined();
+    expect(alertOverlayArea).toBeDefined();
+    expect(clockCardsArea).toBeDefined();
+    await clickTab("Alarms");
+    await press("Add alarm");
+    await waitFor(ClockView.Machine, (s) => s.sheet.tag === "NewAlarm");
+    await drawn(() => runtime.runPromise(ClockView.Machine.use((m) => m.send({ type: "back" }))));
+    await waitFor(ClockView.Machine, (s) => s.sheet.tag === "NoSheet");
+
+    // spec/app/clock/alarms.md, "Creating an alarm assigns the next id and schedules it enabled when under the limit"
+    await press("Add alarm");
+    await fill("Alarm label", "Morning workout");
+    await pressOnTop("Weekdays");
+    await pressOnTop("Save");
+    await waitFor(Alarms.Machine, (s) => s.items.length === 1);
+    expect(document.body.textContent).toContain("Morning workout");
+    expect(document.body.textContent).toContain("Weekdays");
+    expect(document.body.textContent).toContain("7:00");
+    // spec/app/clock/alarms.md, "A new alarm snoozes for ten minutes until the owner picks another length"
+    await waitFor(Alarms.Machine, (s) => s.items[0]?.snoozeMinutes === 10);
+
+    // spec/app/clock/alarms.md, "Toggling an alarm enables it for its next fire time or disables it cleanly to idle"
+    const toggle = document.querySelector<HTMLElement>("[role=switch][aria-label^='Toggle alarm']");
+    if (!toggle) throw new Error("missing alarm toggle");
+    await drawn(() => toggle.click());
+    await waitFor(Alarms.Machine, (s) => s.items[0]?.enabled === false);
+    await drawn(() => toggle.click());
+    await waitFor(Alarms.Machine, (s) => s.items[0]?.enabled === true);
+
+    // spec/app/clock/alarms.md, "Deleting an alarm holds it for a five-second Undo window before committing removal"
+    await press("Add alarm");
+    await fill("Alarm label", "Backup alarm");
+    await pressOnTop("Save");
+    await waitFor(Alarms.Machine, (s) => s.items.length === 2);
+    await drawn(() => runtime.runPromise(syncClockNow()));
+
+    const bareDeletes = [...document.querySelectorAll<HTMLButtonElement>("button")].filter((b) => (b.getAttribute("aria-label") ?? "").startsWith("Delete alarm"));
+    expect(bareDeletes).toHaveLength(0);
+    const alarmMenus = () => [...document.querySelectorAll<HTMLButtonElement>("button")].filter((b) => (b.getAttribute("aria-label") ?? "").startsWith("Alarm options "));
+    if (alarmMenus().length < 2) throw new Error("missing alarm option menus");
+    await choose(alarmMenus()[0]?.getAttribute("aria-label") ?? "", "Delete");
+    await waitFor(Alarms.Machine, (s) => s.items.length === 1 && s.hasHidden);
+    await waitFor(Toasts.Machine, (s) => s.showing && s.current.undo);
+
+    // spec/app/clock/alarms.md, "Syncing from the resident agent admits only valid, unique, bounded alarm lists"
+    await drawn(() => runtime.runPromise(syncClockNow()));
+    remote.snapshot = {
+      ...remote.snapshot,
+      version: remote.snapshot.version + 1,
+      world: [{ id: "tokyo", city: "Tokyo", region: "Japan", timeZone: "Asia/Tokyo", order: 0 }],
+    };
+    await drawn(() => runtime.runPromise(syncClockNow()));
+    const held = await runtime.runPromise(Alarms.Machine.use((m) => m.get()));
+    const world = await runtime.runPromise(World.Machine.use((m) => m.get()));
+    expect({
+      held: held.hasHidden,
+      visibleAlarms: held.items.length,
+      syncedAlarms: remote.snapshot.alarms.length,
+      tombstones: remote.snapshot.deletedAlarmIds,
+      syncedCities: world.cities.length,
+    }).toEqual({ held: true, visibleAlarms: 1, syncedAlarms: 2, tombstones: [], syncedCities: 1 });
+
+    await press("Undo");
+    await waitFor(Alarms.Machine, (s) => s.items.length === 2 && !s.hasHidden);
+    expect(document.body.textContent).toContain("Morning workout");
+    await drawn(() => runtime.runPromise(syncClockNow()));
+    await drawn(() => runtime.runPromise(syncClockNow()));
+    expect({ labels: remote.snapshot.alarms.map((a) => a.label).sort(), deleted: remote.snapshot.deletedAlarmIds })
+      .toEqual({ labels: ["Backup alarm", "Morning workout"], deleted: [] });
+    await waitFor(Alarms.Machine, (s) => s.items.length === 2);
+
+    await choose(alarmMenus()[1]?.getAttribute("aria-label") ?? "", "Delete");
+    await waitFor(Alarms.Machine, (s) => s.items.length === 1 && s.hasHidden);
+    await advance(5_500);
+    await waitFor(Alarms.Machine, (s) => s.items.length === 1 && !s.hasHidden);
+    await expect.poll(() => ({ count: remote.snapshot.alarms.length, deleted: remote.snapshot.deletedAlarmIds.length })).toEqual({ count: 1, deleted: 1 });
+
+    // spec/app/clock/alarms.md, "An enabled alarm rings only once its scheduled or snoozed time has come"
+    await advance(120_000);
+    await waitFor(Alarms.Machine, (s) => s.items[0]?.phase === "Ringing");
+    await waitFor(ClockView.Machine, (s) => s.ringingAlarm === 1 && s.soundOn);
+    const alertEl = document.querySelector<HTMLElement>("[role=alertdialog][aria-label='Ringing alarm']");
+    expect(alertEl).not.toBeNull();
+    expect(alertEl?.className).toContain("z-alert");
+    expect(alertEl?.className).toContain("top-[var(--heir-safe-top)]");
+    expect(alertEl?.className).not.toContain("z-50");
+
+    // spec/app/clock/index.md, "Muting silences alert audio while keeping the alert visible"
+    await press("Mute alarm sound");
+    await waitFor(ClockView.Machine, (s) => s.muted && !s.soundOn);
+
+    // spec/app/clock/alarms.md, "Snoozing a ringing alarm schedules it for its snooze duration in the future"
+    await press("Snooze 10m");
+    await waitFor(Alarms.Machine, (s) => s.items[0]?.phase === "Snoozed");
+    expect(document.querySelector("[role=alertdialog][aria-label='Ringing alarm']")).toBeNull();
+
+    // spec/app/clock/alarms.md, "Dismissing disables a one-off alarm and advances a repeating alarm to its next occurrence"
+    await advance(10 * 60_000);
+    await waitFor(Alarms.Machine, (s) => s.items[0]?.phase === "Ringing");
+    await press("Dismiss");
+    await waitFor(Alarms.Machine, (s) => s.items[0]?.phase === "Idle" && s.items[0]?.enabled === true);
+
+    // spec/app/clock/alarms.md, "A ringing alarm that goes unanswered for ten minutes auto-silences and is marked missed": the ten-minute snooze ends at 7:10, so this one-off alarm is set for 7:11, a minute ahead.
+    await press("Add alarm");
+    for (let step = 0; step < 11; step++) await pressOnTop("Increase minute");
+    await fill("Alarm label", "One-off tea");
+    await pressOnTop("Save");
+    await waitFor(Alarms.Machine, (s) => s.items.length === 2);
+    await advance(60_000);
+    await waitFor(Alarms.Machine, (s) => s.items.some((a) => a.phase === "Ringing"));
+    await advance(600_000);
+    await waitFor(Alarms.Machine, (s) => s.items.some((a) => a.missed && !a.enabled));
+    expect(document.body.textContent).toContain("Missed alarm:");
+    await press("Dismiss");
+    await waitFor(Alarms.Machine, (s) => s.items.every((a) => !a.missed));
+  });
+
+  it("Concurrent timers, +1:00 extension while ringing, alarm ring priority over timer, and a running timer first on Home (spec/app/clock/timers.md, \"Story: Run multiple countdown timers\"; spec/app/clock/index.md, \"A ringing alarm takes priority over a ringing timer\"; spec/app/home/cards.md, \"Story: See my running timer first\")", async () => {
+    const startMs = new Date(2026, 10, 24, 9, 0, 0, 0).getTime();
+    const remote = emptyRemote(startMs);
+    const host = installClockScheduler();
+    scheduler = host;
+    remote.offline = true;
+    const { heir, runtime, advance, waitFor } = await mountClock(startMs, remote, true);
+
+    await clickTab("Timers");
+    await waitFor(ClockView.Machine, (s) => s.tab === "Timers");
+
+    // spec/app/clock/timers.md, "Creating a timer adds a ready or running countdown under the limit"
+    await press("Start 1m timer");
+    await press("Start 5m timer");
+    await expect.poll(() => host.alerts().map(({ title, at }) => ({ title, at }))).toEqual([
+      { title: "1m timer", at: startMs + 60_000 }, { title: "5m timer", at: startMs + 300_000 },
+    ]);
+    expect(host.projection().ready).toBe(false);
+    remote.offline = false;
+    await drawn(() => runtime.runPromise(syncClockNow()));
+    await expect.poll(() => host.projection().ready).toBe(true);
+    await press("Allow notifications");
+    await expect.poll(() => button("Allow notifications")).toBeUndefined();
+    await waitFor(Timers.Machine, (s) => s.items.length === 2 && s.items.every((t) => t.status === "Running"));
+
+    // spec/app/clock/timers.md, "Starting, pausing, and resuming preserve remaining time accurately"
+    await advance(10_000);
+    await press("Pause 5m timer");
+    await waitFor(Timers.Machine, (s) => s.items.some((t) => t.status === "Paused"));
+    await expect.poll(() => host.alerts().map(({ id }) => id)).toEqual([1]);
+    expect(host.projection().known).toHaveLength(2);
+    expect(new Set(host.projection().known.map((entry) => entry.remoteId)).size).toBe(2);
+    await press("Resume 5m timer");
+    await expect.poll(() => host.alerts().at(-1)?.at).toBe(startMs + 300_000);
+    await waitFor(Timers.Machine, (s) => s.items.every((t) => t.status === "Running"));
+
+    // spec/app/clock/timers.md, "A running timer finishes only at or after its end time, and dismissing or resetting returns it to ready"
+    await advance(50_000);
+    await waitFor(Timers.Machine, (s) => s.items[0]?.status === "Ringing");
+    await waitFor(ClockView.Machine, (s) => s.ringingTimer === 1);
+    const timerAlert = document.querySelector<HTMLElement>("[role=alertdialog][aria-label='Ringing timer']");
+    expect(timerAlert).not.toBeNull();
+    expect(timerAlert?.className).toContain("z-alert");
+    expect(timerAlert?.className).toContain("top-[var(--heir-safe-top)]");
+
+    // spec/app/clock/timers.md, "Adding time extends a running or paused timer and restarts a ringing timer"
+    await press("+1:00");
+    await waitFor(Timers.Machine, (s) => s.items[0]?.status === "Running");
+    await advance(60_000);
+    await waitFor(Timers.Machine, (s) => s.items[0]?.status === "Ringing");
+    await press("Stop");
+    await waitFor(Timers.Machine, (s) => s.items[0]?.status === "Ready");
+    await expect.poll(() => host.alerts().map(({ id }) => id)).toEqual([2]);
+
+    await press("Start 1m timer");
+    await clickTab("Alarms");
+    await press("Add alarm");
+    for (let step = 0; step < 2; step++) await pressOnTop("Increase hour");
+    for (let step = 0; step < 5; step++) await pressOnTop("Increase minute");
+    await fill("Alarm label", "Breakfast");
+    await pressOnTop("Save");
+    await clickTab("World");
+    await advance(180_000);
+    await waitFor(ClockView.Machine, (s) => s.ringingAlarm === 1);
+    await waitFor(Timers.Machine, (s) => s.items.filter((item) => item.status === "Ringing").length === 2);
+    await drawn(() => heir.runtime.runPromise(Shell.Machine.use((m) => m.send({ type: "goHome" }))));
+    await until(heir, heir.runtime, Shell.Machine, (s) => !Shell.showing(s, "Clock"));
+    host.installStandalone();
+    const thirdTimer = host.alerts().find((item) => item.kind === "timer" && item.id === 3);
+    if (!thirdTimer) throw new Error("Third countdown was not scheduled");
+    const tap = { kind: "timer" as const, remoteId: thirdTimer.remoteId, token: "third-countdown" };
+    await drawn(() => host.tap(tap));
+    await until(heir, heir.runtime, Shell.Machine, (s) => Shell.showing(s, "Clock"));
+    expect(document.querySelector("[role=alertdialog]")?.textContent).toContain("Breakfast");
+    expect(host.pending()).toEqual(tap);
+    await press("Dismiss");
+    await waitFor(ClockView.Machine, (s) => s.tab === "Timers" && s.ringingTimer === 3);
+    await expect.poll(() => host.pending()).toBeUndefined();
+    expect(document.querySelector("[role=alertdialog]")?.textContent).toContain("1m timer");
+    await press("Stop");
+    await waitFor(ClockView.Machine, (s) => s.ringingTimer === 2);
+    expect(document.querySelector("[role=alertdialog]")?.textContent).toContain("5m timer");
+    await press("Stop");
+
+    // spec/app/clock/index.md, "Back closes an open sheet before leaving Clock": New timer is a page of its own, and Back returns to Timers
+    await press("New timer");
+    await waitFor(ClockView.Machine, (s) => s.sheet.tag === "NewTimer");
+    expect({ tabs: document.querySelector("[role=tablist]"), dialog: document.querySelector("[role=dialog]") }).toEqual({ tabs: null, dialog: null });
+    await press("Back to timers");
+    await waitFor(ClockView.Machine, (s) => s.sheet.tag === "NoSheet" && s.tab === "Timers");
+    await press("New timer");
+    await fill("Minutes", "2");
+    await fill("Timer label", "Tea");
+    await press("Start");
+    await waitFor(Timers.Machine, (s) => s.items.some((t) => t.durationMs === 120_000 && t.status === "Running"));
+    await waitFor(ClockView.Machine, (s) => s.sheet.tag === "NoSheet" && s.tab === "Timers");
+    expect(document.body.textContent).toContain("Tea");
+    await drawn(() => heir.runtime.runPromise(Shell.Machine.use((m) => m.send({ type: "goHome" }))));
+    expect(host.foreground()).toBe("");
+    // spec/app/home/cards.md, "A running or ringing timer is always the first card, and the next alarm is never drawn beside it": the timer is a card of the day's one row, ahead of the Workflows card, and the Breakfast alarm waits behind it
+    await drawn(() => fromAreas.flows({ rows: [{ title: "Morning brief", detail: "Daily" }], freshness: "UpToDate" }));
+    const rows = () => [...document.querySelectorAll("section[aria-label='Your day']")].map((row) => [...row.querySelectorAll("button")].map((card) => card.getAttribute("aria-label") ?? card.textContent ?? ""));
+    await expect.poll(() => {
+      const [day, ...others] = rows();
+      return { rows: 1 + others.length, first: day?.[0]?.startsWith("Clock timer: Tea "), workflows: day?.some((card) => card.startsWith("Morning brief")), alarm: day?.some((card) => card.startsWith("Clock alarm")) };
+    }).toEqual({ rows: 1, first: true, workflows: true, alarm: false });
+    await drawn(() => fromAreas.flows({ rows: [], freshness: "UpToDate" }));
+    await press("Clock");
+    await expect.poll(() => host.foreground()).toBe("Clock");
+    await until(heir, heir.runtime, Shell.Machine, (s) => !Shell.showing(s, "Clock"));
+  });
+
+  it('Opens the tapped timer after Clock restores its alerts (spec/app/clock/index.md, "Story: Hear and prioritize ringing alerts")', async () => {
+    const startMs = new Date(2026, 10, 24, 9, 0, 0, 0).getTime();
+    const remote = emptyRemote(startMs);
+    remote.snapshot = {
+      ...remote.snapshot,
+      version: 1,
+      timers: Object.entries({ "timer-1": "First countdown", "agent-countdown": "Tapped countdown" }).map(([id, label]): ClockSnapshot["timers"][number] => ({
+        id, label, durationMs: 60_000, remainingMs: 0, status: "ringing",
+        startedAtMs: null, endAtMs: null, ringStartedAtMs: startMs - 1_000, revision: 1, updatedAtMs: startMs,
+      })),
+    };
+    remote.offline = true;
+    const host = installClockScheduler();
+    scheduler = host;
+    const tap = { kind: "timer" as const, remoteId: "agent-countdown", token: "cold-countdown" };
+    host.tap(tap);
+
+    const { runtime, advance } = await mountClock(startMs, remote, true);
+    await advance(1_000);
+    expect(host.pending()).toEqual(tap);
+    remote.offline = false;
+    await drawn(async () => {
+      await runtime.runPromise(syncClockNow());
+      await expect.poll(() => host.pending()).toBeUndefined();
+    });
+    await expect.poll(() => document.querySelector("[role=alertdialog][aria-label='Ringing timer']")?.textContent ?? "").toContain("Tapped countdown");
+  });
+
+  it('Opens the requested tab on the standalone Clock and preserves an open editor (spec/app/clock/index.md, "Switching tabs happens when no sheet is open")', async () => {
+    const startMs = new Date(2026, 10, 24, 9).getTime();
+    const replies: { readonly claimId: string; readonly switched: boolean; readonly result: string }[] = [];
+    const unplug = plugIn({ HeirContext: () => ({
+      publish: () => ({ published: true }),
+      clear: () => ({ cleared: true }),
+      replyAction: (receipt: (typeof replies)[number]) => {
+        replies.push(receipt);
+        return { delivered: true };
+      },
+    }) });
+    try {
+      const { heir, close } = await openOver(makePlatform(startMs, emptyRemote(startMs)), withClock, { surface: { mode: "app", view: "Clock" } });
+      const selected = () => document.querySelector('[role="tab"][aria-selected="true"]')?.textContent;
+      const openTab = (clockTab: string, claimId: string) => drawn(() => window.dispatchEvent(new CustomEvent("heir-intent", { detail: {
+        uri: "heir://clock/", claimId, payload: JSON.stringify({ view: "Clock", clockTab }),
+      } })));
+      await until(heir, heir.runtime, Shell.Machine, (state) => Shell.showing(state, "Clock"));
+      await expect.poll(selected).toBe("World");
+      await openTab("Stopwatch", "show-stopwatch");
+      await expect.poll(selected).toBe("Stopwatch");
+      await openTab("Timers", "show-timers");
+      await expect.poll(selected).toBe("Timers");
+      await openTab("Alarms", "show-alarms");
+      await expect.poll(selected).toBe("Alarms");
+      await press("Add alarm");
+      await openTab("Stopwatch", "editor-open");
+      await openTab("Alarms", "same-tab-editor-open");
+      const payload = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ clockTab: Schema.optionalKey(Schema.String) })));
+      await expect.poll(() => replies.map(({ claimId, switched, result }) => [claimId, switched, payload(result).clockTab])).toEqual([
+        ["show-stopwatch", true, "Stopwatch"],
+        ["show-timers", true, "Timers"],
+        ["show-alarms", true, "Alarms"],
+        ["editor-open", false, undefined],
+        ["same-tab-editor-open", false, undefined],
+      ]);
+      expect(selected()).toBe("Alarms");
+      await close();
+    } finally {
+      unplug();
+    }
+  });
+
+  it("Stopwatch laps, fastest/slowest highlight, pause, resume, reset, and visibility ticker gating (spec/app/clock/stopwatch.md, \"Story: Time laps with the stopwatch\")", async () => {
+    const startMs = new Date(2026, 10, 24, 10, 0, 0, 0).getTime();
+    const remote = emptyRemote(startMs);
+    const { runtime, advance, waitFor } = await mountClock(startMs, remote);
+
+    await clickTab("Stopwatch");
+    await waitFor(ClockView.Machine, (s) => s.tab === "Stopwatch");
+
+    // spec/app/clock/stopwatch.md, "Start, pause, resume, lap, reset, and reopen keep elapsed time and laps consistent"
+    await press("Start");
+    await waitFor(Stopwatch.Machine, (s) => s.status === "Running");
+    await advance(1500);
+    await press("Lap");
+    await advance(800);
+    await press("Lap");
+    await advance(2200);
+    await press("Lap");
+    await waitFor(Stopwatch.Machine, (s) => s.laps.length === 3);
+
+    // spec/app/clock/stopwatch.md, "Best and worst lap indices are computed only when at least two laps exist"
+    expect(document.body.textContent).toContain("Lap 2 · Fastest");
+    expect(document.body.textContent).toContain("Lap 3 · Slowest");
+
+    const ticks = await runtime.runPromise(activeClockTicks());
+    await advance(150);
+    const tickWhileVisible = ticks.stopwatchNow.snapshot();
+    await seen(false);
+    await advance(500);
+    expect(ticks.stopwatchNow.snapshot()).toBe(tickWhileVisible);
+    await seen(true);
+    await advance(150);
+    expect(ticks.stopwatchNow.snapshot()).toBeGreaterThan(tickWhileVisible);
+
+    await press("Pause");
+    await waitFor(Stopwatch.Machine, (s) => s.status === "Paused");
+    await press("Reset");
+    await waitFor(Stopwatch.Machine, (s) => s.status === "Reset" && s.laps.length === 0);
+  });
+
+  it("World Clock add, search, reorder, and remove cities (spec/app/clock/world.md, \"Story: Track times around the world\")", async () => {
+    const startMs = new Date(2026, 10, 24, 12, 0, 0, 0).getTime();
+    const remote = emptyRemote(startMs);
+    const { waitFor, close } = await mountClock(startMs, remote);
+
+    // spec/app/clock/index.md, "Clock holds its active tab, starting on World, the sheet showing over it, any ringing alarm or timer, and whether alert audio is active"
+    await waitFor(ClockView.Machine, (s) => s.tab === "World");
+    expect([...document.querySelectorAll("[role=tab]")].map((tab) => tab.textContent)).toEqual(["World", "Alarms", "Timers", "Stopwatch"]);
+
+    // spec/app/clock/world.md, "Adding a city appends it once while under the limit"
+    await press("Add city");
+    await fill("Search cities", "Tokyo");
+    const tokyoRow = [...document.querySelectorAll<HTMLElement>("[role=dialog] button")].find((b) => (b.textContent ?? "").includes("Tokyo"));
+    if (!tokyoRow) throw new Error("missing Tokyo city row");
+    await drawn(() => tokyoRow.click());
+    await waitFor(World.Machine, (s) => s.cities.length === 1);
+
+    await press("Add city");
+    await fill("Search cities", "London");
+    const londonRow = [...document.querySelectorAll<HTMLElement>("[role=dialog] button")].find((b) => (b.textContent ?? "").includes("London"));
+    if (!londonRow) throw new Error("missing London city row");
+    await drawn(() => londonRow.click());
+    await waitFor(World.Machine, (s) => s.cities.length === 2);
+
+    // spec/app/clock/world.md, "Moving a city places it immediately before or after another pinned city without changing the set of cities"
+    expect([button("Move London up"), button("Remove Tokyo")].every((entry) => entry === undefined)).toBe(true);
+    await choose("London options", "Move up");
+    await waitFor(World.Machine, (s) => s.cities.length === 2);
+    await drawn(() => button("London options")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    const firstMoveUp = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((one) => one.textContent === "Move up");
+    expect(firstMoveUp?.getAttribute("aria-disabled")).toBe("true");
+    await drawn(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+
+    // spec/app/clock/world.md, "Removing a city drops it from the list"
+    await choose("Tokyo options", "Remove");
+    await waitFor(World.Machine, (s) => s.cities.length === 1);
+    expect(document.body.textContent).not.toContain("Tokyo");
+
+    const hanoi = WORLD_CITIES.find((c) => c.city === "Hanoi");
+    expect(hanoi?.timeZone).toBe("Asia/Ho_Chi_Minh");
+
+    // spec/app/clock/world.md, "Reopening after a restart keeps the pinned cities as they were": a phone updated from the release before Ponta Delgada, Kabul and Darwin joined the catalog kept Tokyo and London under the ids that release gave them.
+    await close();
+    localStorage.setItem("heir/app/clock/world@1", JSON.stringify({ cities: [118, 40] }));
+    const offline = emptyRemote(startMs);
+    offline.offline = true;
+    const updated = await mountClock(startMs, offline);
+    await clickTab("World");
+    await updated.waitFor(World.Machine, (s) => s.cities.length === 2);
+    expect([button("Tokyo options"), button("London options")].map(Boolean)).toEqual([true, true]);
+  });
+
+  it('Bidirectional agent sync, zero spurious PUTs on pull, deletedTimerIds tombstones, offline preservation, and restart persistence (spec/app/clock/alarms.md, "Syncing from the resident agent admits only valid, unique, bounded alarm lists"; spec/app/clock/timers.md, "Reopening after a restart finishes elapsed running timers and updates live remaining times")', async () => {
+    const startMs = new Date(2026, 10, 24, 8, 0, 0, 0).getTime();
+    const remote = emptyRemote(startMs);
+    const first = await mountClock(startMs, remote);
+
+    await clickTab("Alarms");
+    await first.waitFor(ClockView.Machine, (s) => s.tab === "Alarms");
+    const pushed = remote.waitForPut();
+    await press("Add alarm");
+    await fill("Alarm label", "Local alarm");
+    await pressOnTop("Save");
+    await first.waitFor(Alarms.Machine, (s) => s.items.length === 1);
+    await pushed;
+    expect(remote.puts).toBeGreaterThanOrEqual(1);
+    expect(remote.snapshot.alarms.some((a) => a.label === "Local alarm")).toBe(true);
+
+    const putsBeforePull = remote.puts;
+    remote.snapshot = {
+      version: remote.snapshot.version + 1,
+      updatedAtMs: startMs + 5_000,
+      alarms: [
+        ...remote.snapshot.alarms,
+        {
+          id: "alarm-9",
+          hour: 14,
+          minute: 30,
+          daysMask: 62,
+          label: "Agent standup",
+          sound: "chime",
+          vibrate: true,
+          enabled: true,
+          snoozeMinutes: 10,
+          phase: "idle",
+          fireAtMs: nextAlarmFireAt(14, 30, 62, startMs),
+          snoozeUntilMs: null,
+          missed: false,
+          revision: 1,
+          updatedAtMs: startMs + 5_000,
+        },
+      ],
+      timers: [
+        {
+          id: "timer-5",
+          label: "Agent pasta",
+          durationMs: 120_000,
+          remainingMs: 120_000,
+          status: "running",
+          startedAtMs: startMs,
+          endAtMs: startMs + 120_000,
+          ringStartedAtMs: null,
+          revision: 1,
+          updatedAtMs: startMs + 5_000,
+        },
+      ],
+      world: [{ id: "city-40", city: "London", region: "United Kingdom", timeZone: "Europe/London", order: 0 }],
+      deletedAlarmIds: [],
+      deletedTimerIds: [],
+    };
+
+    await drawn(() => first.runtime.runPromise(syncClockNow()));
+    await first.waitFor(Alarms.Machine, (s) => s.items.length === 2);
+    await first.waitFor(Timers.Machine, (s) => s.items.length === 1);
+    await first.waitFor(World.Machine, (s) => s.cities.length === 1);
+    expect(document.body.textContent).toContain("Agent standup");
+    expect(remote.puts).toBe(putsBeforePull);
+
+    remote.offline = true;
+    await clickTab("Timers");
+    await first.waitFor(ClockView.Machine, (s) => s.tab === "Timers");
+    await press("Delete Agent pasta");
+    await first.waitFor(Timers.Machine, (s) => s.items.length === 0);
+
+    await clickTab("Alarms");
+    await first.waitFor(ClockView.Machine, (s) => s.tab === "Alarms");
+    await press("Add alarm");
+    await fill("Alarm label", "Offline alarm");
+    await pressOnTop("Save");
+    await first.waitFor(Alarms.Machine, (s) => s.items.length === 3);
+
+    remote.offline = false;
+    await drawn(() => first.runtime.runPromise(syncClockNow()));
+    await first.waitFor(Alarms.Machine, (s) => s.items.length === 3);
+    await first.waitFor(Timers.Machine, (s) => s.items.length === 0);
+    expect(remote.snapshot.alarms.some((a) => a.label === "Offline alarm")).toBe(true);
+    expect(remote.snapshot.timers.length).toBe(0);
+    expect(remote.snapshot.deletedTimerIds).toContain("timer-5");
+
+    remote.snapshot = {
+      ...remote.snapshot,
+      version: remote.snapshot.version + 1,
+      timers: [
+        {
+          id: "timer-5",
+          label: "Agent pasta",
+          durationMs: 120_000,
+          remainingMs: 120_000,
+          status: "ready",
+          startedAtMs: null,
+          endAtMs: null,
+          ringStartedAtMs: null,
+          revision: 1,
+          updatedAtMs: startMs + 5_000,
+        },
+        {
+          id: "timer-7",
+          label: "Bad timer",
+          durationMs: 0,
+          remainingMs: 0,
+          status: "ready",
+          startedAtMs: null,
+          endAtMs: null,
+          ringStartedAtMs: null,
+          revision: 1,
+          updatedAtMs: startMs + 6_000,
+        },
+        {
+          id: "timer-8",
+          label: "Restart pasta",
+          durationMs: 120_000,
+          remainingMs: 120_000,
+          status: "running",
+          startedAtMs: startMs,
+          endAtMs: startMs + 120_000,
+          ringStartedAtMs: null,
+          revision: 1,
+          updatedAtMs: startMs + 7_000,
+        },
+      ],
+      deletedTimerIds: ["timer-5"],
+    };
+    await drawn(() => first.runtime.runPromise(syncClockNow()));
+    await first.waitFor(Timers.Machine, (s) => s.items.length === 1);
+    const recordsAfterSync = await first.runtime.runPromise(activeClockRecords());
+    expect(recordsAfterSync.snapshot().timers.size).toBe(1);
+
+    await first.close();
+    const second = await mountClock(startMs + 150_000, remote);
+    await second.waitFor(Timers.Machine, (s) => s.items.some((t) => t.status === "Ringing"));
+    await second.waitFor(ClockView.Machine, (s) => s.ringingTimer > 0);
+    expect(document.querySelector("[role=alertdialog][aria-label='Ringing timer']")).not.toBeNull();
+
+    // spec/app/clock/stopwatch.md, "Syncing from the resident agent admits only a stopwatch that keeps every stopwatch rule": the agent's first stopwatch command, made before this session's sync, is taken, and a restart neither reverts nor overwrites it
+    const agentStarted = { status: "running", startedAtMs: startMs + 100_000, accumulatedMs: 0, laps: [], revision: 1, updatedAtMs: startMs + 100_000 } as const;
+    remote.snapshot = { ...remote.snapshot, version: remote.snapshot.version + 1, stopwatch: agentStarted };
+    await drawn(() => second.runtime.runPromise(syncClockNow()));
+    await second.waitFor(Stopwatch.Machine, (s) => s.status === "Running");
+    await second.close();
+    const third = await mountClock(startMs + 200_000, remote);
+    await drawn(() => third.runtime.runPromise(syncClockNow()));
+    expect({
+      phone: (await third.runtime.runPromise(Stopwatch.Machine.use((m) => m.get()))).status,
+      agent: remote.snapshot.stopwatch,
+    }).toEqual({ phone: "Running", agent: agentStarted });
+  });
+
+  async function mountWithDailyAlarm(startMs: number, label: string) {
+    const remote = emptyRemote(startMs);
+    const first = await mountClock(startMs, remote);
+    await clickTab("Alarms");
+    await press("Add alarm");
+    await fill("Alarm label", label);
+    await pressOnTop("Every day");
+    await pressOnTop("Save");
+    await first.waitFor(Alarms.Machine, (s) => s.items.length === 1);
+    return { remote, first };
+  }
+
+  it('Reopen settles timed-out repeating alarms into the future and missed Idle alarms without re-ringing (spec/app/clock/alarms.md, "Reopening after a restart clears pending Undo and settles timed-out rings and missed alarms without double-firing")', async () => {
+    const startMs = new Date(2026, 10, 24, 6, 59, 0, 0).getTime();
+    const { first } = await mountWithDailyAlarm(startMs, "Daily ring");
+
+    await press("Add alarm");
+    for (let step = 0; step < 5; step++) await pressOnTop("Increase minute");
+    await fill("Alarm label", "One-off missed");
+    await pressOnTop("Save");
+    await first.waitFor(Alarms.Machine, (s) => s.items.length === 2);
+
+    await first.advance(60_000);
+    await first.waitFor(Alarms.Machine, (s) => s.items.some((a) => a.id === 1 && a.phase === "Ringing"));
+    await first.close();
+
+    const reopenMs = startMs + 2 * 3_600_000;
+    const offlineRemote = emptyRemote(reopenMs);
+    offlineRemote.offline = true;
+    const second = await mountClock(reopenMs, offlineRemote);
+    await second.waitFor(Alarms.Machine, (s) => {
+      const repeating = s.items.find((a) => a.id === 1);
+      const oneOff = s.items.find((a) => a.id === 2);
+      return Boolean(
+        repeating
+        && repeating.phase === "Idle"
+        && repeating.enabled
+        && repeating.missed
+        && repeating.fireAt > reopenMs
+        && oneOff
+        && oneOff.phase === "Idle"
+        && !oneOff.enabled
+        && oneOff.missed
+        && oneOff.fireAt === 0,
+      );
+    });
+    expect(document.querySelector("[role=alertdialog][aria-label='Ringing alarm']")).toBeNull();
+  });
+
+  it(`Travel keeps a waiting alarm at its wall time (spec/app/clock/alarms.md, "An alarm waiting to ring moves to its wall time in the phone's new time zone")`, async () => {
+    const homeZone = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    try {
+      const startMs = new Date(2026, 10, 24, 6, 59, 0, 0).getTime();
+      const { first, remote: travel } = await mountWithDailyAlarm(startMs, "Wake up");
+      const home = (await first.runtime.runPromise(Alarms.Machine.use((m) => m.get()))).items[0];
+      expect(home?.fireAt).toBe(startMs + 60_000);
+
+      process.env.TZ = "Europe/London";
+      await seen(false);
+      await seen(true);
+      await first.advance(60_000);
+      const abroad = (await first.runtime.runPromise(Alarms.Machine.use((m) => m.get()))).items[0];
+      const rings = new Date(abroad?.fireAt ?? 0);
+      expect({ phase: abroad?.phase, wall: [rings.getHours(), rings.getMinutes()], ahead: (abroad?.fireAt ?? 0) > startMs + 60_000 })
+        .toEqual({ phase: "Idle", wall: [7, 0], ahead: true });
+
+      await first.close();
+      travel.offline = true;
+      process.env.TZ = "Asia/Tokyo";
+      const restarted = await mountClock(startMs + 60_000, travel);
+      const tokyo = new Date(2026, 10, 25, 7, 0).getTime();
+      await restarted.waitFor(Alarms.Machine, (s) => s.items.some((alarm) => alarm.id === home?.id && alarm.fireAt === tokyo));
+      await restarted.close();
+      process.env.TZ = "America/New_York";
+      localStorage.clear();
+      const springEve = new Date(2026, 2, 7, 22, 0, 0, 0).getTime();
+      const remote = emptyRemote(springEve);
+      const agentFireAt = new Date(2026, 2, 8, 2, 30, 0, 0).getTime();
+      remote.snapshot = {
+        ...remote.snapshot, version: 1,
+        alarms: [{
+          id: "alarm-skipped", hour: 2, minute: 30, daysMask: 127, label: "Skipped hour", sound: "chime", vibrate: true, enabled: true,
+          snoozeMinutes: 10, phase: "idle", fireAtMs: agentFireAt, snoozeUntilMs: null, missed: false, revision: 1, updatedAtMs: springEve,
+        }],
+      };
+      const spring = await mountClock(springEve, remote);
+      await drawn(() => spring.runtime.runPromise(syncClockNow()));
+      await spring.waitFor(Alarms.Machine, (s) => s.items.length === 1);
+      const skipped = (await spring.runtime.runPromise(Alarms.Machine.use((m) => m.get()))).items[0];
+      expect({ fireAt: skipped?.fireAt, wall: new Date(skipped?.fireAt ?? 0).getHours() }).toEqual({ fireAt: agentFireAt, wall: 3 });
+    } finally {
+      if (homeZone === undefined) delete process.env.TZ;
+      else process.env.TZ = homeZone;
+    }
+  });
+
+  it('Backward clock steps do not lock out Stopwatch or Timer pause, DST fire times stay strictly future, and Schema rejects corrupt metadata (spec/app/clock/stopwatch.md, "Start, pause, resume, lap, reset, and reopen keep elapsed time and laps consistent"; spec/app/clock/timers.md, "Starting, pausing, and resuming preserve remaining time accurately")', () => {
+    const runningSw = Stopwatch.start(Stopwatch.initial, 5000);
+    expect(Stopwatch.canLap(runningSw, 4000)).toBe(true);
+    const lapped = Stopwatch.lap(runningSw, 4000);
+    expect(lapped.laps[0]?.totalMs).toBe(0);
+    expect(Stopwatch.canPause(lapped, 3000)).toBe(true);
+    const pausedSw = Stopwatch.pause(lapped, 3000);
+    expect(pausedSw.status).toBe("Paused");
+    expect(pausedSw.accumulatedMs).toBe(0);
+
+    const runningTimer = Timers.create(Timers.initial, 60_000, true, 5000);
+    expect(Timers.canPause(runningTimer, 1, 4000)).toBe(true);
+    const pausedTimer = Timers.pause(runningTimer, 1, 4000);
+    expect(pausedTimer.items[0]?.status).toBe("Paused");
+    expect(pausedTimer.items[0]?.remainingMs).toBe(60_000);
+
+    const springMorning = new Date(2026, 2, 8, 1, 30, 0, 0).getTime();
+    const springFire = nextAlarmFireAt(2, 30, 0b1111111, springMorning);
+    expect(springFire).toBeGreaterThan(springMorning);
+    const afterSpringFire = nextAlarmFireAt(2, 30, 0b1111111, springFire + 5000);
+    expect(afterSpringFire).toBeGreaterThan(springFire + 12 * 3_600_000);
+
+    const fallNight = new Date(2026, 10, 1, 0, 30, 0, 0).getTime();
+    const fallFire = nextAlarmFireAt(1, 30, 0b1111111, fallNight);
+    expect(fallFire).toBeGreaterThan(fallNight);
+    const afterFallFire = nextAlarmFireAt(1, 30, 0b1111111, fallFire + 60_000);
+    expect(afterFallFire).toBeGreaterThan(fallFire + 12 * 3_600_000);
+
+    const store = createClockRecords();
+    store.setAlarm(1, { label: "Valid", sound: "chime", remoteId: "alarm-1", updatedAtMs: 100 });
+    store.restore("{not json");
+    expect(store.alarm(1).label).toBe("Valid");
+    store.restore(JSON.stringify({ alarms: [["bad", {}]], version: "oops" }));
+    expect(store.alarm(1).label).toBe("Valid");
+  });
+
+  it('Settles timed-out repeating alarms across restart without double-firing and auto-silences after clock jumps (spec/app/clock/alarms.md, "Reopening after a restart clears pending Undo and settles timed-out rings and missed alarms without double-firing"; spec/app/clock/alarms.md, "A ringing alarm that goes unanswered for ten minutes auto-silences and is marked missed")', async () => {
+    const startMs = new Date(2026, 10, 24, 6, 59, 0, 0).getTime();
+    const { remote, first } = await mountWithDailyAlarm(startMs, "Daily standup");
+    await first.advance(60_000);
+    await first.waitFor(Alarms.Machine, (s) => s.items[0]?.phase === "Ringing");
+    await first.close();
+
+    const reopenMs = startMs + 60_000 + 15 * 60_000;
+    const second = await mountClock(reopenMs, remote);
+    await second.advance(1_000);
+    const afterReopen = await second.runtime.runPromise(Alarms.Machine.use((m) => m.get()));
+    expect(afterReopen.items[0]).toMatchObject({ enabled: true, phase: "Idle", missed: true });
+    expect(afterReopen.items[0]?.fireAt).toBeGreaterThan(reopenMs);
+
+    await drawn(() => second.heir.runtime.runPromise(Shell.Machine.use((m) => m.send({ type: "goHome" }))));
+    await until(second.heir, second.heir.runtime, Shell.Machine, (s) => !Shell.showing(s, "Clock"));
+
+    const nextDue = afterReopen.items[0]?.fireAt ?? 0;
+    await drawn(() => second.heir.runtime.runPromise(TestClock.setTime(nextDue)));
+    await second.advance(1_000);
+    await second.waitFor(Alarms.Machine, (s) => s.items[0]?.phase === "Ringing");
+    const jumpedTo = nextDue + 30 * 3_600_000;
+    await drawn(() => second.heir.runtime.runPromise(TestClock.setTime(jumpedTo)));
+    await second.advance(1_000);
+    await second.waitFor(Alarms.Machine, (s) => s.items[0]?.phase === "Idle" && s.items[0]?.missed === true);
+    const afterJump = await second.runtime.runPromise(Alarms.Machine.use((m) => m.get()));
+    expect(afterJump.items[0]?.fireAt).toBeGreaterThan(jumpedTo);
+  });
+
+  it('Preserves timer tombstones and never lets a stale empty remote overwrite newer local clock state (spec/app/clock/alarms.md, "Syncing from the resident agent admits only valid, unique, bounded alarm lists")', async () => {
+    const startMs = new Date(2026, 10, 24, 9, 0, 0, 0).getTime();
+    const remote = emptyRemote(startMs);
+    let session = await mountClock(startMs, remote);
+    await clickTab("Alarms");
+
+    const alarmPushed = remote.waitForPut();
+    await press("Add alarm");
+    await fill("Alarm label", "Keep me");
+    await pressOnTop("Save");
+    await session.waitFor(Alarms.Machine, (s) => s.items.length === 1);
+    await alarmPushed;
+
+    await clickTab("Timers");
+    await session.waitFor(ClockView.Machine, (s) => s.tab === "Timers");
+    const timerPushed = remote.waitForPut();
+    await press("Start 1m timer");
+    await session.waitFor(Timers.Machine, (s) => s.items.length === 1);
+    await timerPushed;
+    const remoteTimer = remote.snapshot.timers[0];
+    if (!remoteTimer) throw new Error("expected synced remote timer");
+
+    await press("Delete 1m timer");
+    await session.waitFor(Timers.Machine, (s) => s.items.length === 0);
+
+    remote.snapshot = {
+      ...remote.snapshot,
+      version: remote.snapshot.version + 1,
+      timers: [remoteTimer],
+      deletedTimerIds: [],
+    };
+    await drawn(() => session.runtime.runPromise(syncClockNow()));
+    expect((await session.runtime.runPromise(Timers.Machine.use((m) => m.get()))).items).toHaveLength(0);
+
+    // spec/app/clock/alarms.md, "A deletion on either side stays deleted through a sync, and the phone remembers the newest 128 deletions as the agent does": an agent that remembers more than the bound
+    const agentDeleted = Array.from({ length: 200 }, (_, index) => `alarm-gone-${index}`);
+    remote.snapshot = { ...remote.snapshot, version: remote.snapshot.version + 1, deletedAlarmIds: agentDeleted };
+    await drawn(() => session.runtime.runPromise(syncClockNow()));
+    const remembered = (await session.runtime.runPromise(activeClockRecords())).snapshot();
+    expect({ alarms: remembered.deletedAlarmIds.length, newest: remembered.deletedAlarmIds.at(-1), timers: remembered.deletedTimerIds })
+      .toEqual({ alarms: 128, newest: "alarm-gone-199", timers: [remoteTimer.id] });
+
+    // spec/app/clock/alarms.md, "A deletion on either side stays deleted through a sync, and the phone remembers the newest 128 deletions as the agent does": a deletion the phone has not sent outlasts more than the bound from the agent
+    const timerKept = remote.waitForPut();
+    await press("Start 5m timer");
+    await session.waitFor(Timers.Machine, (s) => s.items.length === 1);
+    await timerKept;
+    const unsent = remote.snapshot.timers[0]?.id;
+    remote.offline = true;
+    await press("Delete 5m timer");
+    await session.waitFor(Timers.Machine, (s) => s.items.length === 0);
+    await session.close();
+    session = await mountClock(startMs, remote);
+    await clickTab("Timers");
+    remote.offline = false;
+    const agentForgot = Array.from({ length: 200 }, (_, index) => `timer-gone-${index}`);
+    remote.snapshot = { ...remote.snapshot, version: remote.snapshot.version + 1, deletedTimerIds: agentForgot };
+    await drawn(() => session.runtime.runPromise(syncClockNow()));
+    await drawn(() => session.runtime.runPromise(syncClockNow()));
+    const kept = (await session.runtime.runPromise(activeClockRecords())).snapshot();
+    expect({
+      phone: kept.deletedTimerIds.at(-1),
+      agent: remote.snapshot.deletedTimerIds.at(-1),
+      agentTimers: remote.snapshot.timers.map((timer) => timer.id),
+      shown: (await session.runtime.runPromise(Timers.Machine.use((m) => m.get()))).items.length,
+    }).toEqual({ phone: unsent, agent: unsent, agentTimers: [], shown: 0 });
+
+    // spec/app/clock/alarms.md, "A deletion on either side stays deleted through a sync, and the phone remembers the newest 128 deletions as the agent does": later agent deletions survive an unrelated phone edit and a stale timer replay
+    const newTimer = remote.waitForPut();
+    await press("Start 1m timer");
+    await newTimer;
+    const stale = structuredClone(remote.snapshot);
+    const deleted = stale.timers.find((timer) => timer.durationMs === 60_000);
+    if (!deleted) throw new Error("expected a 1 minute timer on both devices");
+    const recent = [...Array.from({ length: 127 }, (_, index) => `new-agent-deletion-${index}`), deleted.id];
+    remote.snapshot = { ...remote.snapshot, version: remote.snapshot.version + 1, timers: [], deletedTimerIds: recent };
+    await drawn(() => session.runtime.runPromise(syncClockNow()));
+    const afterPull = (await session.runtime.runPromise(activeClockRecords())).snapshot().deletedTimerIds.includes(deleted.id);
+    const unseen = "deleted-while-phone-was-away";
+    remote.snapshot = { ...remote.snapshot, version: remote.snapshot.version + 1, deletedTimerIds: [
+      ...Array.from({ length: 126 }, (_, index) => `next-agent-deletion-${index}`), unseen, deleted.id,
+    ] };
+    const nextPush = remote.waitForPut();
+    await press("Start 5m timer");
+    await nextPush;
+    const afterPush = [deleted.id, unseen].every((id) => remote.snapshot.deletedTimerIds.includes(id));
+    remote.snapshot = syncedClock(remote.snapshot, stale, startMs + 10_000);
+    await drawn(() => session.runtime.runPromise(syncClockNow()));
+    const returned = (await session.runtime.runPromise(Timers.Machine.use((m) => m.get()))).items.some((timer) => timer.durationMs === 60_000);
+    expect({ afterPull, afterPush, returned }).toEqual({ afterPull: true, afterPush: true, returned: false });
+
+    remote.snapshot = {
+      version: 0,
+      updatedAtMs: startMs,
+      alarms: [],
+      timers: [],
+      world: [],
+      deletedAlarmIds: [],
+      deletedTimerIds: [],
+    };
+    await drawn(() => session.runtime.runPromise(syncClockNow()));
+    expect((await session.runtime.runPromise(Alarms.Machine.use((m) => m.get()))).items).toHaveLength(1);
+  });
+
+  it('Resets World Clock city search when Add city closes and guards New timer Start against double-tap duplicates (spec/app/clock/world.md, "Story: Track times around the world"; spec/app/clock/timers.md, "Story: Run multiple countdown timers")', async () => {
+    const startMs = new Date(2026, 10, 24, 10, 0, 0, 0).getTime();
+    const session = await mountClock(startMs, emptyRemote(startMs));
+
+    await press("Add city");
+    await fill("Search cities", "zzz-no-city");
+    expect(document.querySelector("[role=dialog]")?.textContent).toContain("No matching cities");
+    await drawn(() => session.runtime.runPromise(ClockView.Machine.use((m) => m.send({ type: "closeSheet" }))));
+    await session.waitFor(ClockView.Machine, (s) => s.sheet.tag === "NoSheet");
+
+    await press("Add city");
+    const searchField = document.querySelector<HTMLInputElement>('input[aria-label="Search cities"]');
+    expect(searchField?.value).toBe("");
+    await drawn(() => session.runtime.runPromise(ClockView.Machine.use((m) => m.send({ type: "closeSheet" }))));
+    await session.waitFor(ClockView.Machine, (s) => s.sheet.tag === "NoSheet");
+
+    await clickTab("Timers");
+    await press("New timer");
+    await session.waitFor(ClockView.Machine, (s) => s.sheet.tag === "NewTimer");
+    await fill("Timer label", "Pasta");
+    await drawn(() => {
+      const startBtn = button("Start");
+      if (!startBtn) throw new Error("missing Start button");
+      startBtn.click();
+      startBtn.click();
+    });
+    await session.waitFor(ClockView.Machine, (s) => s.sheet.tag === "NoSheet");
+    const created = await session.runtime.runPromise(Timers.Machine.use((m) => m.get()));
+    expect(created.items).toHaveLength(1);
+  });
+
+  it('Commits the previous pending alarm deletion when deleting a second alarm inside the Undo window (spec/app/clock/alarms.md, "Deleting an alarm holds it for a five-second Undo window before committing removal")', async () => {
+    const startMs = new Date(2026, 10, 24, 8, 0, 0, 0).getTime();
+    const remote = emptyRemote(startMs);
+    const session = await mountClock(startMs, remote);
+
+    await clickTab("Alarms");
+    await press("Add alarm");
+    await fill("Alarm label", "First alarm");
+    await pressOnTop("Save");
+    await session.waitFor(Alarms.Machine, (s) => s.items.length === 1);
+
+    await press("Add alarm");
+    await fill("Alarm label", "Second alarm");
+    await pressOnTop("Save");
+    await session.waitFor(Alarms.Machine, (s) => s.items.length === 2);
+
+    const alarmMenus = () => [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .filter((b) => (b.getAttribute("aria-label") ?? "").startsWith("Alarm options "));
+    await choose(alarmMenus()[0]?.getAttribute("aria-label") ?? "", "Delete");
+    await session.waitFor(Alarms.Machine, (s) => s.items.length === 1 && s.hasHidden);
+
+    await choose(alarmMenus()[0]?.getAttribute("aria-label") ?? "", "Delete");
+    const afterSecond = await session.runtime.runPromise(Alarms.Machine.use((m) => m.get()));
+    expect(afterSecond.items).toHaveLength(0);
+    expect(afterSecond.hasHidden).toBe(true);
+  });
+
+  it('Never leaves a stale Undo toast when two alarms are deleted concurrently or expire (spec/app/clock/alarms.md, "Deleting an alarm holds it for a five-second Undo window before committing removal")', async () => {
+    const when = Date.UTC(2026, 10, 24, 9, 30);
+    const session = await mountClock(when, emptyRemote(when));
+    await clickTab("Alarms");
+
+    for (const [count, label] of [[1, "Early alarm"], [2, "Late alarm"]] as const) {
+      await press("Add alarm");
+      await fill("Alarm label", label);
+      await pressOnTop("Save");
+      await session.waitFor(Alarms.Machine, (s) => s.items.length === count);
+    }
+
+    const [firstId, secondId] = (await session.runtime.runPromise(Alarms.Machine.use((m) => m.get()))).items.map((a) => a.id);
+    expect([firstId, secondId].every((id) => id !== undefined)).toBe(true);
+
+    await drawn(() => session.runtime.runPromise(Effect.all([
+      deleteAlarmWithUndo(firstId),
+      deleteAlarmWithUndo(secondId),
+    ], { concurrency: "unbounded" })));
+
+    const alarmsAfter = await session.runtime.runPromise(Alarms.Machine.use((m) => m.get()));
+    expect(alarmsAfter.items).toHaveLength(0);
+    expect(alarmsAfter.hasHidden).toBe(true);
+
+    await session.waitFor(Toasts.Machine, (t) => t.showing && t.current.undo && t.current.about === alarmsAfter.hidden.id && t.undos.length === 0);
+    const toastsWhileHidden = await session.runtime.runPromise(Toasts.Machine.use((m) => m.get()));
+    expect([toastsWhileHidden.current.about, toastsWhileHidden.undos.length]).toEqual([alarmsAfter.hidden.id, 0]);
+
+    await session.advance(5_000);
+    await session.waitFor(Alarms.Machine, (s) => !s.hasHidden);
+    await session.waitFor(Toasts.Machine, (t) => !t.showing && t.undos.length === 0);
+  });
+
+  it('Shows a single New timer action in both empty and populated Timers states (spec/app/clock/timers.md, "Story: Run multiple countdown timers")', async () => {
+    const startMs = new Date(2026, 10, 24, 9, 0, 0, 0).getTime();
+    const session = await mountClock(startMs, emptyRemote(startMs));
+
+    await clickTab("Timers");
+    await session.waitFor(ClockView.Machine, (s) => s.tab === "Timers");
+
+    const newTimerButtons = () => [...document.querySelectorAll<HTMLButtonElement>("section[aria-label='Timers'] button")]
+      .filter((btn) => (btn.getAttribute("aria-label") ?? btn.textContent?.trim() ?? "") === "New timer");
+
+    expect(newTimerButtons()).toHaveLength(1);
+    expect(newTimerButtons()[0]?.textContent?.trim()).toBe("New timer");
+
+    await press("Start 1m timer");
+    await session.waitFor(Timers.Machine, (s) => s.items.length === 1);
+    expect(newTimerButtons()).toHaveLength(1);
+    expect(newTimerButtons()[0]?.getAttribute("aria-label")).toBe("New timer");
+
+    await press("Delete 1m timer");
+    await session.waitFor(Timers.Machine, (s) => s.items.length === 0);
+    expect(newTimerButtons()).toHaveLength(1);
+    expect(newTimerButtons()[0]?.textContent?.trim()).toBe("New timer");
+  });
+
+  it('Adopts an agent-started revision 1 stopwatch on cold boot and after an untouched idle boot, while keeping local Reset ahead (spec/app/clock/stopwatch.md, "Story: Time laps with the stopwatch")', async () => {
+    const startMs = new Date(2026, 10, 24, 10, 0, 0, 0).getTime();
+    const coldRemote = emptyRemote(startMs - 5_000);
+    coldRemote.snapshot = {
+      ...coldRemote.snapshot,
+      version: 1,
+      updatedAtMs: startMs - 5_000,
+      stopwatch: { status: "running", startedAtMs: startMs - 5_000, accumulatedMs: 0, laps: [], revision: 1, updatedAtMs: startMs - 5_000 },
+    };
+    const coldSession = await mountClock(startMs, coldRemote);
+    await clickTab("Stopwatch");
+    await coldSession.waitFor(Stopwatch.Machine, (s) => s.status === "Running" && s.startedAt === startMs - 5_000);
+    expect(button("Pause")).toBeDefined();
+
+    await press("Pause");
+    await coldSession.waitFor(Stopwatch.Machine, (s) => s.status === "Paused");
+    await press("Reset");
+    await coldSession.waitFor(Stopwatch.Machine, (s) => s.status === "Reset");
+    await expect.poll(() => coldRemote.snapshot.stopwatch?.status).toBe("reset");
+    expect((coldRemote.snapshot.stopwatch?.revision ?? 0)).toBeGreaterThan(1);
+
+    await closeAll();
+    const idleRemote = emptyRemote(startMs);
+    const idleSession = await mountClock(startMs, idleRemote);
+    await clickTab("Stopwatch");
+    await idleSession.waitFor(Stopwatch.Machine, (s) => s.status === "Reset");
+    idleRemote.snapshot = {
+      ...idleRemote.snapshot,
+      version: 1,
+      updatedAtMs: startMs - 1_000,
+      stopwatch: { status: "running", startedAtMs: startMs - 1_000, accumulatedMs: 0, laps: [], revision: 1, updatedAtMs: startMs - 1_000 },
+    };
+    await drawn(() => idleSession.runtime.runPromise(syncClockNow()));
+    await idleSession.waitFor(Stopwatch.Machine, (s) => s.status === "Running" && s.startedAt === startMs - 1_000);
+  });
+});
