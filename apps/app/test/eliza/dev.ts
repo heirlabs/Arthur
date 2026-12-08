@@ -22,7 +22,6 @@ export async function pnpmDev(env: Record<string, string> = {}): Promise<{ origi
     try {
       process.kill(-dev.pid!, "SIGTERM");
     } catch (cause) {
-      // The group has already ended: the server stopped on its own.
       if ((cause as NodeJS.ErrnoException).code !== "ESRCH") throw cause;
     }
   };
@@ -38,7 +37,6 @@ export async function pnpmDev(env: Record<string, string> = {}): Promise<{ origi
     throw cause;
   });
   dev.unref();
-  // A child's pipes are sockets; unref them so they do not hold this process open either.
   for (const pipe of [dev.stdout, dev.stderr]) if (pipe instanceof Socket) pipe.unref();
   return { origin, stop };
 }

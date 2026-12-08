@@ -37,15 +37,12 @@ test("A journey that fails after starting pnpm dev still lets the test run end, 
     detached: true,
   });
   let said = "";
-  run.stdout.on("data", (chunk: Buffer) => { said += chunk; });
-  run.stderr.on("data", (chunk: Buffer) => { said += chunk; });
-  const exited = new Promise<{ code: number | null }>((done) => run.once("exit", (code) => done({ code })));
+  run.stdout.on("data", (chunk: Buffer) => { said += chunk.toString(); });
+  run.stderr.on("data", (chunk: Buffer) => { said += chunk.toString(); });
   try {
-    const ended = await Promise.race([exited, new Promise<"still running">((done) => setTimeout(done, ends, "still running"))]);
-    expect(ended, said).toEqual({ code: 1 });
+    await expect.poll(() => run.exitCode ?? run.signalCode ?? "still running", { timeout: ends, interval: 1_000 }).toBe(1);
     expect(said).toContain("the browser did not start");
     const origin = fs.readFileSync(originFile, "utf8");
-    // SIGTERM reaches the server as the run ends; give it a moment to close its port.
     await expect.poll(() => serving(origin), { timeout: 15_000, interval: 500 }).toBe(false);
   } finally {
     if (run.exitCode === null && run.signalCode === null) process.kill(-run.pid!, "SIGKILL");

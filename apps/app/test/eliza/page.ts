@@ -4,7 +4,6 @@ import { pnpmDev } from "./dev.ts";
 const started = Date.now();
 const { origin, stop } = await pnpmDev();
 process.stdout.write(`pnpm dev serves ${origin} after ${Date.now() - started} ms\n`);
-// Stop the server if the browser cannot start: nothing else would, and it would keep the run alive.
 const browser = await chromium.launch().catch((cause: unknown) => {
   stop();
   throw cause;
