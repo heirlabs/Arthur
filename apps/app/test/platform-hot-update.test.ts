@@ -23,7 +23,11 @@ async function hmrMessages(origin: string): Promise<{ readonly seen: HmrMessage[
 
 test("A saved .vibe reaches the open page as a hot update that boots Heir again in its place: no reload, the screen it showed and its focus kept, and the new Heir answers Back (spec/app/platform/index.md, \"Story: See my saved change on the page I have open\"; spec/app/platform/index.md, \"Only the newest save's Heir is drawn, once it is ready, and the one it replaces is let go after it\")", async () => {
   const { origin, stop } = await pnpmDev({ HEIR_FAKES: "1" });
-  const browser = await chromium.launch();
+  // Stop the server if the browser cannot start: nothing else would, and it would keep the run alive.
+  const browser = await chromium.launch().catch((cause: unknown) => {
+    stop();
+    throw cause;
+  });
   try {
     const hmr = await hmrMessages(origin);
     const page = await browser.newPage();
