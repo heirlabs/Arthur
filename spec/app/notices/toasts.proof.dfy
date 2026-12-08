@@ -128,7 +128,8 @@ lemma FollowingShowsInItsTime(s: Toasts)
 {
   if |s.undos| > 0 {
     assert s.undos[0] in s.undos;
-  } else if s.next.number > 0 {
+  }
+  if s.next.number > 0 {
     lawExtendedTimeoutsStayLonger_ensures(s.next.chars, false, s.scale);
   }
 }
