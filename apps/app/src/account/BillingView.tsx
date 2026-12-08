@@ -19,7 +19,7 @@ import type { InvoiceEntry } from "./bridge.vibe";
 import { formatDate, formatUsdAmount, formatUsdCents, formatUsdMicros } from "./phone.ts";
 import { openInvoiceLink } from "./machines.vibe";
 import { type AccountRuntime, useAccountShelf } from "./useAccount.ts";
-import { tierDisplayName } from "./plan-names.ts";
+import { freePlan, tierDisplayName } from "./plan-names.ts";
 
 const standingLabels: Record<Standing, string> = {
   Checking: "Checking…",
@@ -206,6 +206,7 @@ function OffersAndInvoices({
               />
             );
           })}
+          <ListRow title={freePlan.name} detail={freePlan.detail} />
         </ListGroup>
       ) : null}
 

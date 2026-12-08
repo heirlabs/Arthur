@@ -12,7 +12,7 @@ import { contained, started } from "../runtime/index.vibe"
 import { createShelf } from "../runtime/index.vibe"
 import { Time } from "../runtime/index.vibe"
 import { accountIdNumber } from "./clock.vibe"
-import { planDisplayName, type PlanDisplayName } from "./plan-names.ts"
+import { paidOffers, planDisplayName, type PlanDisplayName } from "./plan-names.ts"
 
 /** The account sheet's entry in the shell's stack. */
 export const accountLayer = "account"
@@ -324,7 +324,7 @@ export effect function readCatalog(ticket: number, publish: (catalog: Catalog | 
   if (receipt && result?.tag === "Current" && (try accountIsInFront)) {
     const settled = try billing.get()
     if (settled.offers.status !== "Loaded" || settled.offers.ticket !== ticket) return
-    const offers = result.answer.toSorted((a, b) => a.amountCents - b.amountCents)
+    const offers = paidOffers(result.answer).toSorted((a, b) => a.amountCents - b.amountCents)
     try sync(() => publish({ ticket, offers, buyer }))
   }
 }

@@ -13,3 +13,11 @@ export function planDisplayName(key: keyof typeof planDisplayNames): PlanDisplay
 export function tierDisplayName(tier: "Plus" | "Pro"): PlanDisplayName {
   return planDisplayName(tier === "Pro" ? "pro_monthly" : "plus_monthly");
 }
+
+/** The Free plan is listed after the paid plans: it has no price, no allowance and nothing to check out. */
+export const freePlan = { name: "Free", detail: "Included with every account" } as const;
+
+/** The paid plans of a plan list, without Free, which Cloud lists last with no price to sort by. @throws {never} */
+export function paidOffers<T extends { readonly key: string }>(offers: ReadonlyArray<T>): Array<Exclude<T, { readonly key: "free" }>> {
+  return offers.filter((offer): offer is Exclude<T, { readonly key: "free" }> => offer.key !== "free");
+}
