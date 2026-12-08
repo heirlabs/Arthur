@@ -12,6 +12,7 @@ import { contained, started } from "../runtime/index.vibe"
 import { createShelf } from "../runtime/index.vibe"
 import { Time } from "../runtime/index.vibe"
 import { accountIdNumber } from "./clock.vibe"
+import { planDisplayName, type PlanDisplayName } from "./plan-names.ts"
 
 /** The account sheet's entry in the shell's stack. */
 export const accountLayer = "account"
@@ -21,7 +22,7 @@ type Plan =
   | { readonly tag: "PlanUnavailable" }
   | {
     readonly tag: "PlanRead"
-    readonly name: "Plus" | "Pro" | "Credits" | "No plan"
+    readonly name: PlanDisplayName | "Credits" | "No plan"
     readonly paymentDue: boolean
     readonly balanceMicros: number
     readonly allowance: { readonly availableMicros: number; readonly resetsAt: number } | null
@@ -217,7 +218,7 @@ effect function readPlan(cloud: Account, owner: CloudProfile, profile: ReadProfi
   if (view.credit.kind === "unavailable" || (view.planEffectiveUntil !== null && view.planEffectiveUntil <= now)) return unavailable
   const shown = view.plan
   if (shown.tag === "PlanChecking" || shown.tag === "PlanUnavailable") return unavailable
-  const name = shown.tag === "PlanPaid" ? (view.planKey === "pro_monthly" ? "Pro" : "Plus")
+  const name = shown.tag === "PlanPaid" ? planDisplayName(view.planKey === "pro_monthly" ? "pro_monthly" : "plus_monthly")
     : shown.tag === "PlanOnCredits" ? "Credits" : "No plan"
   const allowance = view.allowance
   return {

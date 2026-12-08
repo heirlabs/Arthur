@@ -19,13 +19,7 @@ import type { InvoiceEntry } from "./bridge.vibe";
 import { formatDate, formatUsdAmount, formatUsdCents, formatUsdMicros } from "./phone.ts";
 import { openInvoiceLink } from "./machines.vibe";
 import { type AccountRuntime, useAccountShelf } from "./useAccount.ts";
-
-/** User-facing name of a stored Plus or Pro plan. The stored tier values stay Plus and Pro. */
-function heirPlanLabel(tier: string): string {
-  if (tier === "Pro") return "heirOS Estate";
-  if (tier === "Plus") return "heirOS Family";
-  return tier;
-}
+import { tierDisplayName } from "./plan-names.ts";
 
 const standingLabels: Record<Standing, string> = {
   Checking: "Checking…",
@@ -296,7 +290,7 @@ export function BillingView({ runtime }: { readonly runtime: AccountRuntime }) {
     <div className="space-y-3">
       <Card className="space-y-3 p-4">
         <div className="flex items-center justify-between gap-2">
-          <CardTitle>{isMember ? heirPlanLabel(planState.tier) : "Heir Cloud Plan"}</CardTitle>
+          <CardTitle>{isMember ? tierDisplayName(planState.tier) : "Heir Cloud Plan"}</CardTitle>
           <StatusDot
             status={aiOn(planState) || localAiActive ? "ok" : planState.standing === "Checking" ? "busy" : "warn"}
             label={aiOn(planState) ? "AI on" : localAiActive ? "On-device AI" : "AI off"}
@@ -353,7 +347,7 @@ export function BillingView({ runtime }: { readonly runtime: AccountRuntime }) {
                 disabled={!change.can({ type: "reviewChange", tier: otherTier, member: isMember, tierNow: planState.tier, revision: planState.revision, authorized: shelf.billingAuthorized, elsewhere: billingBusy || codesBusy })}
                 onClick={() => { void change.send({ type: "reviewChange", tier: otherTier, member: isMember, tierNow: planState.tier, revision: planState.revision, authorized: shelf.billingAuthorized, elsewhere: billingBusy || codesBusy }); }}
               >
-                Switch to {otherTier}
+                Switch to {tierDisplayName(otherTier)}
               </Button>
               <Button
                 size="sm"
@@ -417,7 +411,7 @@ export function BillingView({ runtime }: { readonly runtime: AccountRuntime }) {
       {billState.review.tag === "PurchaseReview" && chooseReviewedEvent ? (
         <Card className="space-y-3 p-4">
           <CardTitle>
-            {reviewedOffer ? `${reviewedOffer.name} · ${formatUsdCents(reviewedOffer.amountCents)}/${reviewedOffer.interval}` : heirPlanLabel(billState.review.tier)}
+            {reviewedOffer ? `${reviewedOffer.name} · ${formatUsdCents(reviewedOffer.amountCents)}/${reviewedOffer.interval}` : tierDisplayName(billState.review.tier)}
           </CardTitle>
           <div className="flex flex-wrap gap-2">
             <Button
@@ -480,7 +474,7 @@ export function BillingView({ runtime }: { readonly runtime: AccountRuntime }) {
 
       <ConfirmDialog
         open={chgState.step === "Quoted" && chgState.change.showing}
-        title={`Switch to ${heirPlanLabel(chgState.target)}?`}
+        title={`Switch to ${tierDisplayName(chgState.target)}?`}
         confirmLabel="Confirm change"
         cancelLabel="Not now"
         onConfirm={() => { void change.send({ type: "confirmChange", now: untimed, authorized: shelf.billingAuthorized }); }}

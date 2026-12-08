@@ -242,13 +242,15 @@ describe("Settings", () => {
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain(account.email));
     await vi.waitFor(() => expect(document.querySelector('[aria-label="Cloud plan"]')?.textContent).toContain(shownBalance));
     await drawn(() => document.querySelector<HTMLElement>('[role="dialog"] summary')?.click());
-    const offerPrice = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(19.5);
     const roundUsd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 0 });
     await vi.waitFor(() => {
       const [plus, pro] = [...document.querySelectorAll('[aria-label="Plans"] li')].map((row) => row.textContent);
-      expect(plus).toContain(offerPrice);
-      expect(plus).toContain(roundUsd.format(16));
-      expect(pro).toContain(roundUsd.format(49));
+      expect(plus).toContain("heirOS Family");
+      expect(plus).toContain(`${roundUsd.format(19)}/month`);
+      expect(plus).toContain(`${roundUsd.format(15)}/mo allowance`);
+      expect(pro).toContain("heirOS Estate");
+      expect(pro).toContain(`${roundUsd.format(99)}/month`);
+      expect(pro).toContain(`${roundUsd.format(85)}/mo allowance`);
     });
     await backFromAccount(heir);
 
@@ -372,19 +374,19 @@ describe("Settings", () => {
     const reviewPlus = async () => {
       await vi.waitFor(() => expect(document.querySelector('[aria-label="Cloud plan"]')?.textContent).toContain("No plan"));
       await drawn(() => document.querySelector<HTMLElement>('[role="dialog"] summary')?.click());
-      await vi.waitFor(() => expect(button("Review Plus subscription")).toBeTruthy());
-      await press("Review Plus subscription");
+      await vi.waitFor(() => expect(button("Review heirOS Family subscription")).toBeTruthy());
+      await press("Review heirOS Family subscription");
     };
     await tap("Account");
     await reviewPlus();
-    await vi.waitFor(() => expect(document.querySelector('[aria-label="Review subscription"]')?.textContent).toContain("$19.50"));
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Review subscription"]')?.textContent).toContain("$19"));
     expect(checkout.starts).toEqual([]);
     await press("Not now");
     expect(checkout.opened).toEqual([]);
-    await press("Review Plus subscription");
+    await press("Review heirOS Family subscription");
     world.voice.credentialId = "cred-new";
     await press("Continue to Stripe");
-    await vi.waitFor(() => expect(button("Review Plus subscription")).toBeTruthy());
+    await vi.waitFor(() => expect(button("Review heirOS Family subscription")).toBeTruthy());
     expect(checkout.starts).toEqual([]);
     // spec/app/account/session.md, "The store's answer is the account signed in: the same native credential keeps its sign-in number, any other takes a new one, and a store that cannot be read leaves no sign-in in use until it is read again"; spec/app/account/billing.md, "A new sign-in, or signing out, ends the visit and the checkout waiting, and leaves nothing under way or to tell"; spec/app/account/access.md, "A new sign-in, or signing out, shows both switches off until they are read again for it"; spec/app/account/billing.md, "The plans and their prices are read from Cloud, and only the newest reading is taken": back in Heir, the new credential is a new sign-in told to every account machine, and Plans, retired on leaving, are read again for it before the next checkout opens
     const asked = (await accountRuntime(heir).runPromise(Access.Machine.use((access) => access.get()))).read.ticket;
@@ -407,7 +409,7 @@ describe("Settings", () => {
     checkout.returned = checkoutSession;
     await drawn(() => window.dispatchEvent(new Event("heir-billing-return")));
     await vi.waitFor(() => expect(checkout.confirmations).toEqual([checkoutSession]));
-    await vi.waitFor(() => expect(document.querySelector('[aria-label="Cloud plan"]')?.textContent).toContain("Plus"));
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Cloud plan"]')?.textContent).toContain("heirOS Family"));
     checkout.returned = checkoutSession;
     await drawn(() => window.dispatchEvent(new Event("heir-billing-return")));
     expect(checkout.confirmations).toEqual([checkoutSession]);
@@ -425,7 +427,7 @@ describe("Settings", () => {
     await fill("Redemption code", "ABCD-2345-EFGH-6789");
     await press("Redeem");
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Code redeemed"));
-    await vi.waitFor(() => expect(document.querySelector('[aria-label="Cloud plan"]')?.textContent).toContain("Plus"));
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Cloud plan"]')?.textContent).toContain("heirOS Family"));
     const key: unknown = expect.any(String);
     expect(redemption.calls).toEqual([{ code: "ABCD2345EFGH6789", key }]);
   });

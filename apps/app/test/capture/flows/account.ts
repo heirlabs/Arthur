@@ -399,10 +399,10 @@ async function shotSheet({ page, shot }: Capture, label: string) {
   await shot(label);
 }
 
-/** What a quote for `kind` of a change costs: eliza's cloud charges the rest of the period's difference between Plus, $30, and Pro, $100, for an upgrade, and nothing now for a downgrade. */
+/** What a quote for `kind` of a change costs: the cloud charges the rest of the period's difference between heirOS Family, $19, and heirOS Estate, $99, for an upgrade, and nothing now for a downgrade. */
 const quoteOf = (upgrade: boolean, now: number, periodStart: number, periodEnd: number) => ({
-  dueNow: { amountDueCents: upgrade ? Math.round(7000 * (periodEnd - now) / (periodEnd - periodStart)) : 0 },
-  recurringEstimate: { amountDueCents: upgrade ? 10_000 : 3000 },
+  dueNow: { amountDueCents: upgrade ? Math.round(8000 * (periodEnd - now) / (periodEnd - periodStart)) : 0 },
+  recurringEstimate: { amountDueCents: upgrade ? 9900 : 1900 },
   effectiveAt: upgrade ? now : periodEnd, expiresAt: Math.min(periodEnd, now + quoteLifetime),
 });
 
