@@ -35,7 +35,7 @@ module clips {
     const scale = Math.min(1, maximumEdge / Math.max(width, height))
     canvas.width = Math.max(2, Math.round((sideways ? height : width) * scale / 2) * 2)
     canvas.height = Math.max(2, Math.round((sideways ? width : height) * scale / 2) * 2)
-    const drawer = canvas.getContext("2d", { heir: false })
+    const drawer = canvas.getContext("2d", { alpha: false })
     if (drawer === null) throw new Error("Video editing is unavailable.")
     const draw = () => {
       drawer.save()
