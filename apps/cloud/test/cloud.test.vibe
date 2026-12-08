@@ -23,6 +23,7 @@ import { base64Bytes, entitlementPublicKey, entitlementPublicKeyMatches, hexByte
 import { deploy, elizaosCloud, generated, profiled, readSecrets, recordResources, registrationOn, secretProblems, settledSecrets, workerSecrets } from "../src/operator.vibe"
 import { elizaCloudRoutes, tableProblems } from "../src/routes.vibe"
 import { smoke } from "../src/smoke.vibe"
+import { pricesChecked } from "./support/prices-check.ts"
 import { heirCloudWorker } from "../src/worker.vibe"
 import { leakedElizaHost, problemsRendering, renderEnvironment } from "../src/wrangler.vibe"
 import apiTemplate from "../wrangler/api.template.json" with { type: "json" }
@@ -781,7 +782,14 @@ describe(`A deployed environment is ready when every public gate passes (spec/cl
     const staleFile = `${run}/stale-profile.json`
     try files.writeFileString(staleFile, JSON.stringify({ ...profile, environments: { ...profile.environments, staging: { ...settings, billing: { ...settings.billing!, apiUrl: stale.origin } } } }))
     const wrongAmount = operate("prices", ["--environment", "staging", "--profile", staleFile, "--env-file", secretsFile]) catch (failure) => failure._tag === "OperatorFailed" ? failure.problem : failure._tag
-    try holds(() => assert.ok(typeof wrongAmount === "string" && /WrongAmount|amount/i.test(wrongAmount), String(wrongAmount)))
+    try holds(() => assert.strictEqual(wrongAmount, "elizaos-cloud prices check failed (exit 1)"))
+    // The operator command passes eliza's output through, so ask eliza's own check what it names: the right catalog passes, the stale one fails as CatalogMismatch (eliza's name for a wrong amount or mode).
+    const right = try tryPromise(() => pricesChecked(profileFile, store, secrets, "staging"))
+    const stalePrices = try tryPromise(() => pricesChecked(staleFile, store, secrets, "staging"))
+    try holds(() => assert.strictEqual(right.status, 0, right.output))
+    try holds(() => assert.notStrictEqual(stalePrices.status, 0))
+    try holds(() => assert.match(stalePrices.output, /CatalogMismatch/))
+    try holds(() => assert.notMatch(right.output, /CatalogMismatch|WrongAmount|WrongMode/))
     const origin = try serving(cloud, run)
     const reach = hosting(origin, { api: settings.api, web: settings.web })
     const gates = try (smoke("staging", { api: settings.api, web: settings.web }, settings.name) |> Effect.provide(%, FetchHttpClient.layer) |> Effect.provideService(%, FetchHttpClient.Fetch, reach))
@@ -801,7 +809,7 @@ describe(`Heir's app is registered with each cloud it talks to (spec/cloud/index
       const registration = registrationAt(environment, row.appLinkHost)
       try holds(() => assert.deepStrictEqual(
         [registration.clientId, registration.androidPackage, registration.displayName, registration.certFingerprints[0], registration.signInReturn, registration.billingReturn, registration.connectReturn],
-        [heirPackage, heirPackage, heirName, releaseSigner, { origin: `https://${row.appLinkHost}`, path: "/auth/callback" }, { origin: `https://${row.appLinkHost}`, path: "/heiros/billing/return" }, { origin: `https://${row.appLinkHost}`, path: "/heiros/connect/return" }]))
+        [heirPackage, heirPackage, heirName, releaseSigner, { origin: `https://${row.appLinkHost}`, path: "/heiros/auth/callback" }, { origin: `https://${row.appLinkHost}`, path: "/heiros/billing/return" }, { origin: `https://${row.appLinkHost}`, path: "/heiros/connect/return" }]))
       try holds(() => assert.ok(returnsOffApi(registration, settings.api)))
       const links = try assetLinks(registration, settings.api)
       try holds(() => assert.ok(assetLinksNameHeir(links, environment)))
