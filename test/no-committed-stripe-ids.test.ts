@@ -7,13 +7,12 @@ import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
-// A Stripe-issued id has a digit and an upper-case letter in a long suffix. The tracked
-// placeholders (for example price_heirOSFamilyMonthly) have no digit, so they never match.
+// Any long suffix counts as Stripe-issued, whatever its mix of letters and digits, unless it
+// spells a placeholder (for example price_heirOSFamilyMonthly). The words are the ones the
+// operator's deploy refuses as placeholders, so the two checks agree on what is real.
 const ID = /\b(?:price|prod)_[A-Za-z0-9]{14,}\b/g;
-const issued = (id: string) => {
-  const suffix = id.slice(id.indexOf("_") + 1);
-  return /[0-9]/.test(suffix) && /[A-Z]/.test(suffix);
-};
+const PLACEHOLDER = /heir|example|placeholder|changeme|replace|your|todo|fixme|xxx/i;
+const issued = (id: string) => !PLACEHOLDER.test(id.slice(id.indexOf("_") + 1));
 
 // Recorded Stripe test-mode responses the emulator replays. Allowed only while every
 // object in the file says livemode false.
