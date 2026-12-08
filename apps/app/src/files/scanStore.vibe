@@ -275,7 +275,7 @@ module web {
     try {
       const odd = turns % 2 !== 0
       const canvas = new OffscreenCanvas(odd ? bitmap.height : bitmap.width, odd ? bitmap.width : bitmap.height)
-      const context = canvas.getContext("2d", { heir: false })
+      const context = canvas.getContext("2d", { alpha: false })
       if (context === null) return image
       context.translate(canvas.width / 2, canvas.height / 2)
       context.rotate(turns * Math.PI / 2)
