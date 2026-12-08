@@ -293,7 +293,7 @@ export function BillingView({ runtime }: { readonly runtime: AccountRuntime }) {
           <CardTitle>{isMember ? tierDisplayName(planState.tier) : "Heir Cloud Plan"}</CardTitle>
           <StatusDot
             status={aiOn(planState) || localAiActive ? "ok" : planState.standing === "Checking" ? "busy" : "warn"}
-            label={aiOn(planState) ? "AI on" : localAiActive ? "On-device AI" : "AI off"}
+            label={aiOn(planState) ? "SI on" : localAiActive ? "On-device SI" : "SI off"}
             showLabel
           />
         </div>

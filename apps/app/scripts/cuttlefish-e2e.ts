@@ -1487,13 +1487,13 @@ async function interactSettings(
     adb,
     (list) => {
       const text = allUiText(list);
-      return /on-device ai|gemma|local model|running locally/i.test(text) && /sign in|heir cloud|renew sign-in/i.test(text);
+      return /on-device (?:ai|si)|gemma|local model|running locally/i.test(text) && /sign in|heir cloud|renew sign-in/i.test(text);
     },
     6000,
     500,
   );
   const panelText = allUiText(panelNodes);
-  const sawLocalAi = /on-device ai|gemma|local model|running locally/i.test(panelText);
+  const sawLocalAi = /on-device (?:ai|si)|gemma|local model|running locally/i.test(panelText);
   const sawSignIn = /sign in|heir cloud|renew sign-in/i.test(panelText);
   const accountShot = adb.screencap("app-settings-account.png");
   screenshots.push(accountShot);
