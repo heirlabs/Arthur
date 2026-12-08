@@ -105,14 +105,19 @@ corepack prepare pnpm@10.24.0 --activate
 node --version    # v26 or newer
 pnpm install
 pnpm eliza
+pnpm --filter @repo/app exec playwright install chromium
 ```
 
 `pnpm eliza` builds the commit named in [`eliza.lock.json`](eliza.lock.json) outside the repository and links it as `.eliza`. Every worktree can share that build. Typecheck, test, build, and dev say so when it is missing.
 
+`playwright install chromium` fetches the browser that the installed Playwright drives. The browser journeys and the hot-update journey launch it, and they fail without it. Run it again after a Playwright upgrade, because each Playwright release pins its own browser build.
+
+`pnpm check` first builds the packages its types and tests stages read from their `dist/` (`@repo/agent`, `@repo/deployment`, `@repo/design-system`, `@repo/eliza-harness` and `@repo/cloud`), the same tasks CI runs before the app tests. Turbo caches them, so a second run costs nothing when they are up to date.
+
 | Command | What it does |
 |---|---|
 | `pnpm dev` | Studio and the app, with the pinned agent started for that run |
-| `pnpm check` | Models, proofs, types, tests, traces, and each page explored |
+| `pnpm check` | Builds its prerequisites, then models, proofs, types, tests, traces, and each page explored |
 | `pnpm --filter @repo/app exec vitest run test/calendar` | One area's journeys |
 | `pnpm cli qa run` | The QA matrix over the agent and a fake phone |
 
