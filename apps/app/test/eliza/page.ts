@@ -4,7 +4,10 @@ import { pnpmDev } from "./dev.ts";
 const started = Date.now();
 const { origin, stop } = await pnpmDev();
 process.stdout.write(`pnpm dev serves ${origin} after ${Date.now() - started} ms\n`);
-const browser = await chromium.launch();
+const browser = await chromium.launch().catch((cause: unknown) => {
+  stop();
+  throw cause;
+});
 try {
   const page = await browser.newPage();
   page.setDefaultTimeout(600_000);
