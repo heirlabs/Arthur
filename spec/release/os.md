@@ -431,7 +431,7 @@ pure val stableOsChannelTag = "os-stable"
 pure val osChannelManifest = "heir-os-update.json"
 pure val maxOsRedirects = 3
 pure val maxOsBytes = 12884901888
-pure val osEarlierRepositories = Set()
+pure val osEarlierRepositories: Set[str] = Set()
 
 pure def osKeptBy(repository: str): bool = repository == osChannelRepository or osEarlierRepositories.contains(repository)
 
