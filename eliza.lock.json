@@ -1,5 +1,5 @@
 {
-  "remote": "https://github.com/elizaOS/eliza.git",
-  "branch": "develop",
-  "commit": "32593d70b1b8142ee46112cc9b09f704f566e36a"
+  "remote": "https://github.com/heirlabs/eliza-fork.git",
+  "branch": "heir/plan-catalog",
+  "commit": "61e222ae09d0043d3f1e91af60fbe0b04d82fc38"
 }
