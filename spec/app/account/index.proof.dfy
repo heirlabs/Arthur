@@ -370,3 +370,67 @@ lemma LaunchTakesTheNextNumber(s: Resident, after: Resident, out: seq<Effect>)
 {
   assert out[0] in out;
 }
+
+lemma cancelStart_ensures(s: Resident, ticket: int)
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> alwaysADownAgentWaitsForSomething(cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> alwaysALaunchIsOwnedOnlyWhileStarting(cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> alwaysAutomaticStartsAreBounded(cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> alwaysTheAgentIsCheckedOnlyWhileUp(cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> alwaysNothingRunsWhileHeld(cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> alwaysErasingStopsTheAgent(cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> alwaysEachPhaseHasItsReason(cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepAnAgentWaitingForTheOwnerIsStartedOnlyByThem(s, "cancelStart", cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepARefusedStartAsksTheOwner(s, "cancelStart", cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepACancelledStartStopsOnlyItsOwnLaunch(s, "cancelStart", cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepOnlyAConfirmedStopEndsStopping(s, "cancelStart", cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepEveryStartTakesTheNextNumber(s, cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepAStopNamesItsStart(s, cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepOnlyAnAutomaticStartIsCounted(s, "cancelStart", cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepLivenessChecksAreTenSecondsApart(s, "cancelStart", cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepAnAgentThatLeavesUpIsUnbound(s, cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepJoiningARunningAgentStartsNothing(s, "cancelStart", cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepReviewEndsOnlyWhenTheRecordsAreArchivedOrErased(s, "cancelStart", cancelStart(s, ticket).state))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepEveryReviewIsOpened(s, cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepAHolderIsToldOnlyOnceTheAgentIsDown(s, cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepAChangeEndsWithTheAgentStarted(s, "cancelStart", cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepNothingStartsAfterErasing(s, cancelStart(s, ticket).state, cancelStart(s, ticket).out))
+  ensures (inv(s) ==> canCancelStart(s, ticket) ==> stepAnAgentWaitingForReviewStillWaitsAfterReopening(s, "cancelStart", cancelStart(s, ticket).state))
+{
+  if inv(s) && canCancelStart(s, ticket) && s.owned {
+    var o := cancelStart(s, ticket).out;
+    assert o == [Halt(s.launch, s.halt + 1), Unbind];
+    assert o[0] in o && o[0].Halt?;
+  }
+}
+
+lemma retryStop_ensures(s: Resident)
+  ensures (inv(s) ==> canRetryStop(s) ==> alwaysADownAgentWaitsForSomething(retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> alwaysALaunchIsOwnedOnlyWhileStarting(retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> alwaysAutomaticStartsAreBounded(retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> alwaysTheAgentIsCheckedOnlyWhileUp(retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> alwaysNothingRunsWhileHeld(retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> alwaysErasingStopsTheAgent(retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> alwaysEachPhaseHasItsReason(retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepAnAgentWaitingForTheOwnerIsStartedOnlyByThem(s, "retryStop", retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepARefusedStartAsksTheOwner(s, "retryStop", retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepACancelledStartStopsOnlyItsOwnLaunch(s, "retryStop", retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepOnlyAConfirmedStopEndsStopping(s, "retryStop", retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepEveryStartTakesTheNextNumber(s, retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepAStopNamesItsStart(s, retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepOnlyAnAutomaticStartIsCounted(s, "retryStop", retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepLivenessChecksAreTenSecondsApart(s, "retryStop", retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepAnAgentThatLeavesUpIsUnbound(s, retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepJoiningARunningAgentStartsNothing(s, "retryStop", retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepReviewEndsOnlyWhenTheRecordsAreArchivedOrErased(s, "retryStop", retryStop(s).state))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepEveryReviewIsOpened(s, retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepAHolderIsToldOnlyOnceTheAgentIsDown(s, retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepAChangeEndsWithTheAgentStarted(s, "retryStop", retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepNothingStartsAfterErasing(s, retryStop(s).state, retryStop(s).out))
+  ensures (inv(s) ==> canRetryStop(s) ==> stepAnAgentWaitingForReviewStillWaitsAfterReopening(s, "retryStop", retryStop(s).state))
+{
+  if inv(s) && canRetryStop(s) {
+    var o := retryStop(s).out;
+    assert o == [Halt(s.launch, s.halt + 1)];
+    assert o[0] in o && o[0].Halt?;
+  }
+}

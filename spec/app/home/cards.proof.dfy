@@ -83,7 +83,7 @@ lemma lawTheFollowingItemIsNotOverdue_ensures(items: seq<Item>, now: int)
 }
 
 lemma TapView(before: Cards, via: string, after: Cards, out: seq<Effect>)
-  ensures stepATapOpensOneApp(before, via, after, out) == (((|ProofLib.Filter((e: Effect) => e.Go?, out)| == 1) == isCardTap(via)) && (!(((via == "openCard") && (exists e :: e in out && e.ReadCalendar?))) || failed(before.calendar)))
+  ensures stepATapOpensOneApp(before, via, after, out) == (((|ProofLib.Filter((e: Effect) => (if e.Go? then true else false), out)| == 1) == isCardTap(via)) && (!(((via == "openCard") && (exists e :: e in out && e.ReadCalendar?))) || failed(before.calendar)))
 {
 }
 
@@ -119,7 +119,7 @@ lemma look_ensures(c: Cards, now: int)
     var after := look(c, now);
     TapView(c, "look", after.state, after.out);
     assert forall i :: 0 <= i < |after.out| ==> !after.out[i].Go?;
-    ProofLib.FilterNone((e: Effect) => e.Go?, after.out);
+    ProofLib.FilterNone((e: Effect) => (if e.Go? then true else false), after.out);
   }
 }
 
@@ -137,7 +137,7 @@ lemma dayBegins_ensures(c: Cards, now: int, day: int)
     var after := dayBegins(c, now, day);
     TapView(c, "dayBegins", after.state, after.out);
     assert forall i :: 0 <= i < |after.out| ==> !after.out[i].Go?;
-    ProofLib.FilterNone((e: Effect) => e.Go?, after.out);
+    ProofLib.FilterNone((e: Effect) => (if e.Go? then true else false), after.out);
   }
 }
 
@@ -156,8 +156,8 @@ lemma openCard_ensures(c: Cards, kind: Kind, now: int)
     TapView(c, "openCard", after.state, after.out);
     var rest := after.out[1..];
     assert forall i :: 0 <= i < |rest| ==> !rest[i].Go?;
-    ProofLib.FilterCons((e: Effect) => e.Go?, after.out);
-    ProofLib.FilterNone((e: Effect) => e.Go?, rest);
+    ProofLib.FilterCons((e: Effect) => (if e.Go? then true else false), after.out);
+    ProofLib.FilterNone((e: Effect) => (if e.Go? then true else false), rest);
   }
 }
 
@@ -175,8 +175,8 @@ lemma openCardBeside_ensures(c: Cards, kind: Kind, shell: app__shell_Shell, land
     var after := openCardBeside(c, kind, shell, landscapePhone, shown);
     TapView(c, "openCardBeside", after.state, after.out);
     assert |after.out| == 1 && after.out[0].Go?;
-    ProofLib.FilterCons((e: Effect) => e.Go?, after.out);
-    ProofLib.FilterNil((e: Effect) => e.Go?, after.out[1..]);
+    ProofLib.FilterCons((e: Effect) => (if e.Go? then true else false), after.out);
+    ProofLib.FilterNil((e: Effect) => (if e.Go? then true else false), after.out[1..]);
   }
 }
 
@@ -194,8 +194,8 @@ lemma openMailCard_ensures(c: Cards, shell: app__shell_Shell, beside: bool, show
     var after := openMailCard(c, shell, beside, shown);
     TapView(c, "openMailCard", after.state, after.out);
     assert |after.out| == 1 && after.out[0].Go?;
-    ProofLib.FilterCons((e: Effect) => e.Go?, after.out);
-    ProofLib.FilterNil((e: Effect) => e.Go?, after.out[1..]);
+    ProofLib.FilterCons((e: Effect) => (if e.Go? then true else false), after.out);
+    ProofLib.FilterNil((e: Effect) => (if e.Go? then true else false), after.out[1..]);
   }
 }
 

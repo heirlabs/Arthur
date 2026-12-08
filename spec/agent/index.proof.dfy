@@ -1,18 +1,19 @@
 lemma NotNativeSpeechOrControl(r: Route)
   requires |r.path| >= 11
-  requires !(r.path[5] == "a"[0] && r.path[6] == "l"[0] && r.path[10] == "-"[0])
+  requires !(r.path[5] == "h"[0] && r.path[6] == "e"[0] && r.path[7] == "i"[0] && r.path[8] == "r"[0] && r.path[9] == "-"[0] && r.path[10] == "s"[0])
   requires !(r.path[5] == "a"[0] && r.path[6] == "s"[0])
+  requires !(r.path[5] == "h"[0] && r.path[6] == "e"[0] && r.path[7] == "i"[0] && r.path[8] == "r"[0] && r.path[9] == "-"[0] && r.path[10] == "c"[0])
   requires !(r.path[5] == "h"[0] && r.path[6] == "o"[0])
   ensures r !in nativeSpeechRoutes
   ensures r !in nativeControlRoutes
   ensures r !in nativeMessagesReviewRoutes
 {
-  assert nativeSpeechRoutes[0].path[5] == "a"[0] && nativeSpeechRoutes[0].path[6] == "l"[0] && nativeSpeechRoutes[0].path[10] == "-"[0];
+  assert nativeSpeechRoutes[0].path[5] == "h"[0] && nativeSpeechRoutes[0].path[6] == "e"[0] && nativeSpeechRoutes[0].path[7] == "i"[0] && nativeSpeechRoutes[0].path[8] == "r"[0] && nativeSpeechRoutes[0].path[9] == "-"[0] && nativeSpeechRoutes[0].path[10] == "s"[0];
   assert nativeSpeechRoutes[1].path[5] == "a"[0] && nativeSpeechRoutes[1].path[6] == "s"[0];
-  assert nativeControlRoutes[0].path[5] == "a"[0] && nativeControlRoutes[0].path[6] == "l"[0] && nativeControlRoutes[0].path[10] == "-"[0];
-  assert nativeControlRoutes[1].path[5] == "a"[0] && nativeControlRoutes[1].path[6] == "l"[0] && nativeControlRoutes[1].path[10] == "-"[0];
-  assert nativeControlRoutes[2].path[5] == "a"[0] && nativeControlRoutes[2].path[6] == "l"[0] && nativeControlRoutes[2].path[10] == "-"[0];
-  assert nativeControlRoutes[3].path[5] == "a"[0] && nativeControlRoutes[3].path[6] == "l"[0] && nativeControlRoutes[3].path[10] == "-"[0];
+  assert nativeControlRoutes[0].path[5] == "h"[0] && nativeControlRoutes[0].path[6] == "e"[0] && nativeControlRoutes[0].path[7] == "i"[0] && nativeControlRoutes[0].path[8] == "r"[0] && nativeControlRoutes[0].path[9] == "-"[0] && nativeControlRoutes[0].path[10] == "c"[0];
+  assert nativeControlRoutes[1].path[5] == "h"[0] && nativeControlRoutes[1].path[6] == "e"[0] && nativeControlRoutes[1].path[7] == "i"[0] && nativeControlRoutes[1].path[8] == "r"[0] && nativeControlRoutes[1].path[9] == "-"[0] && nativeControlRoutes[1].path[10] == "c"[0];
+  assert nativeControlRoutes[2].path[5] == "h"[0] && nativeControlRoutes[2].path[6] == "e"[0] && nativeControlRoutes[2].path[7] == "i"[0] && nativeControlRoutes[2].path[8] == "r"[0] && nativeControlRoutes[2].path[9] == "-"[0] && nativeControlRoutes[2].path[10] == "c"[0];
+  assert nativeControlRoutes[3].path[5] == "h"[0] && nativeControlRoutes[3].path[6] == "e"[0] && nativeControlRoutes[3].path[7] == "i"[0] && nativeControlRoutes[3].path[8] == "r"[0] && nativeControlRoutes[3].path[9] == "-"[0] && nativeControlRoutes[3].path[10] == "c"[0];
   assert nativeMessagesReviewRoutes[0].path[5] == "h"[0] && nativeMessagesReviewRoutes[0].path[6] == "o"[0];
   assert nativeMessagesReviewRoutes[1].path[5] == "h"[0] && nativeMessagesReviewRoutes[1].path[6] == "o"[0];
 }

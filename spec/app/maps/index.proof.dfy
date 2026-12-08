@@ -1,6 +1,6 @@
 lemma StepArrivalFilter(before: Maps, via: string, after: Maps, out: seq<Effect>)
   ensures stepArrivalAwayIsToldOnce(before, via, after, out) ==
-    ((|ProofLib.Filter((e: Effect) => e.TellArrival?, out)| <= 1) && !((exists e :: e in out && !((if e.TellArrival? then ((((via == "locationFix") && before.trip.away) && after.trip.guidance.Arrived?) && (e.place == before.place)) else true)))))
+    ((|ProofLib.Filter((e: Effect) => (if e.TellArrival? then true else false), out)| <= 1) && !((exists e :: e in out && !((if e.TellArrival? then ((((via == "locationFix") && before.trip.away) && after.trip.guidance.Arrived?) && (e.place == before.place)) else true)))))
 {
 }
 
@@ -34,7 +34,7 @@ lemma NoArrival(before: Maps, via: string, after: Maps, out: seq<Effect>)
   ensures stepArrivalAwayIsToldOnce(before, via, after, out)
 {
   StepArrivalFilter(before, via, after, out);
-  ProofLib.FilterNone((e: Effect) => e.TellArrival?, out);
+  ProofLib.FilterNone((e: Effect) => (if e.TellArrival? then true else false), out);
 }
 
 lemma ArrivalAtMostOne(before: Maps, via: string, after: Maps, out: seq<Effect>)
@@ -44,7 +44,7 @@ lemma ArrivalAtMostOne(before: Maps, via: string, after: Maps, out: seq<Effect>)
   ensures stepArrivalAwayIsToldOnce(before, via, after, out)
 {
   StepArrivalFilter(before, via, after, out);
-  var p := (e: Effect) => e.TellArrival?;
+  var p := (e: Effect) => (if e.TellArrival? then true else false);
   if |out| == 0 {
     ProofLib.FilterNil(p, out);
   } else if |out| == 1 {
