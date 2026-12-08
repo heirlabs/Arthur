@@ -125,6 +125,27 @@ export function generated(values: Readonly<Record<string, string>>): Record<stri
   return next
 }
 
+/** The plan bindings of a billing profile: each plan's price and product ids at the payment provider. */
+export type PlanBindings = NonNullable<EnvironmentProfile["billing"]>["plans"]
+
+/** What a Stripe id of this kind is not: the committed example names (`price_heirOSFamilyMonthly`), a word, or too short to be issued. */
+const placeholderId = (id: string, kind: "price" | "prod"): boolean =>
+  id.length < kind.length + 1 + 14 || /heir|example|placeholder|changeme|replace|your|todo|fixme|xxx/i.test(id)
+
+/**
+ * The plan ids that were written by hand rather than issued by the payment provider. A placeholder fits the profile's
+ * schema, so only this and the catalog check stop a deploy from shipping one. It reads the profile only.
+ */
+export function placeholderPriceProblems(plans: PlanBindings | undefined): ReadonlyArray<string> {
+  const problems: Array<string> = []
+  for (const [plan, binding] of Object.entries(plans ?? {})) {
+    if (binding === undefined) continue
+    if (placeholderId(binding.priceId, "price")) problems.push(`${plan}: priceId ${binding.priceId} is a placeholder, not an id the payment provider issued`)
+    if (placeholderId(binding.productId, "prod")) problems.push(`${plan}: productId ${binding.productId} is a placeholder, not an id the payment provider issued`)
+  }
+  return problems
+}
+
 /** Why the secrets cannot serve `environment`: a missing value, a key of the wrong Stripe mode, a malformed one, or a deployed Eliza Cloud host. */
 export function secretProblems(values: Readonly<Record<string, string>>, environment: CloudEnvironment): ReadonlyArray<string> {
   const problems = [...providedSecrets, ...internalSecrets].filter((name) => !values[name]).map((name) => `${name} is missing`)
@@ -335,7 +356,8 @@ export effect function renderInto(out: string, profile: CloudProfile, environmen
 export type Component = "api" | "edge" | "all"
 
 /**
- * One rollout of an environment: its secrets read under the frozen rule, its resources checked, both Workers rendered
+ * One rollout of an environment: its secrets read under the frozen rule, its plan prices checked (no placeholder id, and eliza's
+ * catalog check against the payment provider), its resources checked, both Workers rendered
  * into a private directory, then the API Worker deployed with its secrets and the web host after it. The rollout's
  * machine refuses each step whose checks have not all passed.
  */
@@ -353,6 +375,16 @@ export effect function deploy(at: { readonly environment: CloudEnvironment; read
       if (!entitlementPublicKeyMatches(values.CLOUD_ENTITLEMENT_KEY ?? "", entitlement.publicKeys, entitlement.keyId)) {
         throw new OperatorFailed({ problem: `CLOUD_ENTITLEMENT_KEY does not match entitlement.publicKeys[${entitlement.keyId}] in ${at.profile}` })
       }
+      const placeholders = placeholderPriceProblems(profile.environments[at.environment].billing?.plans)
+      if (placeholders.length > 0) {
+        try rollout.send({ type: "checkPlanPrices", sold: false })
+        throw new OperatorFailed({ problem: placeholders.join("\n") })
+      }
+      checkPrices(profile, at.environment, values) catch effect (refused) => {
+        try rollout.send({ type: "checkPlanPrices", sold: false })
+        throw refused
+      }
+      try rollout.send({ type: "checkPlanPrices", sold: true })
       const resources = try resourcesOf(at.resources)
       const verified = reconciled(at.environment, resources, values.DATABASE_URL, false) catch effect (refused) => {
         try rollout.send({ type: "checkResources", recorded: false })
@@ -376,6 +408,24 @@ export effect function deploy(at: { readonly environment: CloudEnvironment; read
       }
       return { environment: at.environment, deployed: at.component }
     }
+  })
+}
+
+/**
+ * Eliza's own check of the environment's model prices and of the payment provider's catalog against the profile's plans:
+ * a placeholder id, an id of the other Stripe mode, or another amount fails it, and so does a database nobody answers.
+ * The Stripe key must fit the environment first, so a live key never checks a staging catalog.
+ */
+export effect function checkPrices(profile: CloudProfile, environment: CloudEnvironment, values: Readonly<Record<string, string>>) {
+  const store = values.DATABASE_URL
+  if (!store) throw new OperatorFailed({ problem: "the secrets file has no DATABASE_URL" })
+  const stripe = values.STRIPE_SECRET_KEY
+  if (!stripe || !/^(sk|rk)_(live|test)_/.test(stripe) || !paymentKeyFits(environment === "production", /^(sk|rk)_live_/.test(stripe))) {
+    throw new OperatorFailed({ problem: environment === "production" ? "STRIPE_SECRET_KEY must be a live key in production" : "STRIPE_SECRET_KEY must be a test key in staging" })
+  }
+  return try scoped(effect {
+    const written = try registrationInto(try privateDirectory(), profile, environment)
+    try elizaosCloud(["prices", "check", "--profile", written.profileFile, "--environment", environment, "--store", store], values)
   })
 }
 

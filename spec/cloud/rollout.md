@@ -18,11 +18,12 @@ reaches through Hyperdrive.
 
 ```quint
 type Vault = Unread | Incomplete | Complete
+type Prices = Unpriced | Priced | Mispriced
 type Resources = Unchecked | Verified | Conflicting
 type Worker = Waiting | Deployed
-type Rollout = { frozen: bool, vault: Vault, generated: bool, resources: Resources, rendered: bool, api: Worker, edge: Worker }
+type Rollout = { frozen: bool, vault: Vault, generated: bool, prices: Prices, resources: Resources, rendered: bool, api: Worker, edge: Worker }
 
-pure val initial: Rollout = { frozen: false, vault: Unread, generated: false, resources: Unchecked, rendered: false, api: Waiting, edge: Waiting }
+pure val initial: Rollout = { frozen: false, vault: Unread, generated: false, prices: Unpriced, resources: Unchecked, rendered: false, api: Waiting, edge: Waiting }
 ```
 
 ### A rollout run by CI is frozen before it reads its secrets
@@ -46,10 +47,22 @@ pure def readSecrets(r: Rollout, internalMissing: bool, providedFit: bool): Roll
   { ...r, generated: generates, vault: if (providedFit and (not(internalMissing) or generates)) Complete else Incomplete }
 ```
 
-### The Cloudflare resources are checked only once the secrets are complete
+### The plan prices are checked once the secrets are complete, and a placeholder id or a catalog the payment provider does not sell at the profile's terms stops the rollout
+
+A placeholder price or product id is refused before eliza's price check runs,
+and the price check reads the database and the payment provider, never
+Cloudflare.
 
 ```quint
-pure def canCheckResources(r: Rollout): bool = r.vault == Complete and r.resources == Unchecked
+pure def canCheckPlanPrices(r: Rollout): bool = r.vault == Complete and r.prices == Unpriced
+
+pure def checkPlanPrices(r: Rollout, sold: bool): Rollout = { ...r, prices: if (sold) Priced else Mispriced }
+```
+
+### The Cloudflare resources are checked only once the secrets are complete and the plan prices are sold as the profile says
+
+```quint
+pure def canCheckResources(r: Rollout): bool = r.vault == Complete and r.prices == Priced and r.resources == Unchecked
 
 pure def checkResources(r: Rollout, recorded: bool): Rollout = { ...r, resources: if (recorded) Verified else Conflicting }
 ```
@@ -81,14 +94,15 @@ pure def deployEdge(r: Rollout): Rollout = { ...r, edge: Deployed }
 
 ```quint
 pure def alwaysChecksComeInOrder(r: Rollout): bool =
-  (r.rendered implies r.resources == Verified) and (r.resources != Unchecked implies r.vault == Complete)
+  (r.rendered implies r.resources == Verified) and (r.resources != Unchecked implies (r.vault == Complete and r.prices == Priced)) and
+  (r.prices != Unpriced implies r.vault == Complete)
 ```
 
-### Nothing is deployed before the secrets are complete, the resources verified and the configuration rendered
+### Nothing is deployed before the secrets are complete, the plan prices sold as the profile says, the resources verified and the configuration rendered
 
 ```quint
 pure def alwaysDeployedOnlyWhenReady(r: Rollout): bool =
-  (r.api == Deployed or r.edge == Deployed) implies (r.vault == Complete and r.resources == Verified and r.rendered)
+  (r.api == Deployed or r.edge == Deployed) implies (r.vault == Complete and r.prices == Priced and r.resources == Verified and r.rendered)
 ```
 
 ### A frozen rollout generates no secret
@@ -111,6 +125,12 @@ pure def sometimesBothDeployed(r: Rollout): bool = r.api == Deployed and r.edge 
 
 ```quint
 pure def sometimesStoppedOnSecrets(r: Rollout): bool = r.vault == Incomplete
+```
+
+### A rollout can stop on its plan prices
+
+```quint
+pure def sometimesStoppedOnPrices(r: Rollout): bool = r.prices == Mispriced
 ```
 
 ### A rollout can stop on its resources

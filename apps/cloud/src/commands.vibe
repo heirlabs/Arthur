@@ -2,10 +2,10 @@
 import type { CloudEnvironment } from "@elizaos/cloud"
 import type { PlatformError } from "effect/PlatformError"
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner"
-import { Machine, machine, paymentKeyFits, type Rejected } from "../gen/cloud__rollout.effect.vibe"
+import { Machine, machine, type Rejected } from "../gen/cloud__rollout.effect.vibe"
 import { ownCloudName } from "../gen/cloud.effect.vibe"
 import type { ResourcesRefused } from "./cloudflare.vibe"
-import { OperatorFailed, deploy, elizaosCloud, packageDirectory, privateDirectory, profiled, readSecrets, reconciled, recordResources, registrationInto, renderInto, resourcesOf, settledSecrets, stagingCompatibleSecrets, workerSecrets, wrangler, type CandidateRefused, type Component } from "./operator.vibe"
+import { OperatorFailed, checkPrices, deploy, elizaosCloud, packageDirectory, privateDirectory, profiled, readSecrets, reconciled, recordResources, registrationInto, renderInto, resourcesOf, settledSecrets, stagingCompatibleSecrets, workerSecrets, wrangler, type CandidateRefused, type Component } from "./operator.vibe"
 import { hostedClouds, type HostedCloudUnknown } from "./hosted.vibe"
 import { parseStoreLocation, storeLayer } from "@elizaos/cloud-worker"
 import { prepareSlackMailbox } from "./slack-mailbox.vibe"
@@ -118,12 +118,6 @@ effect function database(found: Flags, command: "migrate" | "register" | "prices
   const { profile } = try profiled(try required(found, "profile"), environment)
   const store = values.DATABASE_URL
   if (!store) throw new UsageInvalid({ message: "the secrets file has no DATABASE_URL" })
-  if (command === "prices") {
-    const stripe = values.STRIPE_SECRET_KEY
-    if (!stripe || !/^(sk|rk)_(live|test)_/.test(stripe) || !paymentKeyFits(environment === "production", /^(sk|rk)_live_/.test(stripe))) {
-      throw new OperatorFailed({ problem: environment === "production" ? "STRIPE_SECRET_KEY must be a live key in production" : "STRIPE_SECRET_KEY must be a test key in staging" })
-    }
-  }
   return try scoped(effect {
     const written = try registrationInto(try privateDirectory(), profile, environment)
     const at = ["--profile", written.profileFile, "--environment", environment, "--store", store]
@@ -135,7 +129,7 @@ effect function database(found: Flags, command: "migrate" | "register" | "prices
         break
       }
       case "register": try elizaosCloud(["client", "apply", "--file", written.file, ...at], values); break
-      case "prices": try elizaosCloud(["prices", "check", ...at], values); break
+      case "prices": try checkPrices(profile, environment, values); break
     }
     return { environment, command, clientId: written.clientId }
   })
