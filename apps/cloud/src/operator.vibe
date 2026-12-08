@@ -376,8 +376,15 @@ export effect function deploy(at: { readonly environment: CloudEnvironment; read
         throw new OperatorFailed({ problem: `CLOUD_ENTITLEMENT_KEY does not match entitlement.publicKeys[${entitlement.keyId}] in ${at.profile}` })
       }
       const placeholders = placeholderPriceProblems(profile.environments[at.environment].billing?.plans)
-      if (placeholders.length > 0) throw new OperatorFailed({ problem: placeholders.join("\n") })
-      try checkPrices(profile, at.environment, values)
+      if (placeholders.length > 0) {
+        try rollout.send({ type: "checkPlanPrices", sold: false })
+        throw new OperatorFailed({ problem: placeholders.join("\n") })
+      }
+      checkPrices(profile, at.environment, values) catch effect (refused) => {
+        try rollout.send({ type: "checkPlanPrices", sold: false })
+        throw refused
+      }
+      try rollout.send({ type: "checkPlanPrices", sold: true })
       const resources = try resourcesOf(at.resources)
       const verified = reconciled(at.environment, resources, values.DATABASE_URL, false) catch effect (refused) => {
         try rollout.send({ type: "checkResources", recorded: false })
