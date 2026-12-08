@@ -13,6 +13,7 @@ What one tab does is in the specs beside it:
 - [Site](./site.md): clearing a site's data
 - [Share](./share.md): sharing a page, copying its link and opening it in another browser
 - [Reading](./reading.md): reading a page for Ask Heir and reading it aloud
+- [Page check](./pageCheck.md): a sign-in page that is not a saved site
 - [Safari Co-Pilot](./safariCopilot.md): Safari Web Extension passive capture privacy controls, active-tab analysis and owner-approved Safari actions
 
 Whether Heir is in the foreground comes from the [Shell](../shell/), and
