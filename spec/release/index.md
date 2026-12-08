@@ -445,7 +445,7 @@ pure val channelRepository = "heirlabs/arthur"
 pure val channelRepositoryId = 1487590633
 pure val channelTag = "phone-stable"
 pure val channelManifest = "phone-update.json"
-pure val earlierRepositories = Set()
+pure val earlierRepositories: Set[str] = Set()
 
 pure def keptBy(repository: str): bool = repository == channelRepository or earlierRepositories.contains(repository)
 ```

@@ -66,7 +66,7 @@ module web {
     const canvas = document.createElement("canvas")
     canvas.width = video.videoWidth
     canvas.height = video.videoHeight
-    const paint = canvas.getContext("2d", { heir: false })
+    const paint = canvas.getContext("2d", { alpha: false })
     if (paint === null) throw new Error("Camera frame is unavailable")
     drawCameraFrame(video, canvas, paint, framing)
     return new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("Camera frame could not be encoded")), "image/jpeg", .92))
@@ -78,7 +78,7 @@ module web {
     const scale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight))
     canvas.width = Math.round(video.videoWidth * scale / 2) * 2
     canvas.height = Math.round(video.videoHeight * scale / 2) * 2
-    const paint = canvas.getContext("2d", { heir: false })
+    const paint = canvas.getContext("2d", { alpha: false })
     if (paint === null) throw new Error("Camera recording is unavailable")
     drawCameraFrame(video, canvas, paint, framing())
     const framed = canvas.captureStream(0)
