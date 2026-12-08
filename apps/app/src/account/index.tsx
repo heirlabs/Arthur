@@ -23,6 +23,7 @@ import type { managePlan } from "./change.vibe";
 import { ManagePlan } from "./ManagePlan.tsx";
 import { formatUsdAmount } from "./phone.ts";
 import { type AccountWrites, accountLayer, closeCatalog, openCatalog, type Catalog, type Profile, type ProfileShelf, profileLive, profileShelf, settingsIsInFront } from "./profile.vibe";
+import { freePlan } from "./plan-names.ts";
 import type { AccountRuntime } from "./useAccount.ts";
 
 const usd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
@@ -118,6 +119,10 @@ function Plans({ runtime, shelf, canSubscribe, subscription }: {
               </li>
             );
           })}
+          <li className="grid gap-1 rounded-tile border border-border p-4">
+            <strong className="text-lg font-semibold">{freePlan.name}</strong>
+            <p className="text-sm text-muted-foreground">{freePlan.detail}</p>
+          </li>
         </ul>
       ) : failed || offers ? <p role="status" className="text-sm text-muted-foreground">{failed ? "Plans unavailable" : "No plans available"}</p>
         : <Spinner label="Reading plans" className="text-muted-foreground" />}

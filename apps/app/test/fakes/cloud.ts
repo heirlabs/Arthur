@@ -46,15 +46,16 @@ const limits = (observedAt: number, checkout?: CheckoutScene, redemption?: Redem
   funding: { inference: "creditsOnly", speech: "creditsOnly", maps: "creditsOnly" },
 });
 
-const plans: readonly PlanOffer[] = [
-  { key: "pro_monthly", name: "Pro", amountCents: 4900, currency: "usd", interval: "month", allowance: { amountUsd: "40" } },
-  { key: "plus_monthly", name: "Plus", amountCents: 1950, currency: "usd", interval: "month", allowance: { amountUsd: "16" } },
+/** The plans the fake cloud offers by default. */
+export const plans: readonly PlanOffer[] = [
+  { key: "pro_monthly", name: "heirOS Estate", amountCents: 9900, currency: "usd", interval: "month", allowance: { amountUsd: "85" } },
+  { key: "plus_monthly", name: "heirOS Family", amountCents: 1900, currency: "usd", interval: "month", allowance: { amountUsd: "15" } },
 ];
 
 /** The plans the dev server's cloud sells: heirOS Family at $19 and heirOS Estate at $99. */
 export const soldPlans: readonly PlanOffer[] = [
-  { key: "plus_monthly", name: "heirOS Family", amountCents: 1900, currency: "usd", interval: "month", allowance: { amountUsd: "25.000000" } },
-  { key: "pro_monthly", name: "heirOS Estate", amountCents: 9900, currency: "usd", interval: "month", allowance: { amountUsd: "90.000000" } },
+  { key: "plus_monthly", name: "heirOS Family", amountCents: 1900, currency: "usd", interval: "month", allowance: { amountUsd: "15.000000" } },
+  { key: "pro_monthly", name: "heirOS Estate", amountCents: 9900, currency: "usd", interval: "month", allowance: { amountUsd: "85.000000" } },
 ];
 
 /** Who the fake cloud says is signed in: whether anyone is, how many times the page asked, and, when set, the answer it waits for. */

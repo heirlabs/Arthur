@@ -178,8 +178,8 @@ export function accountScene(overrides: Partial<AccountScene> = {}): AccountScen
     snapshot: makeSnapshot({ nowMs: now, planKey: "plus_monthly", source: "subscription" }),
     snapshotStatus: 200,
     offers: [
-      { key: "plus_monthly", name: "heirOS Family", amountCents: 1900, currency: "usd", interval: "month", allowance: { amountUsd: "20" } },
-      { key: "pro_monthly", name: "heirOS Estate", amountCents: 9900, currency: "usd", interval: "month", allowance: { amountUsd: "80" } },
+      { key: "plus_monthly", name: "heirOS Family", amountCents: 1900, currency: "usd", interval: "month", allowance: { amountUsd: "15" } },
+      { key: "pro_monthly", name: "heirOS Estate", amountCents: 9900, currency: "usd", interval: "month", allowance: { amountUsd: "85" } },
     ],
     invoices: [
       { id: "inv-1", number: "INV-001", date: now - 86_400_000, status: "paid", amountDueCents: 1900, amountPaidCents: 1900, currency: "usd", hostedInvoiceUrl: "https://stripe.test/inv/1" },
@@ -304,8 +304,8 @@ function accountCloudRoutes(scene: AccountScene): Route[] {
         review: {
           kind: upgrade ? "upgrade_estimate" : "downgrade_estimate",
           targetPlanKey: upgrade ? "pro_monthly" : "plus_monthly",
-          dueNow: { amountDueCents: upgrade ? 4000 : 0 },
-          recurringEstimate: { amountDueCents: upgrade ? 6000 : 2000 },
+          dueNow: { amountDueCents: upgrade ? 8000 : 0 },
+          recurringEstimate: { amountDueCents: upgrade ? 9900 : 1900 },
           effectiveAt: scene.now,
           expiresAt: scene.now + 600_000,
         },
