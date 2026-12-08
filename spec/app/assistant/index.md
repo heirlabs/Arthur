@@ -14,6 +14,9 @@ for its reply. The rest of the area:
 - [Reply](./reply.md): a reply as it is written: its label, acknowledgment, cards, notices and failures
 - [Turn context](./context.md): what a turn tells the agent besides the screen: location, Browser's page, Maps, the clock and capabilities
 - [Entry](./entry.md): opening Ask Heir from outside Heir, and when that starts voice
+- [Help at my level](./guide.md): how much Heir does, who raises it, and what stays the owner's
+- [Everyday errands](./errands.md): a bill, an appointment, a refill and a ride, one question at a time
+- [What Heir says about itself](./care.md): that it is automated software, where it stops, and what it never promises
 
 Heir shows the turn's status as pulsing dots or a shape at the foot of the
 conversation, with the status as its accessible name. The agent's own label
