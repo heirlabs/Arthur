@@ -12,7 +12,7 @@
     "eliza": "pnpm --filter @repo/eliza-harness eliza",
     "cloud": "node vibestack/spec.ts tasks @repo/cloud#build && node apps/cloud/dist/src/main.js",
     "no-bun": "node packages/eliza-harness/scripts/no-bun.ts",
-    "check": "node vibestack/spec.ts check",
+    "check": "node vibestack/spec.ts tasks //#gen @repo/agent#build @repo/deployment#build @repo/design-system#build @repo/eliza-harness#build @repo/cloud#build --concurrency=4 && node vibestack/spec.ts check",
     "gen": "node vibestack/spec.ts gen",
     "accept": "node vibestack/spec.ts accept",
     "new": "node vibestack/spec.ts new",
