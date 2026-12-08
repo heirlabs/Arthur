@@ -9,6 +9,7 @@ What is opened from it has its own:
 - [Drafts](./drafts.md): what the owner is writing, kept on the phone, with [what one draft holds](./letter.md), [the shelf](./shelf.md), [adding](./adding.md) and [text offered into an email](./suggestion.md)
 - [Operations](./sending.md): sending, saving to Gmail, deleting a Gmail draft, archiving, moving to Trash and restoring, each reviewed
 - [Marking](./marking.md): marking read or unread
+- [Screening](./screen.md): pointing out mail that looks like a scam and suggesting Trash, which the owner confirms, with Undo
 - [Notices](./notices.md): opening and asking about a mail notice
 
 Whether the owner is signed in to the cloud, and the session, come from
