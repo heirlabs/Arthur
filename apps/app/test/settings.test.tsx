@@ -244,13 +244,19 @@ describe("Settings", () => {
     await drawn(() => document.querySelector<HTMLElement>('[role="dialog"] summary')?.click());
     const roundUsd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 0 });
     await vi.waitFor(() => {
-      const [plus, pro] = [...document.querySelectorAll('[aria-label="Plans"] li')].map((row) => row.textContent);
+      const rows = [...document.querySelectorAll('[aria-label="Plans"] li')];
+      const [plus, pro, free] = rows.map((row) => row.textContent);
+      expect(rows.length).toBe(3);
       expect(plus).toContain("heirOS Family");
       expect(plus).toContain(`${roundUsd.format(19)}/month`);
       expect(plus).toContain(`${roundUsd.format(15)}/mo allowance`);
       expect(pro).toContain("heirOS Estate");
       expect(pro).toContain(`${roundUsd.format(99)}/month`);
       expect(pro).toContain(`${roundUsd.format(85)}/mo allowance`);
+      // spec/cloud/billing/plans.md, "The plan list shows the paid plans cheapest first, then Free": Free comes after Estate and has nothing to buy.
+      expect(free).toContain("Free");
+      expect(free).not.toContain("/month");
+      expect(rows[2]?.querySelector("button")).toBeNull();
     });
     await backFromAccount(heir);
 

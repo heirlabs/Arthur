@@ -1968,6 +1968,11 @@ describe("Account", () => {
     await openAccountTab(heir, "Billing");
     await waitFor(runtime, Billing.Machine, (b) => b.offers.status === "Loaded");
     expect(document.body.textContent).toContain("heirOS Family - $19.00/month");
+    // spec/cloud/billing/plans.md, "The plan list shows the paid plans cheapest first, then Free": Free follows heirOS Estate in the list and has no Subscribe button.
+    const plansGroup = Array.from(document.querySelectorAll("section")).find((group) => group.querySelector("h2")?.textContent === "Plans");
+    const plansList = Array.from(plansGroup?.querySelector("h2 + div")?.children ?? []);
+    expect(plansList.map((row) => /heirOS Family|heirOS Estate|^Free/.exec(row.textContent ?? "")?.[0])).toEqual(["heirOS Family", "heirOS Estate", "Free"]);
+    expect(plansList.map((row) => row.querySelector("button") !== null)).toEqual([true, true, false]);
     expect(document.body.textContent).toContain("Amount ($5 - $1000)");
     expect(document.body.textContent).not.toContain("\u2014");
     expect(document.body.textContent).not.toContain("\u2013");
