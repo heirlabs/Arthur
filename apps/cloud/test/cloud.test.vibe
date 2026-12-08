@@ -24,6 +24,7 @@ import { checkPrices, deploy, elizaosCloud, generated, placeholderPriceProblems,
 import { elizaCloudRoutes, tableProblems } from "../src/routes.vibe"
 import { smoke } from "../src/smoke.vibe"
 import { pricesChecked } from "./support/prices-check.ts"
+import { loggingSpawner } from "./support/spawn-log.ts"
 import { heirCloudWorker } from "../src/worker.vibe"
 import { leakedElizaHost, problemsRendering, renderEnvironment } from "../src/wrangler.vibe"
 import apiTemplate from "../wrangler/api.template.json" with { type: "json" }
@@ -900,7 +901,7 @@ describe(`A deploy refuses plan prices that are not the payment provider's (spec
     try holds(() => assert.deepStrictEqual(placeholderPriceProblems(undefined), []))
   } |> Effect.provide(%, NodeServices.layer))
 
-  it.live("refuses placeholder ids before it reads the database, and a check that cannot pass before it looks at resources", () => effect {
+  it.live("refuses placeholder ids before it reads the database, and a check that cannot pass before it looks at resources, and starts no wrangler when it refuses", () => effect {
     const files = try FileSystem.FileSystem
     const profile = try profileNamed("candidate")
     const settings = profile.environments.staging
@@ -916,14 +917,20 @@ describe(`A deploy refuses plan prices that are not the payment provider's (spec
     const profileWith = (name: string, plans: PlanBindings) => ({ file: `${run}/${name}.json`, text: JSON.stringify({ ...profile, environments: { ...profile.environments, staging: { ...settings, entitlement: entitled, billing: { ...settings.billing!, plans } } } }) })
     const placeholdered = profileWith("placeholdered", settings.billing!.plans)
     try files.writeFileString(placeholdered.file, placeholdered.text)
-    const placeholderRefused = try deployRefusal(secretsFile, placeholdered.file)
+    const started: Array<string> = []
+    const placeholderRefused = try (deployRefusal(secretsFile, placeholdered.file) |> Effect.provide(%, loggingSpawner(started)))
+    try holds(() => assert.deepStrictEqual(started, []))
     try holds(() => assert.match(String(placeholderRefused), /plus_monthly: priceId price_heirOSFamilyMonthly is a placeholder/))
     try holds(() => assert.match(String(placeholderRefused), /pro_monthly: productId prod_heirOSEstate is a placeholder/))
     const issued = profileWith("issued", real)
     try files.writeFileString(issued.file, issued.text)
     // Issued-looking ids pass the placeholder gate, so the next thing a deploy does is eliza's own price check, which fails closed on a database nobody answers.
-    const unchecked = try deployRefusal(secretsFile, issued.file)
+    const unchecked = try (deployRefusal(secretsFile, issued.file) |> Effect.provide(%, loggingSpawner(started)))
     try holds(() => assert.strictEqual(unchecked, "elizaos-cloud prices check failed (exit 1)"))
+    // The log sees the one command a refused deploy starts, eliza's price check, and no wrangler before or after it.
+    try holds(() => assert.strictEqual(started.length, 1, started.join("\n")))
+    try holds(() => assert.match(started[0] ?? "", /node_modules\/@elizaos\/cloud-worker\/dist\/src\/main\.js prices check/))
+    try holds(() => assert.deepStrictEqual(started.filter((each) => /wrangler/.test(each)), []))
   } |> scoped(%) |> Effect.provide(%, [NodeServices.layer, FetchHttpClient.layer]), 120_000)
 
   it.live("checks the catalog against the profile's plans: the right one passes, another amount or another mode is refused", () => effect {
