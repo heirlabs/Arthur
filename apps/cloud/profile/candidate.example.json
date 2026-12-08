@@ -4,7 +4,7 @@
   "environments": {
     "production": {
       "name": "Heir Cloud",
-      "api": "https://placeholder.heir.es",
+      "api": "https://api.placeholder.heir.es",
       "web": "https://placeholder.heir.es",
       "entitlementAudience": "es.heir.phone",
       "mailSender": "noreply@auth.placeholder.heir.es",
@@ -176,7 +176,7 @@
     },
     "staging": {
       "name": "Heir Cloud",
-      "api": "https://staging.placeholder.heir.es",
+      "api": "https://api.staging.placeholder.heir.es",
       "web": "https://staging.placeholder.heir.es",
       "entitlementAudience": "es.heir.phone",
       "mailSender": "noreply@auth.placeholder.heir.es",

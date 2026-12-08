@@ -176,10 +176,10 @@ pure def offersHeirsServices(name: str, audience: str, capabilities: List[str]):
 
 The reviewed profile names `SIGN_IN_EMAIL` in both environments. The API
 Worker binds Cloudflare Email Sending to that name and allows it to send
-from `noreply@auth.heiros.dev` only.
+from `noreply@auth.placeholder.heir.es` only.
 
 ```quint
-pure val ownMailSender = "noreply@auth.heiros.dev"
+pure val ownMailSender = "noreply@auth.placeholder.heir.es"
 pure val ownMailBinding = "SIGN_IN_EMAIL"
 
 pure def mailsAsHeir(sender: str, binding: str): bool =
