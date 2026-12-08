@@ -4,7 +4,7 @@
   "environments": {
     "production": {
       "name": "Heir Cloud",
-      "api": "https://placeholder.heir.es",
+      "api": "https://api.placeholder.heir.es",
       "web": "https://placeholder.heir.es",
       "entitlementAudience": "es.heir.phone",
       "mailSender": "noreply@auth.placeholder.heir.es",
@@ -113,12 +113,14 @@
         "publishableKey": "pk_live_heir",
         "plans": {
           "plus_monthly": {
-            "priceId": "price_1Uk9GYH2BMT7QGOpPzIUyUE8",
-            "productId": "prod_VlgdI9ej2GQCGp"
+            "priceId": "price_heirOSFamilyMonthly",
+            "productId": "prod_heirOSFamily",
+            "terms": { "name": "heirOS Family", "amountCents": 1900, "allowanceMicros": 15000000 }
           },
           "pro_monthly": {
-            "priceId": "price_1Uk9GfH2BMT7QGOpfivBd83i",
-            "productId": "prod_VlgdWoiBbHPm1i"
+            "priceId": "price_heirOSEstateMonthly",
+            "productId": "prod_heirOSEstate",
+            "terms": { "name": "heirOS Estate", "amountCents": 9900, "allowanceMicros": 85000000 }
           }
         }
       },
@@ -174,7 +176,7 @@
     },
     "staging": {
       "name": "Heir Cloud",
-      "api": "https://staging.placeholder.heir.es",
+      "api": "https://api.staging.placeholder.heir.es",
       "web": "https://staging.placeholder.heir.es",
       "entitlementAudience": "es.heir.phone",
       "mailSender": "noreply@auth.placeholder.heir.es",
@@ -283,12 +285,14 @@
         "publishableKey": "pk_test_heir",
         "plans": {
           "plus_monthly": {
-            "priceId": "price_1Uk9GYH2BMT7QGOpPzIUyUE8",
-            "productId": "prod_VlgdI9ej2GQCGp"
+            "priceId": "price_heirOSFamilyMonthly",
+            "productId": "prod_heirOSFamily",
+            "terms": { "name": "heirOS Family", "amountCents": 1900, "allowanceMicros": 15000000 }
           },
           "pro_monthly": {
-            "priceId": "price_1Uk9GfH2BMT7QGOpfivBd83i",
-            "productId": "prod_VlgdWoiBbHPm1i"
+            "priceId": "price_heirOSEstateMonthly",
+            "productId": "prod_heirOSEstate",
+            "terms": { "name": "heirOS Estate", "amountCents": 9900, "allowanceMicros": 85000000 }
           }
         }
       },

@@ -5,13 +5,13 @@
   },
   "staging": {
     "kind": "hosted",
-    "cloud": "https://staging.placeholder.heir.es",
+    "cloud": "https://api.staging.placeholder.heir.es",
     "appLinkHost": "staging.placeholder.heir.es",
     "profile": "staging"
   },
   "production": {
     "kind": "hosted",
-    "cloud": "https://placeholder.heir.es",
+    "cloud": "https://api.placeholder.heir.es",
     "appLinkHost": "placeholder.heir.es",
     "profile": "production"
   }
