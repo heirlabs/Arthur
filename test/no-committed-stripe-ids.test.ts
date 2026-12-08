@@ -56,6 +56,16 @@ describe("No tracked file carries a Stripe-issued price or product id", () => {
     ]);
   });
 
+  it("finds an issued id whatever its letters and digits, and passes every placeholder spelling", () => {
+    expect(committedStripeIds([
+      { file: "a.json", text: `"price_${"AbCdEfGhIjKlMnOpQrStUvWx"}"` },
+      { file: "b.json", text: `"prod_${"1a2b3c4d5e6f7g"}"` },
+      { file: "c.json", text: `"price_${"abcdefghijklmnopqrstuvwx"}"` },
+      { file: "d.json", text: `"price_ExamplePriceMonthly" "prod_YourProductIdHere" "price_REPLACEwithRealId" "price_changemeLater123" "prod_TODOfillThisInLater" "price_FIXMEsetBeforeDeploy" "price_xxxxxxxxxxxxxxxx" "price_PlaceholderEstate1"` },
+      { file: "e.json", text: `"price_short1A"` },
+    ])).toEqual(["a.json: price_…", "b.json: prod_…", "c.json: price_…"]);
+  });
+
   it("holds for every tracked file", () => {
     expect(committedStripeIds(trackedText())).toEqual([]);
   });
