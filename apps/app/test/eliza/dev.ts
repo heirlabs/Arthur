@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { Socket } from "node:net";
 import path from "node:path";
 import readline from "node:readline";
 
@@ -37,7 +38,7 @@ export async function pnpmDev(env: Record<string, string> = {}): Promise<{ origi
     throw cause;
   });
   dev.unref();
-  dev.stdout.unref();
-  dev.stderr.unref();
+  // A child's pipes are sockets; unref them so they do not hold this process open either.
+  for (const pipe of [dev.stdout, dev.stderr]) if (pipe instanceof Socket) pipe.unref();
   return { origin, stop };
 }
