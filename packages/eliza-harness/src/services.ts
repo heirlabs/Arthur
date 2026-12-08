@@ -525,7 +525,8 @@ export async function startCloud(
     ...(activeSpeechProfile === undefined ? {} : { speech: activeSpeechProfile }),
     billing: {
       apiUrl: `${provider.origin}/stripe`, secretKeyEnv: "STRIPE_SECRET_KEY", webhookSecretEnv: "STRIPE_WEBHOOK_SECRET", publishableKey: "pk_test_local",
-      plans: Object.fromEntries(Object.entries(plans).map(([plan, { priceId, productId }]) => [plan, { priceId, productId }])),
+      plans: Object.fromEntries(Object.entries(plans).map(([plan, { name, priceId, productId, unitAmount, allowanceMicros }]) =>
+        [plan, { priceId, productId, terms: { name, amountCents: unitAmount, allowanceMicros } }])),
     },
     inference: { providers: [{ id: "scripted", baseUrl: `${provider.origin}/v1`, apiKeyEnv: "CLOUD_UPSTREAM_KEY" }], models: [{ id: model, provider: "scripted", upstreamModel: model, vision: real === undefined, defaultMaxTokens: real?.defaultMaxTokens ?? 1024 }] },
   };

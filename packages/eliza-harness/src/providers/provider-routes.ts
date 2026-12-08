@@ -32,10 +32,13 @@ export const scriptedModel = "heir-chat";
 /** Default maximum request body size accepted by the local provider and mail broker listeners. */
 export const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
 
-/** The two plans the cloud sells, as its payment provider's catalog lists them: the cloud checks them before it serves billing. */
+/**
+ * The two plans the cloud sells, as its payment provider's catalog lists them: the cloud checks them before it serves billing.
+ * The local profile sells each at these terms (name, unitAmount cents, allowanceMicros), so the catalog and the profile agree.
+ */
 export const plans = {
-  plus_monthly: { name: "heirOS Family", priceId: "price_heirOSFamilyMonthly", productId: "prod_heirOSFamily", unitAmount: 1_900 },
-  pro_monthly: { name: "heirOS Estate", priceId: "price_heirOSEstateMonthly", productId: "prod_heirOSEstate", unitAmount: 9_900 },
+  plus_monthly: { name: "heirOS Family", priceId: "price_heirOSFamilyMonthly", productId: "prod_heirOSFamily", unitAmount: 1_900, allowanceMicros: 15_000_000 },
+  pro_monthly: { name: "heirOS Estate", priceId: "price_heirOSEstateMonthly", productId: "prod_heirOSEstate", unitAmount: 9_900, allowanceMicros: 85_000_000 },
 };
 
 /** Local Stripe test-mode secret key accepted by the catalog emulator. */

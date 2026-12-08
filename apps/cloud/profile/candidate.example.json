@@ -114,11 +114,13 @@
         "plans": {
           "plus_monthly": {
             "priceId": "price_heirOSFamilyMonthly",
-            "productId": "prod_heirOSFamily"
+            "productId": "prod_heirOSFamily",
+            "terms": { "name": "heirOS Family", "amountCents": 1900, "allowanceMicros": 15000000 }
           },
           "pro_monthly": {
             "priceId": "price_heirOSEstateMonthly",
-            "productId": "prod_heirOSEstate"
+            "productId": "prod_heirOSEstate",
+            "terms": { "name": "heirOS Estate", "amountCents": 9900, "allowanceMicros": 85000000 }
           }
         }
       },
@@ -284,11 +286,13 @@
         "plans": {
           "plus_monthly": {
             "priceId": "price_heirOSFamilyMonthly",
-            "productId": "prod_heirOSFamily"
+            "productId": "prod_heirOSFamily",
+            "terms": { "name": "heirOS Family", "amountCents": 1900, "allowanceMicros": 15000000 }
           },
           "pro_monthly": {
             "priceId": "price_heirOSEstateMonthly",
-            "productId": "prod_heirOSEstate"
+            "productId": "prod_heirOSEstate",
+            "terms": { "name": "heirOS Estate", "amountCents": 9900, "allowanceMicros": 85000000 }
           }
         }
       },
