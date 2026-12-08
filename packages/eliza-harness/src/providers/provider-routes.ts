@@ -34,8 +34,8 @@ export const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 /** The two plans the cloud sells, as its payment provider's catalog lists them: the cloud checks them before it serves billing. */
 export const plans = {
-  plus_monthly: { name: "heirOS Family", priceId: "price_1Uk9GYH2BMT7QGOpPzIUyUE8", productId: "prod_VlgdI9ej2GQCGp", unitAmount: 1_900 },
-  pro_monthly: { name: "heirOS Estate", priceId: "price_1Uk9GfH2BMT7QGOpfivBd83i", productId: "prod_VlgdWoiBbHPm1i", unitAmount: 9_900 },
+  plus_monthly: { name: "heirOS Family", priceId: "price_heirOSFamilyMonthly", productId: "prod_heirOSFamily", unitAmount: 1_900 },
+  pro_monthly: { name: "heirOS Estate", priceId: "price_heirOSEstateMonthly", productId: "prod_heirOSEstate", unitAmount: 9_900 },
 };
 
 /** Local Stripe test-mode secret key accepted by the catalog emulator. */

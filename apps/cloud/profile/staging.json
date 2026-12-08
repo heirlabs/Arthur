@@ -97,12 +97,12 @@
         "publishableKey": "pk_live_placeholder",
         "plans": {
           "plus_monthly": {
-            "priceId": "price_1Uk9GYH2BMT7QGOpPzIUyUE8",
-            "productId": "prod_VlgdI9ej2GQCGp"
+            "priceId": "price_heirOSFamilyMonthly",
+            "productId": "prod_heirOSFamily"
           },
           "pro_monthly": {
-            "priceId": "price_1Uk9GfH2BMT7QGOpfivBd83i",
-            "productId": "prod_VlgdWoiBbHPm1i"
+            "priceId": "price_heirOSEstateMonthly",
+            "productId": "prod_heirOSEstate"
           }
         }
       }
@@ -202,12 +202,12 @@
         "publishableKey": "pk_test_heir",
         "plans": {
           "plus_monthly": {
-            "priceId": "price_1Uk9GYH2BMT7QGOpPzIUyUE8",
-            "productId": "prod_VlgdI9ej2GQCGp"
+            "priceId": "price_heirOSFamilyMonthly",
+            "productId": "prod_heirOSFamily"
           },
           "pro_monthly": {
-            "priceId": "price_1Uk9GfH2BMT7QGOpfivBd83i",
-            "productId": "prod_VlgdWoiBbHPm1i"
+            "priceId": "price_heirOSEstateMonthly",
+            "productId": "prod_heirOSEstate"
           }
         }
       }
