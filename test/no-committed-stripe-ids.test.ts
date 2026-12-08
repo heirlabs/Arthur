@@ -1,0 +1,62 @@
+// Real Stripe price and product ids belong in the operator's private profile copy
+// (apps/cloud/heir-cloud.env.example), never in a tracked file.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+
+// A Stripe-issued id has a digit and an upper-case letter in a long suffix. The tracked
+// placeholders (for example price_heirOSFamilyMonthly) have no digit, so they never match.
+const ID = /\b(?:price|prod)_[A-Za-z0-9]{14,}\b/g;
+const issued = (id: string) => {
+  const suffix = id.slice(id.indexOf("_") + 1);
+  return /[0-9]/.test(suffix) && /[A-Z]/.test(suffix);
+};
+
+// Recorded Stripe test-mode responses the emulator replays. Allowed only while every
+// object in the file says livemode false.
+const CAPTURES = "emulators/captures/stripe/";
+const testModeCapture = (file: string, text: string) =>
+  file.startsWith(CAPTURES) && /"livemode":\s*false/.test(text) && !/"livemode":\s*true/.test(text);
+
+function trackedText(): ReadonlyArray<{ file: string; text: string }> {
+  const files = execFileSync("git", ["ls-files", "-z"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\0").filter(Boolean);
+  return files.flatMap((file) => {
+    const full = path.join(REPO_ROOT, file);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return [];
+    const bytes = fs.readFileSync(full);
+    if (bytes.includes(0)) return [];
+    return [{ file, text: bytes.toString("utf8") }];
+  });
+}
+
+export function committedStripeIds(entries: ReadonlyArray<{ file: string; text: string }>): string[] {
+  const found: string[] = [];
+  for (const { file, text } of entries) {
+    if (testModeCapture(file, text)) continue;
+    for (const match of text.matchAll(ID)) if (issued(match[0])) found.push(`${file}: ${match[0].slice(0, match[0].indexOf("_") + 1)}…`);
+  }
+  return found;
+}
+
+describe("No tracked file carries a Stripe-issued price or product id", () => {
+  it("finds a Stripe-issued id, and passes placeholders and test-mode captures", () => {
+    const made = (kind: string) => `${kind}_${"1Ab".repeat(8)}`;
+    expect(committedStripeIds([
+      { file: "apps/cloud/profile/staging.json", text: `"priceId": "${made("price")}", "productId": "${made("prod")}"` },
+      { file: "apps/cloud/profile/candidate.example.json", text: `"priceId": "price_heirOSFamilyMonthly", "productId": "prod_heirOSFamily"` },
+      { file: `${CAPTURES}prices-list.json`, text: `{ "id": "${made("price")}", "livemode": false }` },
+      { file: `${CAPTURES}live.json`, text: `{ "id": "${made("price")}", "livemode": true }` },
+    ])).toEqual([
+      "apps/cloud/profile/staging.json: price_…",
+      "apps/cloud/profile/staging.json: prod_…",
+      `${CAPTURES}live.json: price_…`,
+    ]);
+  });
+
+  it("holds for every tracked file", () => {
+    expect(committedStripeIds(trackedText())).toEqual([]);
+  });
+});
